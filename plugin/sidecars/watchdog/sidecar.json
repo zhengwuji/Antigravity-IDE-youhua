@@ -1,0 +1,21 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "Billion Context 控制台",
+  "description": "Live per-conversation Billion Context Studio UI (auto-follows active conversation) + Watchdog & KV-Cache Auto-Keepalive daemon.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Billion Context 控制台",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Billion Context 控制台"
+      }
+    ]
+  }
+}

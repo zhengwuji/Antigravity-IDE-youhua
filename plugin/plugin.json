@@ -1,0 +1,13 @@
+{
+  "name": "billion-context",
+  "displayName": "Billion Context Studio",
+  "version": "3.3.1",
+  "description": "All-in-one dynamic context compression, per-model adaptive KV-cache protector & session rescue suite for Antigravity: 3-tier LSM + zero-LLM auto-folding, per-model adaptive cache keepalive, AST/semantic CLI/read quota guards, batched search/outlines/checks, crash rescue, and native Sidecar Studio UI.",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/ranxianglei/billion-context",
+  "suggestedPrompts": [
+    "打开 Billion Context 控制台查看上下文窗口、KV-Cache 命中趋势与节省统计",
+    "使用 batch_search 和 read_slices 批量检索大纲，并在任务边界折叠历史步骤",
+    "生成当前会话的一键崩溃/卡死抢救简报 (ctx_rescue) 或无损续接点"
+  ]
+}

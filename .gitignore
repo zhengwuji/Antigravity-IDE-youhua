@@ -1,0 +1,23 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+
+# Local plugin runtime data & SQLite databases
+*.db
+*.db-wal
+*.db-shm
+plugin/data/
+
+# Release build artifacts
+dist/
+*.zip
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/

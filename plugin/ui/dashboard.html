@@ -1,0 +1,2271 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Billion Context Studio</title>
+  <script>
+    (function () {
+      try {
+        var bg = document.documentElement.style.getPropertyValue("--background").trim();
+        var theme = null;
+        if (bg) {
+          var m = bg.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+          if (m) {
+            var h = m[1].length === 3 ? m[1].replace(/(.)/g, "$1$1") : m[1];
+            var lum = (0.2126 * parseInt(h.slice(0, 2), 16) + 0.7152 * parseInt(h.slice(2, 4), 16) + 0.0722 * parseInt(h.slice(4, 6), 16)) / 255;
+            theme = lum < 0.5 ? "dark" : "light";
+          }
+        }
+        if (!theme && window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+          theme = "light";
+        }
+        if (theme) document.documentElement.setAttribute("data-theme", theme);
+      } catch (_) {}
+    })();
+  </script>
+  <style>
+    /* Linear Precision Dark System — Tokens from DESIGN.md (VoltAgent/awesome-design-md/linear) */
+    :root {
+      color-scheme: dark;
+      --bg-canvas: #08090a;
+      --bg-surface: #0f1011;
+      --bg-inset: #121315;
+      --bg-elevated: #191a1b;
+      --bg-hover: #28282c;
+
+      --border-subtle: rgba(255, 255, 255, 0.06);
+      --border-primary: #23252a;
+      --border-secondary: #34343a;
+      --border-strong: #3e3e44;
+      --inner-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+
+      --text-main: #f7f8f8;
+      --text-sec: #d0d6e0;
+      --text-ter: #8a8f98;
+      --text-dim: #62666d;
+
+      --brand: #5e6ad2;
+      --brand-hover: #7170ff;
+      --brand-soft: rgba(94, 106, 210, 0.16);
+      --brand-border: rgba(113, 112, 255, 0.38);
+
+      --emerald: #34c77b;
+      --emerald-soft: rgba(52, 199, 123, 0.12);
+      --sky: #56b6f6;
+      --sky-soft: rgba(86, 182, 246, 0.12);
+      --indigo: #7170ff;
+      --indigo-soft: rgba(113, 112, 255, 0.14);
+      --amber: #e5a00d;
+      --amber-soft: rgba(229, 160, 13, 0.14);
+      --coral: #e5484d;
+      --coral-soft: rgba(229, 72, 77, 0.14);
+      --danger-text: #f48c90;
+      --purple-text: #a5a4ff;
+
+      --radius-lg: 10px;
+      --radius-md: 8px;
+      --radius-sm: 6px;
+      --radius-xs: 4px;
+
+      --font-sans: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+
+    html[data-theme="light"] {
+      color-scheme: light;
+      --bg-canvas: var(--background, #f7f8fa);
+      --bg-surface: #ffffff;
+      --bg-inset: #f3f4f7;
+      --bg-elevated: #ffffff;
+      --bg-hover: #eceef3;
+      --border-subtle: rgba(17, 19, 24, 0.06);
+      --border-primary: #e4e6ec;
+      --border-secondary: #cfd4df;
+      --border-strong: #b7becd;
+      --inner-highlight: 0 1px 2px rgba(15, 23, 42, 0.035);
+      --text-main: #111318;
+      --text-sec: #383e4b;
+      --text-ter: #646b78;
+      --text-dim: #8a91a0;
+      --brand: #5e6ad2;
+      --brand-hover: #4e5bc4;
+      --brand-soft: rgba(94, 106, 210, 0.1);
+      --brand-border: rgba(94, 106, 210, 0.35);
+      --emerald: #12804a;
+      --emerald-soft: rgba(18, 128, 74, 0.1);
+      --sky: #0969da;
+      --sky-soft: rgba(9, 105, 218, 0.1);
+      --indigo: #5e6ad2;
+      --indigo-soft: rgba(94, 106, 210, 0.11);
+      --amber: #b36b00;
+      --amber-soft: rgba(179, 107, 0, 0.11);
+      --coral: #cf222e;
+      --coral-soft: rgba(207, 34, 46, 0.09);
+      --danger-text: #b42318;
+      --purple-text: #4e5bc4;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      background: var(--bg-canvas) !important;
+      color: var(--text-main) !important;
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      overflow-x: hidden;
+    }
+
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(138, 143, 152, 0.22); border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(138, 143, 152, 0.4); }
+
+    .studio {
+      max-width: 920px;
+      margin: 0 auto;
+      padding: 12px 12px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      overflow-x: hidden;
+    }
+
+    .ico {
+      width: 13px;
+      height: 13px;
+      flex-shrink: 0;
+      display: inline-block;
+      vertical-align: middle;
+    }
+
+    /* Top Header — Linear Workspace Chrome */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 2px 2px 4px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .brand-mark {
+      width: 26px;
+      height: 26px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-primary);
+      box-shadow: var(--inner-highlight);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--text-main);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      line-height: 1.2;
+    }
+
+    .brand-ver {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 500;
+      color: var(--text-ter);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-primary);
+      padding: 0px 5px;
+      border-radius: var(--radius-xs);
+      line-height: 1.5;
+    }
+
+    .brand-sub {
+      font-size: 11px;
+      color: var(--text-dim);
+      letter-spacing: -0.005em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 245px;
+      margin-top: 1px;
+    }
+
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    .pill-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: var(--radius-sm);
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-sec);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-primary);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--emerald);
+      flex-shrink: 0;
+    }
+    .dot.hot { background: var(--emerald); box-shadow: 0 0 0 2px rgba(52, 199, 123, 0.18); }
+    .dot.warm { background: var(--sky); }
+    .dot.cooling { background: var(--amber); }
+    .dot.cold { background: var(--text-dim); }
+
+    @keyframes livePulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.35; }
+    }
+    .live-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--emerald);
+      animation: livePulse 2.2s ease-in-out infinite;
+    }
+
+    /* Buttons — Linear 6px Crisp Spec */
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border-secondary);
+      background: var(--bg-elevated);
+      box-shadow: var(--inner-highlight);
+      color: var(--text-sec);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      letter-spacing: -0.01em;
+      height: 26px;
+      padding: 0 9px;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      white-space: nowrap;
+      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    }
+    .btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+      color: var(--text-main);
+    }
+    .btn:focus-visible {
+      outline: none;
+      box-shadow: 0 0 0 2px rgba(94, 106, 210, 0.4);
+    }
+    .btn:active:not(:disabled) { transform: translateY(0.5px); }
+    .btn:disabled { opacity: 0.42; cursor: default; }
+
+    .btn.primary {
+      background: var(--brand);
+      border-color: var(--brand-border);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+      color: #ffffff;
+    }
+    .btn.primary:hover:not(:disabled) {
+      background: var(--brand-hover);
+      border-color: rgba(130, 143, 255, 0.55);
+      color: #ffffff;
+    }
+
+    .btn.rescue {
+      height: 24px;
+      padding: 0 8px;
+      font-size: 11px;
+      background: var(--coral-soft);
+      border-color: rgba(229, 72, 77, 0.32);
+      box-shadow: none;
+      color: var(--danger-text);
+    }
+    .btn.rescue:hover:not(:disabled) {
+      background: rgba(229, 72, 77, 0.2);
+      border-color: rgba(229, 72, 77, 0.48);
+      color: var(--danger-text);
+    }
+
+    /* Bento Grid — Tight 8px Linear Rhythm */
+    .bento-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+      gap: 8px;
+    }
+
+    .bento-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-primary);
+      box-shadow: var(--inner-highlight);
+      border-radius: var(--radius-lg);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 9px;
+      min-width: 0;
+    }
+
+    .card-kicker {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-ter);
+      letter-spacing: -0.005em;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    /* Card 1: Linear Precision Context Window Card */
+    .bento-card.hero-watermark {
+      grid-column: 1 / -1;
+      padding: 12px 13px;
+      gap: 10px;
+      background: var(--bg-surface);
+      border-color: var(--border-primary);
+    }
+
+    .wm-title-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      color: var(--text-sec);
+      font-weight: 550;
+    }
+
+    .wm-cap-pill {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 500;
+      color: var(--text-sec);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-primary);
+      padding: 1px 5px;
+      border-radius: var(--radius-xs);
+    }
+
+    .wm-src-badge {
+      font-size: 10px;
+      font-weight: 500;
+      padding: 1px 6px;
+      border-radius: var(--radius-xs);
+      background: var(--emerald-soft);
+      color: var(--emerald);
+      border: 1px solid rgba(52, 199, 123, 0.22);
+    }
+    .wm-src-badge.est {
+      background: var(--sky-soft);
+      color: var(--sky);
+      border-color: rgba(86, 182, 246, 0.24);
+    }
+    .wm-src-badge.dim {
+      background: var(--bg-elevated);
+      color: var(--text-dim);
+      border-color: var(--border-primary);
+    }
+
+    .wm-hero-row {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .wm-pct {
+      font-size: 26px;
+      font-weight: 600;
+      letter-spacing: -0.035em;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-main);
+    }
+    .wm-pct.ok { color: var(--emerald); }
+    .wm-pct.soft { color: var(--sky); }
+    .wm-pct.warn { color: var(--amber); }
+    .wm-pct.danger { color: var(--coral); }
+    .wm-pct.dim { color: var(--text-dim); font-size: 20px; font-weight: 500; }
+
+    .wm-fraction-col {
+      text-align: right;
+      min-width: 0;
+    }
+
+    .wm-fraction {
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-main);
+      line-height: 1.2;
+      white-space: nowrap;
+    }
+
+    .wm-fraction .wm-denom {
+      color: var(--text-dim);
+      font-weight: 400;
+    }
+
+    .wm-remain {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-ter);
+      font-variant-numeric: tabular-nums;
+      margin-top: 2px;
+    }
+
+    /* Hairline 6px Precision Segmented Bar */
+    .wm-bar-wrap {
+      position: relative;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-primary);
+      overflow: hidden;
+      display: flex;
+    }
+
+    .wm-seg-cached {
+      height: 100%;
+      background: var(--emerald);
+      transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .wm-seg-cached.soft { background: var(--sky); }
+    .wm-seg-cached.warn { background: var(--amber); }
+    .wm-seg-cached.danger { background: var(--coral); }
+
+    .wm-seg-fresh {
+      height: 100%;
+      background: var(--indigo);
+      transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .wm-threshold {
+      position: absolute;
+      top: -1px;
+      bottom: -1px;
+      left: 88%;
+      width: 1.5px;
+      background: rgba(229, 72, 77, 0.78);
+      pointer-events: none;
+    }
+
+    /* Hairline-divided 3-Column Metrics Strip (True Linear Inset Table) */
+    .wm-stats-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      background: var(--bg-inset);
+      border: 1px solid var(--border-primary);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+    }
+
+    .wm-stat-chip {
+      padding: 6px 8px;
+      min-width: 0;
+      border-right: 1px solid var(--border-primary);
+    }
+    .wm-stat-chip:last-child { border-right: none; }
+
+    .wm-stat-label {
+      font-size: 10px;
+      font-weight: 500;
+      color: var(--text-ter);
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .wm-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .wm-dot.cached { background: var(--emerald); }
+    .wm-dot.fresh { background: var(--indigo); }
+
+    .wm-stat-val {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--text-main);
+      font-variant-numeric: tabular-nums;
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .wm-note {
+      font-size: 11px;
+      color: var(--text-ter);
+      line-height: 1.4;
+      padding: 6px 8px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-inset);
+      border: 1px solid var(--border-primary);
+    }
+    .wm-note.warn {
+      color: var(--amber);
+      background: var(--amber-soft);
+      border-color: rgba(229, 160, 13, 0.28);
+    }
+    .wm-note.danger {
+      color: var(--danger-text);
+      background: var(--coral-soft);
+      border-color: rgba(229, 72, 77, 0.34);
+      font-weight: 500;
+    }
+
+    /* Secondary KPI Typography */
+    .metric-big {
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+      color: var(--text-main);
+      font-variant-numeric: tabular-nums;
+      line-height: 1.22;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .metric-sub {
+      font-size: 11px;
+      color: var(--text-ter);
+      margin-top: 2px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sparkline {
+      display: flex;
+      align-items: flex-end;
+      gap: 2.5px;
+      height: 22px;
+      padding-top: 2px;
+    }
+
+    .spark-bar {
+      flex: 1;
+      min-width: 4px;
+      border-radius: 2px 2px 1px 1px;
+      background: var(--emerald);
+      opacity: 0.85;
+      transition: height 0.2s ease, opacity 0.15s ease;
+    }
+    .spark-bar:hover { opacity: 1; }
+    .spark-bar.miss { background: var(--coral); opacity: 0.9; }
+
+    .quick-actions {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    /* Command-Style Dropdown Navigation Bar (Zero Horizontal Scrollbar) */
+    .nav-dropdown {
+      position: relative;
+      width: 100%;
+    }
+
+    .nav-trigger {
+      width: 100%;
+      appearance: none;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-primary);
+      box-shadow: var(--inner-highlight);
+      border-radius: var(--radius-md);
+      padding: 8px 11px;
+      color: var(--text-main);
+      font-family: inherit;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+    .nav-trigger:hover {
+      background: var(--bg-elevated);
+      border-color: var(--border-secondary);
+    }
+    .nav-dropdown.open .nav-trigger {
+      border-color: var(--brand);
+      background: var(--bg-elevated);
+      box-shadow: 0 0 0 2px rgba(94, 106, 210, 0.22);
+    }
+
+    .nav-trigger-left {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+    }
+
+    .nav-icon-box {
+      width: 24px;
+      height: 24px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-primary);
+      color: var(--text-sec);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .nav-trigger-text {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      min-width: 0;
+    }
+
+    .nav-trigger-title {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: -0.012em;
+      color: var(--text-main);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .nav-trigger-sub {
+      font-size: 10.5px;
+      color: var(--text-dim);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .nav-chevron {
+      width: 14px;
+      height: 14px;
+      color: var(--text-ter);
+      flex-shrink: 0;
+      transition: transform 0.16s ease, color 0.16s ease;
+    }
+    .nav-dropdown.open .nav-chevron { transform: rotate(180deg); color: var(--brand-hover); }
+
+    .nav-menu {
+      display: none;
+      position: absolute;
+      top: calc(100% + 4px);
+      left: 0;
+      right: 0;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-secondary);
+      border-radius: var(--radius-md);
+      padding: 4px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+      z-index: 40;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .nav-dropdown.open .nav-menu { display: flex; }
+
+    .nav-option {
+      width: 100%;
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-sec);
+      font-family: inherit;
+      padding: 7px 9px;
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      text-align: left;
+      transition: background 0.1s ease, color 0.1s ease;
+    }
+    .nav-option:hover { background: var(--bg-hover); color: var(--text-main); }
+    .nav-option.active {
+      background: var(--brand-soft);
+      border-color: rgba(94, 106, 210, 0.25);
+      color: var(--text-main);
+    }
+
+    .nav-opt-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .nav-opt-title {
+      font-size: 12px;
+      font-weight: 550;
+      letter-spacing: -0.01em;
+      color: var(--text-main);
+    }
+    .nav-opt-sub {
+      font-size: 10.5px;
+      color: var(--text-dim);
+    }
+
+    .nav-opt-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .nav-check {
+      color: var(--brand-hover);
+      font-weight: 600;
+      font-size: 12px;
+      opacity: 0;
+    }
+    .nav-option.active .nav-check { opacity: 1; }
+
+    /* Content Panes */
+    .section-pane { display: none; flex-direction: column; gap: 8px; }
+    .section-pane.active { display: flex; }
+
+    .panel-box {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-primary);
+      box-shadow: var(--inner-highlight);
+      border-radius: var(--radius-lg);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      min-width: 0;
+    }
+
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .panel-title {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: -0.012em;
+      color: var(--text-main);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .panel-desc {
+      font-size: 11px;
+      color: var(--text-dim);
+      margin-top: 2px;
+      line-height: 1.42;
+    }
+
+    /* Segmented Selector — Linear Inset Well */
+    .seg-group {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(52px, 1fr));
+      width: 100%;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-primary);
+      border-radius: var(--radius-sm);
+      padding: 2px;
+      gap: 2px;
+    }
+    #keepaliveGroup {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .seg-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-ter);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      padding: 5px 5px;
+      border-radius: var(--radius-xs);
+      cursor: pointer;
+      text-align: center;
+      white-space: nowrap;
+      transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+    }
+    .seg-btn:hover { color: var(--text-main); }
+    .seg-btn.active {
+      background: var(--bg-elevated);
+      border-color: var(--border-secondary);
+      color: var(--text-main);
+      font-weight: 600;
+      box-shadow: var(--inner-highlight);
+    }
+
+    /* Stacked Composition Bar */
+    .comp-track {
+      height: 6px;
+      border-radius: 999px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-primary);
+      display: flex;
+      overflow: hidden;
+      gap: 1px;
+    }
+    .comp-seg { height: 100%; transition: width 0.25s ease; }
+    .comp-legend {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(105px, 1fr));
+      gap: 5px 10px;
+      font-size: 11px;
+      color: var(--text-ter);
+      font-variant-numeric: tabular-nums;
+    }
+    .comp-legend span { display: inline-flex; align-items: center; gap: 5px; }
+    .comp-legend strong { color: var(--text-sec); font-weight: 600; }
+    .swatch { width: 6px; height: 6px; border-radius: 2px; flex-shrink: 0; }
+
+    /* Tags & Pills — Linear 4px Crisp Chips */
+    .tag {
+      font-size: 10px;
+      font-weight: 550;
+      padding: 1px 6px;
+      border-radius: var(--radius-xs);
+      background: var(--sky-soft);
+      border: 1px solid rgba(86, 182, 246, 0.22);
+      color: var(--sky);
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .tag.ok, .pill.hot {
+      background: var(--emerald-soft);
+      border-color: rgba(52, 199, 123, 0.24);
+      color: var(--emerald);
+    }
+    .tag.warn, .pill.warm {
+      background: var(--amber-soft);
+      border-color: rgba(229, 160, 13, 0.28);
+      color: var(--amber);
+    }
+    .tag.danger {
+      background: var(--coral-soft);
+      border-color: rgba(229, 72, 77, 0.3);
+      color: var(--danger-text);
+    }
+    .tag.purple {
+      background: var(--indigo-soft);
+      border-color: rgba(113, 112, 255, 0.28);
+      color: var(--purple-text);
+    }
+
+    .pill {
+      font-size: 10px;
+      font-weight: 500;
+      padding: 2px 7px;
+      border-radius: var(--radius-xs);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-primary);
+      color: var(--text-ter);
+      white-space: nowrap;
+    }
+    .pill.cold { background: var(--bg-inset); color: var(--text-dim); }
+
+    /* List Cards */
+    .item-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 260px;
+      overflow-y: auto;
+    }
+
+    .item-card {
+      background: var(--bg-inset);
+      border: 1px solid var(--border-primary);
+      border-radius: var(--radius-sm);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .item-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .mono { font-family: var(--font-mono); font-size: 11px; }
+
+    .rescue-pre {
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-primary);
+      border-radius: var(--radius-sm);
+      padding: 9px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-sec);
+      max-height: 190px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* Settings Switches — Linear Precision Hairline Rows */
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .setting-row:last-of-type { border-bottom: none; }
+
+    .setting-info { min-width: 0; }
+    .setting-info strong {
+      display: block;
+      font-size: 12px;
+      font-weight: 550;
+      letter-spacing: -0.01em;
+      color: var(--text-main);
+    }
+    .setting-info span {
+      display: block;
+      font-size: 11px;
+      color: var(--text-dim);
+      margin-top: 1px;
+    }
+
+    .switch {
+      appearance: none;
+      width: 32px;
+      height: 18px;
+      border-radius: 999px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-secondary);
+      position: relative;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    .switch::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: var(--text-ter);
+      transition: transform 0.14s ease, background 0.14s ease;
+    }
+    .switch:checked {
+      background: var(--brand);
+      border-color: var(--brand-border);
+    }
+    .switch:checked::after {
+      transform: translateX(14px);
+      background: #ffffff;
+    }
+
+    .search-bar {
+      display: flex;
+      gap: 6px;
+    }
+    .search-input {
+      flex: 1;
+      min-width: 0;
+      height: 28px;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-primary);
+      border-radius: var(--radius-sm);
+      padding: 0 9px;
+      color: var(--text-main);
+      font-family: inherit;
+      font-size: 12px;
+      outline: none;
+      transition: border-color 0.12s ease, box-shadow 0.12s ease;
+    }
+    .search-input::placeholder { color: var(--text-dim); }
+    .search-input:focus {
+      border-color: var(--brand);
+      box-shadow: 0 0 0 2px rgba(94, 106, 210, 0.25);
+    }
+
+    .toast-banner {
+      position: fixed;
+      bottom: 10px;
+      left: 12px;
+      right: 12px;
+      max-width: 380px;
+      margin-left: auto;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-secondary);
+      border-left: 3px solid var(--emerald);
+      color: var(--text-main);
+      padding: 8px 12px;
+      border-radius: var(--radius-sm);
+      font-size: 11.5px;
+      font-weight: 500;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+      display: none;
+      z-index: 60;
+    }
+  </style>
+</head>
+<body>
+  <div id="studioRoot" class="studio">
+    <!-- Top Workspace Chrome -->
+    <div class="topbar">
+      <div class="brand">
+        <div class="brand-mark">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#7170ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L2 7l10 5 10-5-10-5z"/>
+            <path d="M2 17l10 5 10-5"/>
+            <path d="M2 12l10 5 10-5"/>
+          </svg>
+        </div>
+        <div style="min-width:0;">
+          <div class="brand-title">Billion Context <span class="brand-ver">v3.3.1</span></div>
+          <div id="lblModelSub" class="brand-sub">采样模型加载中 · 动态窗口引擎</div>
+        </div>
+      </div>
+
+      <div class="top-actions">
+        <div class="pill-status" title="上下文窗口每 1.5 秒自动实时同步">
+          <span class="live-dot"></span>
+          <span>实时</span>
+        </div>
+        <div class="pill-status" title="KV-Cache 实时热力与剩余 TTL">
+          <span id="cacheDot" class="dot cold"></span>
+          <span id="lblCachePill">检测中</span>
+        </div>
+        <button id="btnTopRescue" class="btn rescue" type="button" title="生成脱敏崩溃抢救简报">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5"/>
+            <line x1="12" y1="3" x2="12" y2="8.5"/><line x1="12" y1="15.5" x2="12" y2="21"/>
+            <line x1="3" y1="12" x2="8.5" y2="12"/><line x1="15.5" y1="12" x2="21" y2="12"/>
+          </svg>
+          <span>抢救</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Hero Telemetry Grid -->
+    <div class="bento-grid">
+      <!-- Card 1: Linear Precision Context Window -->
+      <div class="bento-card hero-watermark">
+        <div class="card-kicker">
+          <span class="wm-title-group">
+            <span>上下文窗口</span>
+            <span id="lblWindowCap" class="wm-cap-pill">—</span>
+            <span id="badgeSource" class="wm-src-badge dim">同步中</span>
+          </span>
+          <span id="badgePressure" class="tag ok">充裕</span>
+        </div>
+
+        <div class="wm-hero-row">
+          <div id="valHeroPct" class="wm-pct dim">--</div>
+          <div class="wm-fraction-col">
+            <div id="valHeroUsage" class="wm-fraction">同步中…</div>
+            <div id="valHeroRemain" class="wm-remain">剩余 —</div>
+          </div>
+        </div>
+
+        <div class="wm-bar-wrap" title="绿色/蓝色=缓存命中前缀 · 靛蓝=本轮新增输入 · 红线=88% 压缩警戒线">
+          <div id="barCached" class="wm-seg-cached" style="width:0%;"></div>
+          <div id="barUncached" class="wm-seg-fresh" style="width:0%;"></div>
+          <div class="wm-threshold" title="88% 压缩警戒线"></div>
+        </div>
+
+        <div class="wm-stats-grid">
+          <div class="wm-stat-chip">
+            <div class="wm-stat-label"><i class="wm-dot cached"></i><span id="lblStatCached">缓存前缀</span></div>
+            <div id="valStatCached" class="wm-stat-val">—</div>
+          </div>
+          <div class="wm-stat-chip">
+            <div class="wm-stat-label"><i class="wm-dot fresh"></i>本轮新增</div>
+            <div id="valStatUncached" class="wm-stat-val">—</div>
+          </div>
+          <div class="wm-stat-chip">
+            <div class="wm-stat-label">速度</div>
+            <div id="valStatSpeed" class="wm-stat-val">—</div>
+          </div>
+        </div>
+
+        <div id="valWatermarkNote" class="wm-note" style="display:none;"></div>
+      </div>
+
+      <!-- Card 2: KV-Cache Hit & 15-Turn Trend -->
+      <div class="bento-card">
+        <div class="card-kicker">
+          <span>KV-Cache 命中趋势</span>
+          <span id="lblCacheHitRate" class="tag">0.0%</span>
+        </div>
+        <div>
+          <div id="valCacheTtlBig" class="metric-big">已冷却</div>
+          <div id="valCacheUsdSub" class="metric-sub">缓存优惠估算: $0.0000</div>
+        </div>
+        <div id="sparkContainer" class="sparkline" title="最近 15 轮缓存命中率 (绿=高命中, 红=缓存失效)"></div>
+      </div>
+
+      <!-- Card 3: Token Savings & Zero-LLM Folding -->
+      <div class="bento-card">
+        <div class="card-kicker">
+          <span>净省 Token 与 LSM 折叠</span>
+          <span id="lblLsmCount" class="tag purple">LSM 0 块</span>
+        </div>
+        <div>
+          <div id="valSavedBig" class="metric-big">已省 0</div>
+          <div id="valWorkspaceLedger" class="metric-sub">累计: 0 (1 会话)</div>
+        </div>
+        <div class="quick-actions">
+          <button id="btnQuickCheckpoint" class="btn" type="button">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+            </svg>
+            <span>生成续接点</span>
+          </button>
+          <button id="btnQuickFold" class="btn primary" type="button" style="display:none;">折叠推荐区间</button>
+          <button id="btnQuickDistill" class="btn primary" type="button" style="display:none;">蒸馏 T1→T2</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Command-Style Dropdown Navigation (Zero Horizontal Scrollbar) -->
+    <div id="navDropdown" class="nav-dropdown">
+      <button id="navTrigger" class="nav-trigger" type="button" aria-haspopup="listbox" aria-expanded="false">
+        <div class="nav-trigger-left">
+          <span id="navCurIcon" class="nav-icon-box">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3v4m0 14v-4M5.6 5.6l2.8 2.8m7.2 7.2 2.8 2.8M3 12h4m14 0h-4M5.6 18.4l2.8-2.8m7.2-7.2 2.8-2.8"/>
+            </svg>
+          </span>
+          <div class="nav-trigger-text">
+            <div class="nav-trigger-title">
+              <span id="navCurTitle">概览与自动续温</span>
+              <span id="navCurBadge" class="tag" style="display:none;"></span>
+            </div>
+            <div id="navCurSub" class="nav-trigger-sub">按模型自适应保活 · 构成拆解 · 失效归因</div>
+          </div>
+        </div>
+        <svg class="nav-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M6 8l4 4 4-4"/>
+        </svg>
+      </button>
+
+      <div id="navMenu" class="nav-menu" role="listbox">
+        <button class="nav-option active" data-pane="overview" data-title="概览与自动续温" data-sub="按模型自适应保活 · 构成拆解 · 失效归因" type="button">
+          <div class="nav-opt-left">
+            <span class="nav-icon-box">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+              </svg>
+            </span>
+            <div>
+              <div class="nav-opt-title">概览与自动续温</div>
+              <div class="nav-opt-sub">按模型自适应保活 · 构成拆解 · 失效归因</div>
+            </div>
+          </div>
+          <div class="nav-opt-right"><span class="nav-check">✓</span></div>
+        </button>
+
+        <button class="nav-option" data-pane="rescue" data-title="看门狗与崩溃抢救" data-sub="多会话心跳 · 脱敏抢救简报" type="button">
+          <div class="nav-opt-left">
+            <span class="nav-icon-box">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5"/>
+                <line x1="12" y1="3" x2="12" y2="8.5"/><line x1="12" y1="15.5" x2="12" y2="21"/>
+              </svg>
+            </span>
+            <div>
+              <div class="nav-opt-title">看门狗与崩溃抢救</div>
+              <div class="nav-opt-sub">多会话心跳 · 脱敏抢救简报</div>
+            </div>
+          </div>
+          <div class="nav-opt-right">
+            <span id="lblWatchCnt" class="tag" style="display:none;"></span>
+            <span class="nav-check">✓</span>
+          </div>
+        </button>
+
+        <button class="nav-option" data-pane="memory" data-title="记忆树与知识库" data-sub="LSM T1/T2/T3 · Pins · FTS5 检索" type="button">
+          <div class="nav-opt-left">
+            <span class="nav-icon-box">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/>
+              </svg>
+            </span>
+            <div>
+              <div class="nav-opt-title">记忆树与知识库</div>
+              <div class="nav-opt-sub">LSM T1/T2/T3 · Pins · FTS5 检索</div>
+            </div>
+          </div>
+          <div class="nav-opt-right">
+            <span id="lblMemBadge" class="tag purple" style="display:none;"></span>
+            <span class="nav-check">✓</span>
+          </div>
+        </button>
+
+        <button class="nav-option" data-pane="settings" data-title="配额护栏与设置" data-sub="AST 骨架 · Diff 守卫 · Turn-0 体检" type="button">
+          <div class="nav-opt-left">
+            <span class="nav-icon-box">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+              </svg>
+            </span>
+            <div>
+              <div class="nav-opt-title">配额护栏与设置</div>
+              <div class="nav-opt-sub">AST 骨架 · Diff 守卫 · Turn-0 体检</div>
+            </div>
+          </div>
+          <div class="nav-opt-right"><span class="nav-check">✓</span></div>
+        </button>
+      </div>
+    </div>
+
+    <!-- Pane 1: Overview & Per-Model Adaptive Keepalive -->
+    <div id="pane-overview" class="section-pane active">
+      <div class="panel-box">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">自动缓存续温 (Auto-Keepalive)</div>
+            <div class="panel-desc">按模型自动适配与学习真实 KV 缓存 TTL（如 Neon 60m / Flash 8m），临近过期前轻量保活。</div>
+          </div>
+          <span id="lblAdaptiveTtl" class="tag">自适应 TTL: —</span>
+        </div>
+        <div id="keepaliveGroup" class="seg-group">
+          <button class="seg-btn active" data-ka="off" type="button">关闭</button>
+          <button class="seg-btn" data-ka="auto" type="button">自适应</button>
+          <button class="seg-btn" data-ka="4m" type="button">4 分钟</button>
+          <button class="seg-btn" data-ka="9m" type="button">9 分钟</button>
+          <button class="seg-btn" data-ka="15m" type="button">15 分钟</button>
+          <button class="seg-btn" data-ka="55m" type="button">55 分钟</button>
+        </div>
+      </div>
+
+      <div class="panel-box">
+        <div class="panel-head">
+          <span class="panel-title">上下文构成 &amp; 缓存失效归因</span>
+          <span id="lblEndpointModel" class="mono" style="color:var(--text-dim);">—</span>
+        </div>
+        <div id="compTrack" class="comp-track"></div>
+        <div class="comp-legend">
+          <span><i class="swatch" style="background:var(--sky);"></i>文件读取 <strong id="legRead">0</strong></span>
+          <span><i class="swatch" style="background:var(--amber);"></i>终端输出 <strong id="legTerm">0</strong></span>
+          <span><i class="swatch" style="background:var(--indigo);"></i>编辑工具 <strong id="legTool">0</strong></span>
+          <span><i class="swatch" style="background:var(--emerald);"></i>模型输出 <strong id="legOut">0</strong></span>
+        </div>
+        <div id="bustList" style="font-size:11px;color:var(--text-ter);"></div>
+      </div>
+    </div>
+
+    <!-- Pane 2: Session Rescue & Watchdog -->
+    <div id="pane-rescue" class="section-pane">
+      <div class="panel-box">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">会话看门狗与崩溃抢救</div>
+            <div class="panel-desc">追踪多会话心跳与修改文件，卡死或爆窗时一键复制脱敏抢救简报。</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span id="watchdogHealthPill" class="pill">--</span>
+            <button id="btnGenRescue" class="btn primary" type="button">生成并复制简报</button>
+          </div>
+        </div>
+        <div id="rescueBoxWrap" style="display:none;flex-direction:column;gap:6px;">
+          <pre id="rescuePre" class="rescue-pre"></pre>
+        </div>
+        <div id="watchdogList" class="item-list"></div>
+      </div>
+    </div>
+
+    <!-- Pane 3: LSM Memory Tree & FTS5 Vault Search -->
+    <div id="pane-memory" class="section-pane">
+      <div class="panel-box">
+        <div class="panel-head">
+          <span class="panel-title">LSM 分级记忆树 &amp; 跨会话检索</span>
+          <span id="lblMemSummary" class="mono" style="color:var(--text-dim);">T1:0 · T2:0 · T3:0 · Pins:0</span>
+        </div>
+        <div class="search-bar">
+          <input id="vaultSearchInput" class="search-input" type="text" placeholder="检索历史记忆块、Pins 或归档日志…" />
+          <button id="btnVaultSearch" class="btn primary" type="button">检索</button>
+        </div>
+        <div id="memoryList" class="item-list"></div>
+      </div>
+    </div>
+
+    <!-- Pane 4: Quota Guards & Policy Settings -->
+    <div id="pane-settings" class="section-pane">
+      <div class="panel-box">
+        <div>
+          <div class="panel-title">读文件配额护栏模式</div>
+          <div class="panel-desc">超限大文件首读返回 Python AST / 符号骨架（二连读放行），二进制媒体直通。</div>
+        </div>
+        <div id="presetGroup" class="seg-group">
+          <button class="seg-btn active" data-preset="host-45k" type="button">45KB</button>
+          <button class="seg-btn" data-preset="fast-32k" type="button">32KB</button>
+          <button class="seg-btn" data-preset="balanced-16k" type="button">16KB</button>
+          <button class="seg-btn" data-preset="strict-8k" type="button">8KB</button>
+          <button class="seg-btn" data-preset="off" type="button">关闭</button>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>语义级 CLI 降噪 &amp; SHA-256 去重</strong>
+            <span>压缩 git diff / 测试 / Linter 输出至 ≤8.8KB，0% 丢失报错堆栈</span>
+          </div>
+          <input id="swCliFilter" class="switch" type="checkbox" checked />
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>未变更大文件重复读去重</strong>
+            <span>同会话重复整读未修改文件时提醒复用上下文</span>
+          </div>
+          <input id="swDedupReads" class="switch" type="checkbox" checked />
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>增量 Diff 读取守卫 (diff_read)</strong>
+            <span>文件修改后再整读时优先输出 unified diff 差异块</span>
+          </div>
+          <input id="swDiffRead" class="switch" type="checkbox" />
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>敏感凭证阻断与密钥自动脱敏</strong>
+            <span>拦截直读 .env / 私钥，脱敏日志与抢救简报密钥</span>
+          </div>
+          <input id="swSecrets" class="switch" type="checkbox" checked />
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>零前缀污染告警 (UI-Only)</strong>
+            <span>常规窗口提示与死循环仅在 UI 显示，0 Token 污染前缀</span>
+          </div>
+          <input id="swZeroPrefix" class="switch" type="checkbox" checked />
+        </div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;padding-top:4px;flex-wrap:wrap;">
+          <button id="btnAuditPrefix" class="btn" type="button">Turn-0 前缀体检</button>
+          <button id="btnPurgeStale" class="btn" type="button">清理 7 天前缓存</button>
+        </div>
+        <div id="auditResultWrap" style="display:none;margin-top:4px;padding:9px;border-radius:6px;border:1px solid var(--border-primary);background:var(--bg-inset);font-size:11px;line-height:1.55;"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast-banner"></div>
+
+  <script>
+    (function () {
+      let nextId = 1;
+      const pending = new Map();
+      let state = null;
+      let currentPane = "overview";
+      let toastTimer = null;
+      let pollInFlight = false;
+      let liveTtlSec = 0;
+      let liveWarmth = "COLD";
+      let hostCapabilities = {};
+      let boundConversationId = null;
+      let lastRenderedCid = "__init__";
+      let initialized = false;
+      let explicitHostTheme = null;
+
+      // Automatic Host (Antigravity `preload.js` --background luminance) + OS `prefers-color-scheme` theme sync
+      function syncSystemTheme() {
+        if (explicitHostTheme === "light" || explicitHostTheme === "dark") {
+          document.documentElement.setAttribute("data-theme", explicitHostTheme);
+          return;
+        }
+        const rootBgVar = document.documentElement.style.getPropertyValue("--background").trim();
+        let nextTheme = null;
+        if (rootBgVar) {
+          try {
+            const probe = document.createElement("span");
+            probe.style.cssText = "position:absolute;visibility:hidden;pointer-events:none;color:var(--background)";
+            document.documentElement.appendChild(probe);
+            const c = getComputedStyle(probe).color;
+            probe.remove();
+            const nums = (c.match(/[\d.]+/g) || []).map(Number);
+            if (nums.length >= 3) {
+              const scale = c.startsWith("color(") ? 1 : 255;
+              const r = nums[0] / scale;
+              const g = nums[1] / scale;
+              const b = nums[2] / scale;
+              const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+              nextTheme = lum < 0.5 ? "dark" : "light";
+            }
+          } catch (_) {}
+        }
+        if (!nextTheme && window.matchMedia) {
+          nextTheme = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+        }
+        nextTheme = nextTheme || "dark";
+        if (document.documentElement.getAttribute("data-theme") !== nextTheme) {
+          document.documentElement.setAttribute("data-theme", nextTheme);
+        }
+      }
+
+      syncSystemTheme();
+      if (typeof MutationObserver !== "undefined") {
+        new MutationObserver(() => syncSystemTheme()).observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ["style"],
+        });
+      }
+      if (window.matchMedia) {
+        const mqLight = window.matchMedia("(prefers-color-scheme: light)");
+        if (typeof mqLight.addEventListener === "function") {
+          mqLight.addEventListener("change", () => syncSystemTheme());
+        }
+      }
+
+      const urlParams = new URLSearchParams(window.location.search || "");
+      function isSidecarMode() {
+        return typeof window.sidecar !== "undefined";
+      }
+      function getSidecarConvId() {
+        const sc = (window.sidecar && typeof window.sidecar.conversationId === "string")
+          ? window.sidecar.conversationId.trim()
+          : "";
+        const qp = (urlParams.get("conversationId") || "").trim();
+        return sc || qp || "";
+      }
+      async function callBackendAction(action, args) {
+        if (isSidecarMode()) {
+          const f = (window.sidecar && window.sidecar.fetch)
+            ? window.sidecar.fetch.bind(window.sidecar)
+            : window.fetch.bind(window);
+          const conv = getSidecarConvId() || "__empty__";
+          if (action === "app_refresh_estimator" || action === "snapshot") {
+            const res = await f("/api/snapshot?conversationId=" + encodeURIComponent(conv), { method: "GET" });
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return await res.json();
+          }
+          const payload = { action, conversationId: conv, args: Object.assign({ conversation_id: conv }, args || {}) };
+          const res = await f("/api/action", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          return await res.json();
+        }
+        const res = await requestHost("tools/call", { name: action, arguments: args || {} });
+        return parsePayload(res);
+      }
+
+      const studioRoot = document.getElementById("studioRoot");
+      const navDropdown = document.getElementById("navDropdown");
+      const navTrigger = document.getElementById("navTrigger");
+
+      function postToHost(msg) {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage(msg, "*");
+        }
+      }
+
+      function requestHost(method, params) {
+        const id = nextId++;
+        return new Promise((resolve, reject) => {
+          pending.set(id, { resolve, reject });
+          postToHost({ jsonrpc: "2.0", id, method, params: params || {} });
+          setTimeout(() => {
+            if (pending.has(id)) {
+              pending.delete(id);
+              reject(new Error("RPC timeout"));
+            }
+          }, 15000);
+        });
+      }
+
+      function notifyHost(method, params) {
+        postToHost({ jsonrpc: "2.0", method, params: params || {} });
+      }
+
+      function reportSize() {
+        const rect = studioRoot.getBoundingClientRect();
+        notifyHost("ui/notifications/size-changed", {
+          width: Math.ceil(rect.width),
+          height: Math.ceil(rect.height + 16),
+        });
+      }
+
+      function showToast(msg, isError) {
+        const el = document.getElementById("toast");
+        el.textContent = msg;
+        el.style.borderLeftColor = isError ? "var(--coral)" : "var(--emerald)";
+        el.style.display = "block";
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { el.style.display = "none"; }, 2600);
+      }
+
+      function esc(s) {
+        return String(s || "").replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+      }
+
+      function fmtCompact(n) {
+        n = Number(n || 0);
+        if (n >= 1000000) return (n / 1000000).toFixed(1) + "M";
+        if (n >= 1000) return (n / 1000).toFixed(1) + "K";
+        return String(n);
+      }
+
+      function extractHostCid(ctx) {
+        if (!ctx || typeof ctx !== "object") return null;
+        for (const k of ["conversationId", "conversation_id", "cascadeId", "sessionId"]) {
+          if (typeof ctx[k] === "string" && ctx[k].trim()) return ctx[k].trim();
+        }
+        return null;
+      }
+
+      function hasActiveConversationSurface() {
+        if (boundConversationId) return true;
+        return Boolean(hostCapabilities && (hostCapabilities.message || hostCapabilities.updateModelContext));
+      }
+
+      function resetSessionDom() {
+        liveTtlSec = 0;
+        liveWarmth = "COLD";
+        const rw = document.getElementById("rescueBoxWrap");
+        if (rw) rw.style.display = "none";
+        const rp = document.getElementById("rescuePre");
+        if (rp) rp.textContent = "";
+        const vs = document.getElementById("vaultSearchInput");
+        if (vs) vs.value = "";
+        const aw = document.getElementById("auditResultWrap");
+        if (aw) { aw.style.display = "none"; aw.innerHTML = ""; }
+      }
+
+      function applyHostContext(ctx) {
+        if (!ctx) return;
+        if (ctx.theme === "light" || ctx.theme === "dark") {
+          explicitHostTheme = ctx.theme;
+          syncSystemTheme();
+        }
+        const nextCid = extractHostCid(ctx);
+        if (nextCid && nextCid !== boundConversationId) {
+          boundConversationId = nextCid;
+          resetSessionDom();
+          if (initialized) refreshDashboard(true);
+        }
+      }
+
+      // Dropdown Navigation Logic
+      function closeDropdown() {
+        navDropdown.classList.remove("open");
+        navTrigger.setAttribute("aria-expanded", "false");
+      }
+
+      function switchPane(paneId) {
+        currentPane = paneId;
+        document.querySelectorAll(".nav-option").forEach((opt) => {
+          const isMatch = opt.dataset.pane === paneId;
+          opt.classList.toggle("active", isMatch);
+          if (isMatch) {
+            const optIco = opt.querySelector(".nav-icon-box");
+            if (optIco) document.getElementById("navCurIcon").innerHTML = optIco.innerHTML;
+            document.getElementById("navCurTitle").textContent = opt.dataset.title || "";
+            document.getElementById("navCurSub").textContent = opt.dataset.sub || "";
+          }
+        });
+        document.querySelectorAll(".section-pane").forEach((p) => {
+          p.classList.toggle("active", p.id === "pane-" + paneId);
+        });
+        updateTriggerBadge();
+        closeDropdown();
+        setTimeout(reportSize, 40);
+      }
+
+      function updateTriggerBadge() {
+        const badge = document.getElementById("navCurBadge");
+        if (!state) { badge.style.display = "none"; return; }
+        if (currentPane === "rescue") {
+          const cnt = (state.watchdog_sessions || []).length;
+          badge.style.display = cnt ? "inline-flex" : "none";
+          badge.textContent = cnt + " 会话";
+          badge.className = "tag";
+        } else if (currentPane === "memory") {
+          const cnt = (state.blocks || []).length;
+          badge.style.display = cnt ? "inline-flex" : "none";
+          badge.textContent = cnt + " 块";
+          badge.className = "tag purple";
+        } else {
+          badge.style.display = "none";
+        }
+      }
+
+      navTrigger.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const willOpen = !navDropdown.classList.contains("open");
+        navDropdown.classList.toggle("open", willOpen);
+        navTrigger.setAttribute("aria-expanded", String(willOpen));
+        setTimeout(reportSize, 30);
+      });
+
+      document.querySelectorAll(".nav-option").forEach((opt) => {
+        opt.addEventListener("click", () => switchPane(opt.dataset.pane));
+      });
+
+      document.addEventListener("click", (e) => {
+        if (!navDropdown.contains(e.target)) closeDropdown();
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") closeDropdown();
+      });
+
+      function renderAll(data) {
+        if (!data || typeof data !== "object") return;
+        const incomingCid = data.conversation_id || null;
+        if (!isSidecarMode() && initialized && !hasActiveConversationSurface() && incomingCid !== null) {
+          refreshDashboard(true);
+          return;
+        }
+        if (lastRenderedCid !== "__init__" && incomingCid !== lastRenderedCid) {
+          resetSessionDom();
+        }
+        lastRenderedCid = incomingCid;
+        state = data;
+        const est = data.estimator || {};
+        const kv = data.kv_cache || {};
+        const g = data.guard || {};
+        const cfg = data.settings || {};
+        const lsm = data.lsm || {};
+        const tc = lsm.tier_counts || { T1: 0, T2: 0, T3: 0 };
+
+        // Header & Dynamic Model Context Window Label (256K / 512K / 200K / 1M)
+        const isBlank = !incomingCid || Boolean(data.is_empty_session);
+        const winLabel = isBlank ? "—" : (est.window_label || est.physical_window_label || "512K");
+        document.getElementById("lblWindowCap").textContent = winLabel;
+        document.getElementById("lblModelSub").textContent = isBlank
+          ? "新会话就绪 · 发送首条消息后实时统计"
+          : ((est.sample_model_display || "—") + " · " + winLabel + " · #" + String(incomingCid).slice(0, 8));
+        document.getElementById("lblEndpointModel").textContent = est.endpoint_model_display || "—";
+
+        const warmth = kv.warmth || "COLD";
+        liveWarmth = warmth;
+        liveTtlSec = Math.max(0, Number(kv.ttl_remaining_sec || 0));
+        const dotEl = document.getElementById("cacheDot");
+        dotEl.className = "dot " + warmth.toLowerCase();
+        document.getElementById("lblCachePill").textContent = warmth + " · " + (kv.ttl_display || "已冷却");
+
+        // Card 1: Linear Precision Context Window
+        const physTok = Number(est.physical_prompt_tokens || 0);
+        const physWin = Math.max(1, Number(est.physical_window_tokens || 512000));
+        const pct = isBlank ? 0 : Math.max(0, Math.min(100, Number(est.physical_percent_num ?? est.pressure_percent_num ?? 0)));
+        const lvl = isBlank ? "OK" : (est.physical_pressure_level || est.pressure_level || "OK");
+        const src = isBlank ? "empty" : (est.measurement_source || (physTok > 0 ? "exact" : "empty"));
+        const cachedTok = Number(est.cached_tokens || 0);
+        const uncachedTok = Number(est.uncached_tokens || 0);
+
+        const pctEl = document.getElementById("valHeroPct");
+        const usageEl = document.getElementById("valHeroUsage");
+        const remainEl = document.getElementById("valHeroRemain");
+        const srcEl = document.getElementById("badgeSource");
+        const badge = document.getElementById("badgePressure");
+        const barCached = document.getElementById("barCached");
+        const barUncached = document.getElementById("barUncached");
+        const noteEl = document.getElementById("valWatermarkNote");
+
+        const levelMeta = {
+          OK: { text: "充裕", cls: "ok", pctCls: "ok", barCls: "" },
+          SOFT: { text: "适中", cls: "", pctCls: "soft", barCls: "soft" },
+          RECOMMEND: { text: "偏高", cls: "warn", pctCls: "warn", barCls: "warn" },
+          URGENT: { text: "告警", cls: "danger", pctCls: "danger", barCls: "danger" }
+        }[lvl] || { text: "充裕", cls: "ok", pctCls: "ok", barCls: "" };
+
+        badge.textContent = isBlank ? "就绪" : levelMeta.text;
+        badge.className = "tag " + (isBlank ? "ok" : levelMeta.cls);
+
+        if (src === "exact") {
+          srcEl.textContent = "实测";
+          srcEl.className = "wm-src-badge";
+        } else if (src === "post_compact") {
+          srcEl.textContent = "刚压缩";
+          srcEl.className = "wm-src-badge est";
+        } else if (src === "estimated") {
+          srcEl.textContent = "估算";
+          srcEl.className = "wm-src-badge est";
+        } else {
+          srcEl.textContent = "新会话";
+          srcEl.className = "wm-src-badge dim";
+        }
+
+        if (isBlank || physTok <= 0) {
+          pctEl.textContent = isBlank ? "0%" : "—";
+          pctEl.className = "wm-pct dim";
+          usageEl.innerHTML = isBlank ? "新会话待开始" : "等待首轮统计";
+          remainEl.textContent = isBlank ? "等待首条消息" : ("窗口容量 " + winLabel);
+          barCached.style.width = "0%";
+          barUncached.style.width = "0%";
+          barCached.className = "wm-seg-cached";
+          document.getElementById("lblStatCached").textContent = "缓存前缀";
+          document.getElementById("valStatCached").textContent = "—";
+          document.getElementById("valStatUncached").textContent = "—";
+          document.getElementById("valStatSpeed").textContent = isBlank ? "—" : (est.request_speed_display || "—").replace("等待有效请求", "—");
+          noteEl.style.display = "none";
+          noteEl.textContent = "";
+        } else {
+          pctEl.textContent = pct.toFixed(1) + "%";
+          pctEl.className = "wm-pct " + levelMeta.pctCls;
+          usageEl.innerHTML = esc(est.used_display || fmtCompact(physTok)) + ' <span class="wm-denom">/ ' + esc(winLabel) + '</span>';
+          remainEl.textContent = "剩余 " + (est.remaining_display || fmtCompact(Math.max(0, physWin - physTok)));
+
+          let cachedPct = 0;
+          let freshPct = 0;
+          if (src === "exact" && (cachedTok > 0 || uncachedTok > 0)) {
+            cachedPct = Math.max(0, Math.min(100, (cachedTok / physWin) * 100));
+            freshPct = Math.max(0, Math.min(100 - cachedPct, (uncachedTok / physWin) * 100));
+          } else {
+            cachedPct = pct;
+            freshPct = 0;
+          }
+          barCached.style.width = cachedPct.toFixed(2) + "%";
+          barUncached.style.width = freshPct.toFixed(2) + "%";
+          barCached.className = "wm-seg-cached" + (levelMeta.barCls ? (" " + levelMeta.barCls) : "");
+
+          document.getElementById("lblStatCached").textContent =
+            src === "exact" ? ("缓存 " + (est.cache_hit_percent || "0%")) : "缓存前缀";
+          document.getElementById("valStatCached").textContent =
+            src === "exact" ? (est.cached_display || fmtCompact(cachedTok)) : "待实测";
+          document.getElementById("valStatUncached").textContent =
+            src === "exact" ? (est.uncached_display || fmtCompact(uncachedTok)) : "—";
+          document.getElementById("valStatSpeed").textContent =
+            (est.request_speed_display || "—").replace("等待有效请求", "—").replace(/^~/, "");
+
+          if (lvl === "URGENT") {
+            noteEl.style.display = "block";
+            noteEl.className = "wm-note danger";
+            noteEl.textContent = "已达 88% 警戒线，建议先点「生成续接点」再执行 /compact。";
+          } else if (lvl === "RECOMMEND") {
+            noteEl.style.display = "block";
+            noteEl.className = "wm-note warn";
+            noteEl.textContent = "窗口占用偏高（>75%），可点击「折叠」或「生成续接点」留存上下文。";
+          } else {
+            noteEl.style.display = "none";
+            noteEl.textContent = "";
+          }
+        }
+
+        // Card 2: KV-Cache Trend
+        document.getElementById("lblCacheHitRate").textContent = est.cache_hit_percent || "0.0%";
+        document.getElementById("valCacheTtlBig").textContent = warmth === "COLD" ? "已冷却" : (warmth + " · " + (kv.ttl_display || "00:00"));
+        document.getElementById("valCacheUsdSub").textContent = "缓存优惠估算: $" + Number(kv.estimated_cache_usd_saved || 0).toFixed(4);
+
+        const spark = document.getElementById("sparkContainer");
+        const turns = kv.recent_15_turns || [];
+        if (turns.length === 0) {
+          spark.innerHTML = '<div style="font-size:11px;color:var(--text-dim);">等待有效对话轮次…</div>';
+        } else {
+          spark.innerHTML = turns.map((t) => {
+            const h = Math.max(16, Math.min(100, Math.round(Number(t.hit_ratio || 0) * 100)));
+            const cls = Number(t.hit_ratio || 0) < 0.35 ? "spark-bar miss" : "spark-bar";
+            return '<div class="' + cls + '" style="height:' + h + '%;" title="Step ' + esc(t.step_index ?? t.step ?? "") + ': ' + Math.round(t.hit_ratio * 100) + '%"></div>';
+          }).join("");
+        }
+
+        // Card 3: Savings & Quick Actions
+        const activeBlocksCnt = (tc.T1 || 0) + (tc.T2 || 0) + (tc.T3 || 0);
+        document.getElementById("lblLsmCount").textContent = "LSM " + activeBlocksCnt + " 块";
+        document.getElementById("valSavedBig").textContent = "已省 " + (g.combined_saved_display || "0");
+        document.getElementById("valWorkspaceLedger").textContent =
+          "累计: " + (est.workspace_cumulative_display || "0") + " (" + (est.workspace_sessions_count || 1) + " 会话)";
+
+        const foldBtn = document.getElementById("btnQuickFold");
+        const ranges = data.unfolded_compressible_ranges || [];
+        if (ranges.length > 0) {
+          foldBtn.style.display = "inline-flex";
+          foldBtn.dataset.ref = ranges[0].range_ref;
+          foldBtn.textContent = "折叠 " + ranges[0].range_ref;
+        } else {
+          foldBtn.style.display = "none";
+        }
+
+        const distillBtn = document.getElementById("btnQuickDistill");
+        const distillIds = lsm.distill_ready_ids || [];
+        if (distillIds.length >= 4) {
+          distillBtn.style.display = "inline-flex";
+          distillBtn.dataset.ids = distillIds.join(",");
+        } else {
+          distillBtn.style.display = "none";
+        }
+
+        // Context Composition Bar
+        const comp = kv.composition_tokens || {};
+        const cRead = Number(comp.file_reads || 0);
+        const cTerm = Number(comp.terminal ?? comp.terminal_cli ?? 0);
+        const cTool = Number(comp.edits_and_tools || 0);
+        const cOut = Number(comp.model_output ?? comp.assistant_output ?? 0);
+        const cTot = Math.max(1, cRead + cTerm + cTool + cOut);
+        document.getElementById("compTrack").innerHTML = [
+          { v: cRead, c: "var(--sky)" },
+          { v: cTerm, c: "var(--amber)" },
+          { v: cTool, c: "var(--indigo)" },
+          { v: cOut, c: "var(--emerald)" },
+        ].map((s) => '<div class="comp-seg" style="width:' + ((s.v / cTot) * 100).toFixed(1) + '%;background:' + s.c + ';"></div>').join("");
+
+        document.getElementById("legRead").textContent = fmtCompact(cRead);
+        document.getElementById("legTerm").textContent = fmtCompact(cTerm);
+        document.getElementById("legTool").textContent = fmtCompact(cTool);
+        document.getElementById("legOut").textContent = fmtCompact(cOut);
+
+        const busts = kv.bust_events || [];
+        document.getElementById("bustList").innerHTML = busts.length === 0
+          ? '<span style="color:var(--emerald);">近期无明显前缀缓存失效事件，前缀命中稳定。</span>'
+          : "近期缓存失效: " + busts.slice(-3).map((b) => '<span class="tag warn" style="margin-right:4px;">Step ' + esc(b.step_index ?? b.step ?? "?") + " · " + esc(b.label || b.cause || "") + "</span>").join(" ");
+
+        // Keepalive active state & live per-model adaptive TTL indicator
+        const ttlPill = document.getElementById("lblAdaptiveTtl");
+        if (ttlPill) {
+          if (isBlank) {
+            ttlPill.textContent = "按模型自适应";
+            ttlPill.className = "tag";
+          } else {
+            const ttlLbl = kv.effective_ttl_label || (Math.round(Number(kv.effective_ttl_sec || 300) / 60) + " 分钟");
+            const srcMap = {
+              empirical_learned: "实测学习",
+              empirical_tightened: "实测校准",
+              model_default: "模型预设"
+            };
+            const srcTag = srcMap[kv.ttl_source] || "自适应";
+            ttlPill.textContent = "TTL " + ttlLbl + " · " + srcTag;
+            ttlPill.className = "tag " + (kv.ttl_source === "empirical_learned" || kv.ttl_source === "empirical_tightened" ? "ok" : "");
+          }
+        }
+        const wList = data.watchdog_sessions || [];
+        const curLease = wList.find((w) => w.conversation_id === data.conversation_id);
+        const activeKa = (curLease && curLease.keepalive_mode && curLease.keepalive_mode !== "inherit")
+          ? curLease.keepalive_mode
+          : (cfg.keepalive_mode || "off");
+        document.querySelectorAll("#keepaliveGroup .seg-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.ka === activeKa);
+        });
+
+        // Watchdog health & sessions list
+        const wh = g.watchdog_health || {};
+        const whPill = document.getElementById("watchdogHealthPill");
+        if (whPill) {
+          const beatTxt = wh.watchdog_active ? ("守护在线" + (wh.last_beat_age_sec != null ? " " + wh.last_beat_age_sec + "s" : "")) : "守护待机";
+          const apiTxt = wh.agentapi_available ? "agentapi 就绪" : "agentapi 缺失";
+          whPill.textContent = beatTxt + " · " + apiTxt;
+          whPill.className = "pill " + (wh.watchdog_active && wh.agentapi_available ? "hot" : (wh.agentapi_available ? "warm" : "cold"));
+        }
+
+        const watchBadge = document.getElementById("lblWatchCnt");
+        watchBadge.style.display = wList.length ? "inline-flex" : "none";
+        watchBadge.textContent = String(wList.length);
+
+        const memBadge = document.getElementById("lblMemBadge");
+        memBadge.style.display = activeBlocksCnt ? "inline-flex" : "none";
+        memBadge.textContent = activeBlocksCnt + " 块";
+
+        const wContainer = document.getElementById("watchdogList");
+        wContainer.innerHTML = wList.length === 0
+          ? '<div style="color:var(--text-dim);padding:6px;font-size:11.5px;">暂无活跃会话租约</div>'
+          : wList.map((w) => {
+              const pCls = w.stalled ? "danger" : (w.phase === "IDLE" ? "ok" : "warn");
+              const mods = (w.modified_files || []).slice(-4).map((m) => m.split("/").pop()).join(", ") || "无修改文件";
+              return (
+                '<div class="item-card">' +
+                  '<div class="item-top">' +
+                    '<div><span class="tag ' + pCls + '">' + esc(w.phase) + '</span> ' +
+                    '<strong class="mono">' + esc(String(w.conversation_id).slice(0, 12)) + '…</strong></div>' +
+                    '<span style="font-size:11px;color:var(--text-dim);">窗口 ' + w.usage_percent + '% · 测试: ' + esc(w.last_test_status) + '</span>' +
+                  '</div>' +
+                  '<div style="font-size:11px;color:var(--text-ter);">最近更改: ' + esc(mods) + '</div>' +
+                '</div>'
+              );
+            }).join("");
+
+        // Memory blocks & pins
+        if (!document.getElementById("vaultSearchInput").value.trim()) {
+          const blocks = data.blocks || [];
+          const pins = data.pins || [];
+          const memEl = document.getElementById("memoryList");
+          const htmlItems = [];
+          pins.forEach((p) => {
+            htmlItems.push(
+              '<div class="item-card"><div class="item-top"><span class="tag ok">PIN · ' + esc(p.pin_id) +
+              '</span><strong style="font-size:12px;">' + esc(p.title) + '</strong><span class="mono" style="color:var(--text-dim);">' + esc(p.scope) +
+              '</span></div><div style="font-size:11px;color:var(--text-ter);">' + esc(String(p.content || "").slice(0, 140)) + '</div></div>'
+            );
+          });
+          blocks.forEach((b) => {
+            htmlItems.push(
+              '<div class="item-card"><div class="item-top"><span class="tag purple">' + esc(b.tier) + ' · ' + esc(b.block_id) +
+              '</span><strong style="font-size:12px;">' + esc(b.title) + '</strong><span class="mono" style="color:var(--text-dim);">' + esc(b.range_ref) +
+              '</span></div><div style="font-size:11px;color:var(--text-ter);">' + esc(String(b.summary || "").slice(0, 150)) + '</div></div>'
+            );
+          });
+          memEl.innerHTML = htmlItems.length ? htmlItems.join("") : '<div style="color:var(--text-dim);padding:6px;font-size:11.5px;">尚无压缩记忆块或 Pins</div>';
+        }
+        document.getElementById("lblMemSummary").textContent =
+          "T1:" + (tc.T1 || 0) + " · T2:" + (tc.T2 || 0) + " · T3:" + (tc.T3 || 0) + " · Pins:" + (lsm.pins_count || 0);
+
+        // Settings
+        const curPreset = cfg.read_preset || "host-45k";
+        document.querySelectorAll("#presetGroup .seg-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.preset === curPreset);
+        });
+        document.getElementById("swCliFilter").checked = cfg.cli_noise_filter !== false;
+        document.getElementById("swDedupReads").checked = cfg.dedup_reads !== false;
+        document.getElementById("swDiffRead").checked = cfg.diff_read === true;
+        document.getElementById("swSecrets").checked = cfg.protect_secrets !== false;
+        document.getElementById("swZeroPrefix").checked = cfg.zero_prefix_alerts !== false;
+
+        updateTriggerBadge();
+        reportSize();
+      }
+
+      function parsePayload(res) {
+        if (!res) return null;
+        if (res.structuredContent && typeof res.structuredContent === "object") return res.structuredContent;
+        if (Array.isArray(res.content)) {
+          for (const it of res.content) {
+            if (it && it.type === "text" && typeof it.text === "string") {
+              try { return JSON.parse(it.text); } catch (_) {}
+            }
+          }
+        }
+        return null;
+      }
+
+      window.addEventListener("message", (ev) => {
+        const msg = ev.data;
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "theme-change") {
+          explicitHostTheme = null;
+          setTimeout(syncSystemTheme, 0);
+          return;
+        }
+        if (msg.jsonrpc !== "2.0") return;
+        if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
+          const entry = pending.get(msg.id);
+          pending.delete(msg.id);
+          if (msg.error) entry.reject(new Error(msg.error.message || "RPC Error"));
+          else entry.resolve(msg.result);
+          return;
+        }
+        if (msg.method === "ping" && msg.id !== undefined) {
+          postToHost({ jsonrpc: "2.0", id: msg.id, result: {} });
+          return;
+        }
+        if (msg.method === "ui/notifications/tool-input") {
+          const inpArgs = (msg.params && msg.params.arguments) || {};
+          if (typeof inpArgs.conversation_id === "string" && inpArgs.conversation_id.trim()) {
+            const nextCid = inpArgs.conversation_id.trim();
+            if (nextCid !== boundConversationId) {
+              boundConversationId = nextCid;
+              resetSessionDom();
+            }
+          }
+        }
+        if (msg.method === "ui/notifications/tool-result") {
+          const p = parsePayload(msg.params);
+          if (p) renderAll(p);
+        }
+        if (msg.method === "ui/notifications/host-context-changed") {
+          applyHostContext(msg.params);
+        }
+      });
+
+      async function refreshDashboard(silent) {
+        if (pollInFlight) return;
+        pollInFlight = true;
+        try {
+          if (isSidecarMode()) {
+            const curCid = getSidecarConvId() || null;
+            if (lastRenderedCid !== "__init__" && curCid !== lastRenderedCid) {
+              resetSessionDom();
+            }
+            const p = await callBackendAction("app_refresh_estimator", { conversation_id: curCid || "__empty__" });
+            if (p) renderAll(p);
+          } else {
+            let args = {};
+            if (boundConversationId) {
+              args = { conversation_id: boundConversationId };
+            } else if (initialized && !hasActiveConversationSurface()) {
+              args = { conversation_id: "__empty__" };
+            }
+            const p = await callBackendAction("app_refresh_estimator", args);
+            if (p) renderAll(p);
+          }
+        } catch (err) {
+          if (!silent) showToast("刷新失败: " + err.message, true);
+        } finally {
+          pollInFlight = false;
+        }
+      }
+
+      function fmtMMSS(sec) {
+        const s = Math.max(0, Math.floor(sec));
+        const mm = String(Math.floor(s / 60)).padStart(2, "0");
+        const ss = String(s % 60).padStart(2, "0");
+        return mm + ":" + ss;
+      }
+
+      // Live 1.5s automatic synchronization + 1s TTL ticker
+      setInterval(() => {
+        if (!document.hidden && initialized) refreshDashboard(true);
+      }, 1500);
+
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden && initialized) refreshDashboard(true);
+      });
+      window.addEventListener("focus", () => {
+        if (initialized) refreshDashboard(true);
+      });
+
+      setInterval(() => {
+        if (document.hidden || liveTtlSec <= 0 || liveWarmth === "COLD") return;
+        liveTtlSec = Math.max(0, liveTtlSec - 1);
+        const disp = liveTtlSec > 0 ? fmtMMSS(liveTtlSec) : "已冷却";
+        const w = liveTtlSec <= 0 ? "COLD" : liveWarmth;
+        document.getElementById("lblCachePill").textContent = w + " · " + disp;
+        document.getElementById("valCacheTtlBig").textContent = w === "COLD" ? "已冷却" : (w + " · " + disp);
+      }, 1000);
+
+      async function saveSettings(patch) {
+        try {
+          const args = { settings: patch };
+          if (state && state.conversation_id) args.conversation_id = state.conversation_id;
+          const p = await callBackendAction("app_update_settings", args);
+          if (p) renderAll(p);
+          showToast("策略配置已实时生效", false);
+        } catch (err) {
+          showToast("保存失败: " + err.message, true);
+        }
+      }
+
+      async function generateRescueBrief() {
+        if (!state || !state.conversation_id) {
+          showToast("新会话尚无对话记录，发送首条消息后可用", true);
+          return;
+        }
+        try {
+          switchPane("rescue");
+          const args = { conversation_id: state.conversation_id };
+          const p = await callBackendAction("app_build_rescue", args);
+          if (p && p.rescue_markdown) {
+            document.getElementById("rescueBoxWrap").style.display = "flex";
+            document.getElementById("rescuePre").textContent = p.rescue_markdown;
+            try { await navigator.clipboard.writeText(p.rescue_markdown); } catch (_) {}
+            showToast("已生成并复制抢救简报", false);
+            reportSize();
+          }
+        } catch (err) {
+          showToast("抢救简报生成失败: " + err.message, true);
+        }
+      }
+
+      // Wire interactive events
+      document.getElementById("btnTopRescue").addEventListener("click", generateRescueBrief);
+      document.getElementById("btnGenRescue").addEventListener("click", generateRescueBrief);
+
+      document.getElementById("btnQuickCheckpoint").addEventListener("click", async () => {
+        if (!state || !state.conversation_id) {
+          showToast("新会话尚无对话记录，发送首条消息后可用", true);
+          return;
+        }
+        try {
+          const args = { conversation_id: state.conversation_id };
+          const p = await callBackendAction("app_create_checkpoint", args);
+          showToast("已生成无损续接点 " + ((p && p.checkpoint_id) || ""), false);
+        } catch (err) {
+          showToast("生成失败: " + err.message, true);
+        }
+      });
+
+      document.getElementById("btnQuickFold").addEventListener("click", async (e) => {
+        const ref = e.currentTarget.dataset.ref;
+        if (!ref) return;
+        try {
+          const args = { range_ref: ref };
+          if (state && state.conversation_id) args.conversation_id = state.conversation_id;
+          const p = await callBackendAction("app_auto_fold", args);
+          if (p) renderAll(p);
+          const ar = p && p.action_result;
+          const ratio = (ar && ar.compression_ratio) ? (" · 压缩率 " + ar.compression_ratio) : "";
+          showToast("已零耗折叠 " + ref + ratio, false);
+        } catch (err) {
+          showToast("折叠失败: " + err.message, true);
+        }
+      });
+
+      document.getElementById("btnQuickDistill").addEventListener("click", async (e) => {
+        const ids = (e.currentTarget.dataset.ids || "").split(",").filter(Boolean);
+        if (ids.length < 2) return;
+        try {
+          const args = { block_ids: ids };
+          if (state && state.conversation_id) args.conversation_id = state.conversation_id;
+          const p = await callBackendAction("app_auto_distill", args);
+          if (p) renderAll(p);
+          showToast("已零耗蒸馏 " + ids.length + " 块 → T2 里程碑", false);
+        } catch (err) {
+          showToast("蒸馏失败: " + err.message, true);
+        }
+      });
+
+      document.querySelectorAll("#keepaliveGroup .seg-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const args = { mode: btn.dataset.ka };
+            if (state && state.conversation_id) args.conversation_id = state.conversation_id;
+            const p = await callBackendAction("app_set_keepalive", args);
+            if (p) renderAll(p);
+            showToast("自动续温已设为: " + btn.textContent, false);
+          } catch (err) {
+            showToast("设置失败: " + err.message, true);
+          }
+        });
+      });
+
+      document.querySelectorAll("#presetGroup .seg-btn").forEach((btn) => {
+        btn.addEventListener("click", () => saveSettings({ read_preset: btn.dataset.preset }));
+      });
+
+      document.getElementById("swCliFilter").addEventListener("change", (e) => saveSettings({ cli_noise_filter: e.target.checked }));
+      document.getElementById("swDedupReads").addEventListener("change", (e) => saveSettings({ dedup_reads: e.target.checked }));
+      document.getElementById("swDiffRead").addEventListener("change", (e) => saveSettings({ diff_read: e.target.checked }));
+      document.getElementById("swSecrets").addEventListener("change", (e) => saveSettings({ protect_secrets: e.target.checked }));
+      document.getElementById("swZeroPrefix").addEventListener("change", (e) => saveSettings({ zero_prefix_alerts: e.target.checked }));
+
+      document.getElementById("btnAuditPrefix").addEventListener("click", async () => {
+        const wrap = document.getElementById("auditResultWrap");
+        try {
+          const p = await callBackendAction("app_audit_prefix", {});
+          if (!p) throw new Error("体检返回为空");
+          const shaShort = esc(String(p.mcp_sha256 || "").slice(0, 12));
+          const skillTags = (p.skills || []).slice(0, 6).map((s) => '<span class="tag">' + esc(s.name) + ' · ' + s.tokens + 't</span>').join(" ");
+          wrap.style.display = "block";
+          wrap.innerHTML =
+            '<div><strong>MCP Server</strong>: <span class="mono">' + esc(p.mcp_server) + '</span> (' + (p.tool_count || 0) + ' 工具 · <strong>' + (p.mcp_turn0_tokens || 0) + '</strong> tok · <span class="mono">' + shaShort + '…</span>)</div>' +
+            '<div><strong>Skills 扫描</strong>: ' + (p.skills_scanned || 0) + ' 个 · Frontmatter <strong>' + (p.skills_frontmatter_tokens || 0) + '</strong> tok · Turn-0 合计 <strong>' + (p.total_turn0_overhead_tokens || 0) + '</strong> tok</div>' +
+            (skillTags ? '<div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:5px;">' + skillTags + '</div>' : '');
+          reportSize();
+          showToast("已完成 Turn-0 前缀与技能体检", false);
+        } catch (err) {
+          showToast("体检失败: " + err.message, true);
+        }
+      });
+
+      document.getElementById("btnPurgeStale").addEventListener("click", async () => {
+        try {
+          const p = await callBackendAction("app_purge_vault", { scope: "stale" });
+          if (p) renderAll(p);
+          showToast("已清理过期读取记录与旧缓存", false);
+        } catch (err) {
+          showToast("清理失败: " + err.message, true);
+        }
+      });
+
+      async function doSearch() {
+        const q = document.getElementById("vaultSearchInput").value.trim();
+        if (!q) {
+          if (state) renderAll(state);
+          return;
+        }
+        try {
+          const args = { query: q };
+          if (state && state.conversation_id) args.conversation_id = state.conversation_id;
+          const p = await callBackendAction("app_search_context", args);
+          const hits = (p && p.hits) || [];
+          const memEl = document.getElementById("memoryList");
+          memEl.innerHTML = hits.length === 0
+            ? '<div style="color:var(--text-dim);padding:6px;font-size:11.5px;">未找到匹配结果</div>'
+            : hits.map((h) => (
+                '<div class="item-card"><div class="item-top"><span class="tag">' + esc(h.source) + ' · ' + esc(h.ref) +
+                '</span><strong style="font-size:12px;">' + esc(h.title || h.step_type || "") + '</strong></div>' +
+                '<div style="font-size:11px;color:var(--text-ter);">' + esc(h.snippet) + '</div></div>'
+              )).join("");
+          reportSize();
+        } catch (err) {
+          showToast("检索失败: " + err.message, true);
+        }
+      }
+
+      document.getElementById("btnVaultSearch").addEventListener("click", doSearch);
+      document.getElementById("vaultSearchInput").addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
+
+      if (typeof ResizeObserver !== "undefined") {
+        new ResizeObserver(() => reportSize()).observe(studioRoot);
+      }
+
+      async function init() {
+        if (isSidecarMode()) {
+          initialized = true;
+          await refreshDashboard(true);
+          return;
+        }
+        try {
+          const res = await requestHost("ui/initialize", {
+            protocolVersion: "2026-01-26",
+            appInfo: { name: "billion-context-studio", version: "3.3.1" },
+            appCapabilities: { availableDisplayModes: ["inline"] }
+          });
+          if (res) {
+            hostCapabilities = res.hostCapabilities || {};
+            applyHostContext(res.hostContext);
+          }
+          initialized = true;
+          notifyHost("ui/notifications/initialized", {});
+          if (!hasActiveConversationSurface()) {
+            resetSessionDom();
+            refreshDashboard(true);
+          } else {
+            setTimeout(() => { if (!state) refreshDashboard(true); }, 150);
+          }
+          reportSize();
+        } catch (_) {
+          initialized = true;
+          reportSize();
+        }
+      }
+
+      init();
+    })();
+  </script>
+</body>
+</html>

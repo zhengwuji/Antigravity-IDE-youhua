@@ -1,0 +1,636 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>上下文估算</title>
+  <style>
+    :root {
+      --bg-popover: #17181c;
+      --border-popover: rgba(255, 255, 255, 0.10);
+      --bg-btn: #26272c;
+      --bg-btn-hover: #31333a;
+      --border-btn: rgba(255, 255, 255, 0.12);
+      --bg-chip: #24262d;
+      --bg-chip-hover: #30333d;
+      --text-primary: #f1f2f5;
+      --text-secondary: #9ca3af;
+      --text-muted: #8e939f;
+      --ring-track: #6e717a;
+      --accent-ok: #34d399;
+      --accent-soft: #60a5fa;
+      --accent-warn: #fbbf24;
+      --accent-urgent: #f87171;
+      --font-ui: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      background: transparent;
+      color: var(--text-primary);
+      font-family: var(--font-ui);
+      font-size: 13px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .composer-dock {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 4px 2px;
+    }
+
+    /* Upward Popover Card matching reference screenshot 1:1 */
+    .popover-card {
+      width: 100%;
+      max-width: 332px;
+      background: var(--bg-popover);
+      border: 1px solid var(--border-popover);
+      border-radius: 12px;
+      padding: 14px 16px 15px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    }
+
+    .composer-dock.is-closed .popover-card {
+      display: none;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+
+    .title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary);
+      letter-spacing: 0.01em;
+    }
+
+    .close-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      width: 22px;
+      height: 22px;
+      border-radius: 5px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      font-size: 16px;
+      line-height: 1;
+    }
+    .close-btn:hover {
+      color: var(--text-primary);
+      background: rgba(255, 255, 255, 0.07);
+    }
+
+    .rows {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 16px;
+      font-size: 13px;
+    }
+
+    .label {
+      color: var(--text-secondary);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .value {
+      color: var(--text-primary);
+      font-weight: 600;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .value.dash {
+      color: var(--text-secondary);
+      font-weight: 500;
+    }
+
+    .notes {
+      margin-top: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      font-size: 12px;
+      line-height: 1.52;
+      color: var(--text-muted);
+    }
+
+    .acp-more-toggle {
+      margin-top: 9px;
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: #6b7280;
+      font-family: inherit;
+      font-size: 11.5px;
+      cursor: pointer;
+      padding: 0;
+      text-align: left;
+    }
+    .acp-more-toggle:hover {
+      color: var(--text-secondary);
+    }
+
+    .acp-drawer {
+      display: none;
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid rgba(255, 255, 255, 0.07);
+      flex-direction: column;
+      gap: 7px;
+    }
+    .acp-drawer.open {
+      display: flex;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .action-btn {
+      appearance: none;
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      background: var(--bg-chip);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 11.5px;
+      padding: 4px 9px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .action-btn:hover:not(:disabled) {
+      background: var(--bg-chip-hover);
+    }
+    .action-btn:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+
+    .search-row {
+      display: flex;
+      gap: 5px;
+    }
+    .search-input {
+      flex: 1;
+      background: #1f2026;
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      border-radius: 6px;
+      padding: 4px 8px;
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 11.5px;
+      outline: none;
+    }
+    .mini-list {
+      max-height: 130px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+    .mini-item {
+      background: #1e2026;
+      border-radius: 5px;
+      padding: 4px 7px;
+    }
+
+    .toast {
+      font-size: 11.5px;
+      color: var(--accent-ok);
+    }
+    .toast.err { color: var(--accent-urgent); }
+
+    /* Bottom Chat-Bar 32x32 Rounded-Square Button `[ (—) ]` matching screenshot */
+    .chatbar-strip {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .ring-btn {
+      appearance: none;
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      background: var(--bg-btn);
+      border: 1px solid var(--border-btn);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      padding: 0;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .ring-btn:hover {
+      background: var(--bg-btn-hover);
+      border-color: rgba(255, 255, 255, 0.22);
+    }
+
+    .ring-hint {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      user-select: none;
+    }
+    .composer-dock:not(.is-closed) .ring-hint {
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="dockRoot" class="composer-dock">
+    <div class="popover-card" role="dialog" aria-label="上下文估算">
+      <div class="header">
+        <span class="title">上下文估算</span>
+        <button id="closeBtn" class="close-btn" type="button" title="关闭" aria-label="关闭">&times;</button>
+      </div>
+
+      <div class="rows">
+        <div class="row">
+          <span class="label">占用 / 容量</span>
+          <span id="valUsage" class="value">暂不可用</span>
+        </div>
+        <div class="row">
+          <span class="label">采样模型</span>
+          <span id="valSampleModel" class="value">—</span>
+        </div>
+        <div class="row">
+          <span class="label">底层端点模型</span>
+          <span id="valEndpointModel" class="value dash">—</span>
+        </div>
+        <div class="row">
+          <span class="label">最近有效请求速度</span>
+          <span id="valSpeed" class="value">等待有效请求</span>
+        </div>
+        <div class="row">
+          <span class="label">该请求首 token 等待</span>
+          <span id="valTtft" class="value dash">—</span>
+        </div>
+      </div>
+
+      <div class="notes">
+        <p>速度来自请求完成后的元数据，不是瞬时速度。</p>
+        <p id="noteStatus">当前统计不可用，将自动重试；不影响其他增强功能。</p>
+        <p>占用可能在压缩后下降；百分比不代表模型能记住多少内容。</p>
+      </div>
+
+      <button id="toggleDrawerBtn" class="acp-more-toggle" type="button">ACP 压缩与检索 ▸</button>
+
+      <div id="acpDrawer" class="acp-drawer">
+        <div class="actions">
+          <button id="btnRefresh" class="action-btn" type="button">刷新估算</button>
+          <button id="btnCheckpoint" class="action-btn" type="button">生成续接点</button>
+          <button id="btnFold" class="action-btn" type="button" style="display:none;">折叠推荐区间</button>
+        </div>
+        <div class="search-row">
+          <input id="searchInput" class="search-input" type="text" placeholder="跨会话搜索 LSM 压缩块 / 历史..." />
+          <button id="btnSearch" class="action-btn" type="button">检索</button>
+        </div>
+        <div id="miniList" class="mini-list"></div>
+        <div id="toast" class="toast" style="display:none;"></div>
+      </div>
+    </div>
+
+    <!-- Exact 32x32 rounded-square `[ (—) ]` chat-bar button from screenshot -->
+    <div class="chatbar-strip">
+      <button id="ringToggleBtn" class="ring-btn" type="button" title="上下文估算" aria-label="切换上下文估算弹窗">
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <circle cx="10" cy="10" r="7.5" stroke="#6e717a" stroke-width="1.6" />
+          <circle id="ringArc" cx="10" cy="10" r="7.5" stroke="#60a5fa" stroke-width="1.8"
+                  stroke-linecap="round" stroke-dasharray="0 48" transform="rotate(-90 10 10)" />
+          <line id="ringDash" x1="6.8" y1="10" x2="13.2" y2="10" stroke="#b4b8c2" stroke-width="1.7" stroke-linecap="round" />
+        </svg>
+      </button>
+      <span id="ringHint" class="ring-hint">点击图标展开上下文估算</span>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const dockRoot = document.getElementById("dockRoot");
+      const valUsageEl = document.getElementById("valUsage");
+      const valSampleEl = document.getElementById("valSampleModel");
+      const valEndpointEl = document.getElementById("valEndpointModel");
+      const valSpeedEl = document.getElementById("valSpeed");
+      const valTtftEl = document.getElementById("valTtft");
+      const noteStatusEl = document.getElementById("noteStatus");
+      const ringArcEl = document.getElementById("ringArc");
+      const ringDashEl = document.getElementById("ringDash");
+      const ringHintEl = document.getElementById("ringHint");
+      const closeBtn = document.getElementById("closeBtn");
+      const ringToggleBtn = document.getElementById("ringToggleBtn");
+      const toggleDrawerBtn = document.getElementById("toggleDrawerBtn");
+      const acpDrawer = document.getElementById("acpDrawer");
+      const btnRefresh = document.getElementById("btnRefresh");
+      const btnCheckpoint = document.getElementById("btnCheckpoint");
+      const btnFold = document.getElementById("btnFold");
+      const searchInput = document.getElementById("searchInput");
+      const btnSearch = document.getElementById("btnSearch");
+      const miniList = document.getElementById("miniList");
+      const toastEl = document.getElementById("toast");
+
+      const CIRCUMFERENCE = 2 * Math.PI * 7.5; // ~47.12
+      let rpcId = 1;
+      const pending = new Map();
+      let hostCapabilities = {};
+      let latestState = null;
+
+      function escHtml(s) {
+        return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      }
+
+      function nextId() { rpcId += 1; return rpcId; }
+
+      function postToHost(msg) {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage(msg, "*");
+        }
+      }
+
+      function requestHost(method, params) {
+        return new Promise((resolve, reject) => {
+          const id = nextId();
+          pending.set(id, { resolve, reject });
+          postToHost({ jsonrpc: "2.0", id, method, params: params || {} });
+          setTimeout(() => {
+            if (pending.has(id)) {
+              pending.delete(id);
+              reject(new Error("Host RPC timeout: " + method));
+            }
+          }, 12000);
+        });
+      }
+
+      function notifyHost(method, params) {
+        postToHost({ jsonrpc: "2.0", method, params: params || {} });
+      }
+
+      function reportSize() {
+        const h = Math.ceil(dockRoot.getBoundingClientRect().height) + 6;
+        if (h > 0) {
+          notifyHost("ui/notifications/size-changed", { height: h });
+        }
+      }
+
+      function showToast(msg, isErr) {
+        toastEl.textContent = msg;
+        toastEl.className = "toast" + (isErr ? " err" : "");
+        toastEl.style.display = "block";
+        reportSize();
+        setTimeout(() => {
+          toastEl.style.display = "none";
+          reportSize();
+        }, 3800);
+      }
+
+      function renderData(data) {
+        if (!data || typeof data !== "object") return;
+        latestState = data;
+        const est = data.estimator || {};
+        const lsm = data.lsm || {};
+        const level = (est.pressure_level || "OK").toUpperCase();
+
+        const usageText = est.usage_display || "暂不可用";
+        valUsageEl.textContent = usageText;
+        ringHintEl.textContent = usageText === "暂不可用" ? "上下文估算 · 暂不可用" : ("上下文估算 · " + usageText);
+
+        valSampleEl.textContent = est.sample_model_display || "—";
+        const epText = est.endpoint_model_display || "—";
+        valEndpointEl.textContent = epText;
+        valEndpointEl.className = "value" + (epText === "—" ? " dash" : "");
+
+        valSpeedEl.textContent = est.request_speed_display || "等待有效请求";
+        valTtftEl.textContent = est.ttft_display || "—";
+
+        // Ring progress arc update
+        const pct = Math.min(100, Math.max(0, Number(est.pressure_percent_num || 0)));
+        const colors = { OK: "#34d399", SOFT: "#60a5fa", RECOMMEND: "#fbbf24", URGENT: "#f87171" };
+        const arcColor = colors[level] || "#60a5fa";
+        if (usageText !== "暂不可用" && pct > 0) {
+          const filled = Math.max(3, (pct / 100) * CIRCUMFERENCE);
+          ringArcEl.setAttribute("stroke-dasharray", filled.toFixed(1) + " " + CIRCUMFERENCE.toFixed(1));
+          ringArcEl.setAttribute("stroke", arcColor);
+          ringDashEl.setAttribute("stroke", (level === "RECOMMEND" || level === "URGENT") ? arcColor : "#b4b8c2");
+        } else {
+          ringArcEl.setAttribute("stroke-dasharray", "0 48");
+          ringDashEl.setAttribute("stroke", "#b4b8c2");
+        }
+
+        // Dynamic 2nd explanatory line (exact screenshot sentence when unavailable)
+        const tc = lsm.tier_counts || { T1: 0, T2: 0, T3: 0 };
+        const blockCnt = (tc.T1 || 0) + (tc.T2 || 0) + (tc.T3 || 0);
+        if (usageText === "暂不可用") {
+          noteStatusEl.textContent = "当前统计不可用，将自动重试；不影响其他增强功能。";
+        } else if (blockCnt > 0) {
+          noteStatusEl.textContent =
+            "ACP 已折叠 " + blockCnt + " 个记忆块（净省 " + (lsm.net_tokens_saved_display || "0") +
+            " · 缓存命中 " + (est.cache_hit_percent || "0.0%") + "）。";
+        } else {
+          noteStatusEl.textContent =
+            "物理窗口 " + (est.physical_usage_display || "—") +
+            " · 缓存命中 " + (est.cache_hit_percent || "0.0%") + "。";
+        }
+
+        const blocks = data.blocks || [];
+        if (!searchInput.value.trim() && blocks.length > 0) {
+          miniList.innerHTML = blocks.slice(0, 4).map((b) => (
+            '<div class="mini-item"><strong>[' + escHtml(b.tier) + " " + escHtml(b.block_id) + "]</strong> " +
+            escHtml(b.title) + " (" + escHtml(b.range_ref || b.steps) + ")</div>"
+          )).join("");
+        }
+
+        const canMessage = Boolean(hostCapabilities && hostCapabilities.message);
+        const ranges = data.unfolded_compressible_ranges || [];
+        if (canMessage && ranges.length > 0) {
+          btnFold.style.display = "inline-block";
+          btnFold.dataset.ref = String(ranges[0].range_ref || (ranges[0].start_step + ".." + ranges[0].end_step));
+        } else {
+          btnFold.style.display = "none";
+        }
+        reportSize();
+      }
+
+      function parseToolResultPayload(result) {
+        if (!result) return null;
+        if (result.structuredContent && typeof result.structuredContent === "object") {
+          return result.structuredContent;
+        }
+        if (Array.isArray(result.content)) {
+          for (const item of result.content) {
+            if (item && item.type === "text" && typeof item.text === "string") {
+              try {
+                const parsed = JSON.parse(item.text);
+                if (parsed && typeof parsed === "object") return parsed;
+              } catch (_) {}
+            }
+          }
+        }
+        return null;
+      }
+
+      window.addEventListener("message", (event) => {
+        const msg = event.data;
+        if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+
+        if (msg.id !== undefined && msg.method === undefined && pending.has(msg.id)) {
+          const entry = pending.get(msg.id);
+          pending.delete(msg.id);
+          if (msg.error) entry.reject(new Error(msg.error.message || "RPC Error"));
+          else entry.resolve(msg.result);
+          return;
+        }
+        if (msg.method === "ping" && msg.id !== undefined) {
+          postToHost({ jsonrpc: "2.0", id: msg.id, result: {} });
+          return;
+        }
+        if (msg.method === "ui/notifications/tool-result") {
+          const payload = parseToolResultPayload(msg.params);
+          if (payload) renderData(payload);
+        }
+      });
+
+      async function refreshEstimator() {
+        btnRefresh.disabled = true;
+        try {
+          const args = latestState && latestState.conversation_id ? { conversation_id: latestState.conversation_id } : {};
+          const res = await requestHost("tools/call", { name: "app_refresh_estimator", arguments: args });
+          const payload = parseToolResultPayload(res);
+          if (payload) renderData(payload);
+        } catch (err) {
+          showToast("刷新失败: " + err.message, true);
+        } finally {
+          btnRefresh.disabled = false;
+        }
+      }
+
+      async function createCheckpoint() {
+        btnCheckpoint.disabled = true;
+        try {
+          const args = latestState && latestState.conversation_id ? { conversation_id: latestState.conversation_id } : {};
+          const res = await requestHost("tools/call", { name: "app_create_checkpoint", arguments: args });
+          const payload = parseToolResultPayload(res);
+          showToast(payload && payload.checkpoint_id ? "已生成续接点 " + payload.checkpoint_id : "已生成续接点", false);
+        } catch (err) {
+          showToast("生成失败: " + err.message, true);
+        } finally {
+          btnCheckpoint.disabled = false;
+        }
+      }
+
+      async function runSearch() {
+        const q = searchInput.value.trim();
+        if (!q) return;
+        btnSearch.disabled = true;
+        try {
+          const args = { query: q };
+          if (latestState && latestState.conversation_id) args.conversation_id = latestState.conversation_id;
+          const res = await requestHost("tools/call", { name: "app_search_context", arguments: args });
+          const payload = parseToolResultPayload(res);
+          const hits = (payload && payload.hits) || [];
+          miniList.innerHTML = hits.length === 0
+            ? '<div class="mini-item">未找到匹配项</div>'
+            : hits.map((h) => (
+                '<div class="mini-item"><strong>[' + escHtml(h.source) + " " + escHtml(h.ref) + "]</strong> " +
+                escHtml((h.snippet || "").slice(0, 90)) + "</div>"
+              )).join("");
+          reportSize();
+        } catch (err) {
+          showToast("检索失败: " + err.message, true);
+        } finally {
+          btnSearch.disabled = false;
+        }
+      }
+
+      async function requestFold() {
+        const ref = btnFold.dataset.ref;
+        if (!ref) return;
+        btnFold.disabled = true;
+        try {
+          await requestHost("ui/message", {
+            role: "user",
+            content: [{ type: "text", text: "请使用 compress(operation='capture', range_ref='" + ref + "') 折叠已完成步骤。" }]
+          });
+          showToast("已发送折叠指令", false);
+        } catch (err) {
+          showToast("发送失败: " + err.message, true);
+        } finally {
+          btnFold.disabled = false;
+        }
+      }
+
+      closeBtn.addEventListener("click", () => {
+        dockRoot.classList.add("is-closed");
+        reportSize();
+      });
+
+      ringToggleBtn.addEventListener("click", () => {
+        dockRoot.classList.toggle("is-closed");
+        if (!dockRoot.classList.contains("is-closed")) {
+          refreshEstimator();
+        }
+        reportSize();
+      });
+
+      toggleDrawerBtn.addEventListener("click", () => {
+        const open = acpDrawer.classList.toggle("open");
+        toggleDrawerBtn.textContent = open ? "ACP 压缩与检索 ▾" : "ACP 压缩与检索 ▸";
+        reportSize();
+      });
+
+      btnRefresh.addEventListener("click", refreshEstimator);
+      btnCheckpoint.addEventListener("click", createCheckpoint);
+      btnFold.addEventListener("click", requestFold);
+      btnSearch.addEventListener("click", runSearch);
+      searchInput.addEventListener("keydown", (e) => { if (e.key === "Enter") runSearch(); });
+
+      if (typeof ResizeObserver !== "undefined") {
+        new ResizeObserver(() => reportSize()).observe(dockRoot);
+      }
+
+      async function init() {
+        try {
+          const res = await requestHost("ui/initialize", {
+            protocolVersion: "2026-01-26",
+            appInfo: { name: "billion-context-estimator", version: "2.1.0" },
+            appCapabilities: { availableDisplayModes: ["inline"] }
+          });
+          if (res) {
+            hostCapabilities = res.hostCapabilities || {};
+          }
+          notifyHost("ui/notifications/initialized", {});
+          setTimeout(() => { if (!latestState) refreshEstimator(); }, 160);
+          reportSize();
+        } catch (_) {
+          reportSize();
+        }
+      }
+
+      init();
+    })();
+  </script>
+</body>
+</html>
