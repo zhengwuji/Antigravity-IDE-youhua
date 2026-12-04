@@ -1,7 +1,7 @@
 {
   "name": "billion-context",
   "displayName": "Billion Context Studio",
-  "version": "3.3.1",
+  "version": "3.3.2",
   "description": "All-in-one dynamic context compression, per-model adaptive KV-cache protector & session rescue suite for Antigravity: 3-tier LSM + zero-LLM auto-folding, per-model adaptive cache keepalive, AST/semantic CLI/read quota guards, batched search/outlines/checks, crash rescue, and native Sidecar Studio UI.",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/ranxianglei/billion-context",

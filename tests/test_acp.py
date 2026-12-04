@@ -776,6 +776,65 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         guard.ctx_purge(scope="session", conversation_id="conv-v3-diff")
         self.assertIsNone(guard.check_and_record_cli_dedup("conv-v3-diff", "pytest", rep_out, 0))
 
+    def test_chatbar_widget_low_cpu_optimizations(self) -> None:
+        from unittest.mock import patch
+        from scripts import chatbar_widget as cw
+
+        # 1) Host exe matching supports both Antigravity.exe and Antigravity IDE.exe
+        self.assertTrue(cw._is_antigravity_exe_name("Antigravity.exe"))
+        self.assertTrue(cw._is_antigravity_exe_name("Antigravity IDE.exe"))
+        self.assertFalse(cw._is_antigravity_exe_name("chrome.exe"))
+        self.assertFalse(cw._is_antigravity_exe_name(""))
+
+        # 2) LRU cache prevents recomputing identical SDF button / progress bar PPM buffers
+        cw.render_aa_button_ppm.cache_clear()
+        ppm1 = cw.render_aa_button_ppm(30, 50.0, True, (16, 185, 129), (56, 189, 248), False, False)
+        ppm2 = cw.render_aa_button_ppm(30, 50.0, True, (16, 185, 129), (56, 189, 248), False, False)
+        self.assertIs(ppm1, ppm2)
+        self.assertGreaterEqual(cw.render_aa_button_ppm.cache_info().hits, 1)
+
+        cw.render_aa_progress_bar_ppm.cache_clear()
+        bar1 = cw.render_aa_progress_bar_ppm(316, 6, 50.0, (16, 185, 129))
+        bar2 = cw.render_aa_progress_bar_ppm(316, 6, 50.0, (16, 185, 129))
+        self.assertIs(bar1, bar2)
+        self.assertGreaterEqual(cw.render_aa_progress_bar_ppm.cache_info().hits, 1)
+
+        # 3) Dirty check skips redundant PhotoImage rebuilds, hidden state skips polling, and absent host auto-exits
+        store = ACPStore(data_dir=self.data_dir)
+        store.register_session(
+            conversation_id="conv-opt-1",
+            transcript_path=str(self.tx_path),
+            artifact_dir=str(self.tmp_path / "conv_opt"),
+            workspace_paths=[str(self.tmp_path)],
+            model_name="gemini-4-carbon-high",
+        )
+        app = cw.ContextEstimatorApp(data_dir=self.data_dir, poll_ms=60000, auto_dock=False)
+        try:
+            first_photo = app._btn_photo
+            app._render_orb()
+            self.assertIs(app._btn_photo, first_photo)
+
+            # Hidden state skips polling completely
+            app._hidden_by_focus = True
+            self.assertFalse(app._poll_once(force=False))
+
+            # Visible + unchanged signature skips redundant full poll
+            app._hidden_by_focus = False
+            app._last_snapshot_sig = app._compute_live_data_sig()
+            self.assertFalse(app._poll_once(force=False))
+            self.assertTrue(app._poll_once(force=True))
+
+            # Absent host auto-exits after HOST_ABSENT_EXIT_SEC
+            app._hidden_by_focus = True
+            with patch.object(cw, "is_antigravity_process_running", return_value=False):
+                self.assertTrue(app._check_host_alive_once())
+                app._host_absent_since = (app._host_absent_since or 0.0) - (app.HOST_ABSENT_EXIT_SEC + 1.0)
+                self.assertFalse(app._check_host_alive_once())
+                self.assertTrue(app._quitting)
+        finally:
+            if not app._quitting:
+                app.quit()
+
 
 if __name__ == "__main__":
     unittest.main()

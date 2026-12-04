@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import functools
 import json
 import math
 import os
 import sys
+import time
 import tkinter as tk
 from pathlib import Path
 from typing import Any
@@ -183,6 +185,7 @@ def apply_circular_window_region(widget: tk.Wm, diameter: int) -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=64)
 def render_aa_button_ppm(
     size: int,
     pct: float,
@@ -249,6 +252,7 @@ def render_aa_button_ppm(
     return header + bytes(buf)
 
 
+@functools.lru_cache(maxsize=64)
 def render_aa_progress_bar_ppm(width: int, height: int, pct: float, fill_rgb: tuple[int, int, int]) -> bytes:
     """Render a silky-smooth anti-aliased rounded pill progress bar as P6 PPM."""
     w = max(40, width)
@@ -289,26 +293,51 @@ def render_aa_progress_bar_ppm(width: int, height: int, pct: float, fill_rgb: tu
 
 
 # ------------------------------------------------------------------
-# Win32 Host Window Locator & Docking Math
+# Win32 Host Window Locator & Docking Math (Low-Overhead Cached API)
 # ------------------------------------------------------------------
 
-_EXCLUDED_EXES = {
+_EXCLUDED_EXES = frozenset({
     "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
     "code.exe", "cursor.exe", "explorer.exe", "powershell.exe", "pwsh.exe",
     "cmd.exe", "windowsterminal.exe", "python.exe", "pythonw.exe", "notepad.exe",
-}
+})
+
+_ANTIGRAVITY_EXES = frozenset({
+    "antigravity.exe",
+    "antigravity ide.exe",
+})
+
+_PID_EXE_CACHE_TTL_SEC = 30.0
+_PID_EXE_CACHE: dict[int, tuple[float, str]] = {}
+_WIN32_API_READY = False
+_WIN32_WNDENUMPROC: Any = None
 
 
-def _get_hwnd_process_name(hwnd: int) -> str:
-    if sys.platform != "win32" or not hwnd:
-        return ""
+def _init_win32_api() -> bool:
+    """Bind ctypes signatures once at module level to avoid per-tick overhead."""
+    global _WIN32_API_READY, _WIN32_WNDENUMPROC
+    if sys.platform != "win32":
+        return False
+    if _WIN32_API_READY:
+        return True
     try:
         from ctypes import wintypes
 
         u32 = ctypes.windll.user32
         k32 = ctypes.windll.kernel32
+
+        u32.GetForegroundWindow.restype = wintypes.HWND
+        u32.IsWindow.argtypes = [wintypes.HWND]
+        u32.IsWindow.restype = wintypes.BOOL
+        u32.IsWindowVisible.argtypes = [wintypes.HWND]
+        u32.IsWindowVisible.restype = wintypes.BOOL
+        u32.IsIconic.argtypes = [wintypes.HWND]
+        u32.IsIconic.restype = wintypes.BOOL
+        u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        u32.GetWindowRect.restype = wintypes.BOOL
         u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
         u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
         k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         k32.OpenProcess.restype = wintypes.HANDLE
         k32.QueryFullProcessImageNameW.argtypes = [
@@ -318,55 +347,174 @@ def _get_hwnd_process_name(hwnd: int) -> str:
             ctypes.POINTER(wintypes.DWORD),
         ]
         k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.GetExitCodeProcess.restype = wintypes.BOOL
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
         k32.CloseHandle.restype = wintypes.BOOL
 
+        _WIN32_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        _WIN32_API_READY = True
+        return True
+    except Exception:
+        return False
+
+
+def _is_antigravity_exe_name(exe: str) -> bool:
+    low = (exe or "").strip().lower()
+    if not low or low in _EXCLUDED_EXES:
+        return False
+    return low in _ANTIGRAVITY_EXES
+
+
+def _get_hwnd_process_name(hwnd: int) -> str:
+    if not hwnd or not _init_win32_api():
+        return ""
+    try:
+        from ctypes import wintypes
+
+        u32 = ctypes.windll.user32
+        k32 = ctypes.windll.kernel32
+
         pid = wintypes.DWORD(0)
         u32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
-        if not pid.value:
+        pid_val = int(pid.value)
+        if not pid_val:
             return ""
-        handle = k32.OpenProcess(0x1000, False, pid.value)
-        if not handle:
-            return ""
-        try:
-            buf_len = wintypes.DWORD(512)
-            buf = ctypes.create_unicode_buffer(512)
-            if k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
-                return Path(buf.value).name.lower()
-        finally:
-            k32.CloseHandle(handle)
+
+        now = time.monotonic()
+        cached = _PID_EXE_CACHE.get(pid_val)
+        if cached is not None and (now - cached[0]) < _PID_EXE_CACHE_TTL_SEC:
+            return cached[1]
+
+        exe_name = ""
+        handle = k32.OpenProcess(0x1000, False, pid_val)
+        if handle:
+            try:
+                buf_len = wintypes.DWORD(512)
+                buf = ctypes.create_unicode_buffer(512)
+                if k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
+                    exe_name = Path(buf.value).name.lower()
+            finally:
+                k32.CloseHandle(handle)
+
+        if len(_PID_EXE_CACHE) > 256:
+            expired = [k for k, (ts, _) in _PID_EXE_CACHE.items() if (now - ts) >= _PID_EXE_CACHE_TTL_SEC]
+            for k in expired:
+                _PID_EXE_CACHE.pop(k, None)
+            if len(_PID_EXE_CACHE) > 256:
+                _PID_EXE_CACHE.clear()
+        _PID_EXE_CACHE[pid_val] = (now, exe_name)
+        return exe_name
     except Exception:
-        pass
-    return ""
+        return ""
 
 
 def _is_antigravity_process_hwnd(hwnd: int) -> bool:
-    exe = _get_hwnd_process_name(hwnd)
-    if not exe or exe in _EXCLUDED_EXES:
-        return False
-    return exe == "antigravity.exe"
+    return _is_antigravity_exe_name(_get_hwnd_process_name(hwnd))
 
 
-def find_antigravity_window_rect(own_hwnds: set[int] | None = None) -> tuple[int, tuple[int, int, int, int], bool] | None:
-    """Strictly locate the Antigravity application window by process executable name."""
-    if sys.platform != "win32":
+def _get_valid_host_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    if not hwnd or not _init_win32_api():
         return None
     try:
         from ctypes import wintypes
 
         u32 = ctypes.windll.user32
-        u32.GetForegroundWindow.restype = wintypes.HWND
-        u32.IsWindowVisible.argtypes = [wintypes.HWND]
-        u32.IsWindowVisible.restype = wintypes.BOOL
-        u32.IsIconic.argtypes = [wintypes.HWND]
-        u32.IsIconic.restype = wintypes.BOOL
-        u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-        u32.GetWindowRect.restype = wintypes.BOOL
+        if not u32.IsWindow(hwnd) or not u32.IsWindowVisible(hwnd) or u32.IsIconic(hwnd):
+            return None
+        rect = wintypes.RECT()
+        if not u32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        if (rect.right - rect.left) < 420 or (rect.bottom - rect.top) < 360:
+            return None
+        return (rect.left, rect.top, rect.right, rect.bottom)
+    except Exception:
+        return None
 
+
+def is_antigravity_process_running() -> bool:
+    """Fast Toolhelp32 snapshot check for whether any Antigravity IDE host process is alive."""
+    if sys.platform != "win32":
+        return True
+    try:
+        from ctypes import wintypes
+
+        TH32CS_SNAPPROCESS = 0x00000002
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wintypes.BOOL
+
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == INVALID_HANDLE_VALUE:
+            return True
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                if _is_antigravity_exe_name(entry.szExeFile):
+                    return True
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+            return False
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        return True
+
+
+def find_antigravity_window_rect(
+    own_hwnds: set[int] | None = None,
+    *,
+    foreground_only: bool = False,
+    cached_host_hwnd: int = 0,
+) -> tuple[int, tuple[int, int, int, int], bool] | None:
+    """Locate the Antigravity window using an O(1) foreground fast-path before falling back to EnumWindows."""
+    if not _init_win32_api():
+        return None
+    try:
+        u32 = ctypes.windll.user32
         fg_hwnd = int(u32.GetForegroundWindow() or 0)
         own_set = own_hwnds or set()
+
+        # Fast-path 1: Foreground window itself is an Antigravity host window (zero EnumWindows)
+        if fg_hwnd and fg_hwnd not in own_set and _is_antigravity_process_hwnd(fg_hwnd):
+            rect = _get_valid_host_rect(fg_hwnd)
+            if rect is not None:
+                return fg_hwnd, rect, True
+
+        # Fast-path 2: User clicked our own HUD button/popover -> reuse cached host hwnd
+        if fg_hwnd and fg_hwnd in own_set and cached_host_hwnd:
+            if _is_antigravity_process_hwnd(cached_host_hwnd):
+                rect = _get_valid_host_rect(cached_host_hwnd)
+                if rect is not None:
+                    return cached_host_hwnd, rect, True
+
+        # Fast-path 3: Caller only needs foreground tracking (button stays hidden when another app is active)
+        if foreground_only and fg_hwnd not in own_set:
+            return None
+
+        # Slow-path fallback (only when explicitly requested or when own HUD is active without cached host)
         candidates: list[tuple[int, int, tuple[int, int, int, int]]] = []
-        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
         def _cb(hwnd: int, _lparam: int) -> bool:
             hi = int(hwnd or 0)
@@ -376,16 +524,14 @@ def find_antigravity_window_rect(own_hwnds: set[int] | None = None) -> tuple[int
                 return True
             if not _is_antigravity_process_hwnd(hi):
                 return True
-            rect = wintypes.RECT()
-            if not u32.GetWindowRect(hi, ctypes.byref(rect)):
-                return True
-            if (rect.right - rect.left) < 420 or (rect.bottom - rect.top) < 360:
+            rect = _get_valid_host_rect(hi)
+            if rect is None:
                 return True
             prio = 0 if hi == fg_hwnd else 1
-            candidates.append((prio, hi, (rect.left, rect.top, rect.right, rect.bottom)))
+            candidates.append((prio, hi, rect))
             return True
 
-        u32.EnumWindows(WNDENUMPROC(_cb), 0)
+        u32.EnumWindows(_WIN32_WNDENUMPROC(_cb), 0)
         if not candidates:
             return None
         candidates.sort(key=lambda item: item[0])
@@ -440,30 +586,76 @@ def compute_docked_position(
     return x, y
 
 
-def fetch_snapshot(store: ACPStore, conversation_id: str | None = None) -> dict[str, Any]:
+_BRAIN_SCAN_INTERVAL_SEC = 10.0
+_BRAIN_SCAN_STATE: dict[str, Any] = {
+    "last_scan_mono": 0.0,
+    "brain_mtime_ns": 0,
+    "newest_cid": None,
+    "newest_tpath": None,
+}
+
+
+def _stat_sig(path: Path | None) -> tuple[int, int] | None:
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def fetch_snapshot(
+    store: ACPStore,
+    conversation_id: str | None = None,
+    *,
+    force_scan: bool = False,
+) -> dict[str, Any]:
     sess = store.resolve_session(conversation_id)
     is_live_default = store.data_dir.resolve() == DEFAULT_PLUGIN_DATA.resolve()
     app_data = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR", ""))
     brain_dir = app_data / "brain" if app_data else None
     if not conversation_id and (is_live_default or sess is None) and brain_dir and brain_dir.exists():
-        newest: tuple[float, str, Path] | None = None
-        for sub in brain_dir.iterdir():
-            if not sub.is_dir():
-                continue
-            tpath = sub / ".system_generated" / "logs" / "transcript.jsonl"
-            if tpath.exists():
-                mtime = tpath.stat().st_mtime
+        now = time.monotonic()
+        try:
+            brain_mtime_ns = brain_dir.stat().st_mtime_ns
+        except OSError:
+            brain_mtime_ns = 0
+
+        need_scan = (
+            force_scan
+            or sess is None
+            or brain_mtime_ns != _BRAIN_SCAN_STATE["brain_mtime_ns"]
+            or (now - _BRAIN_SCAN_STATE["last_scan_mono"]) >= _BRAIN_SCAN_INTERVAL_SEC
+        )
+        if need_scan:
+            newest: tuple[float, str, Path] | None = None
+            for sub in brain_dir.iterdir():
+                if not sub.is_dir():
+                    continue
+                tpath = sub / ".system_generated" / "logs" / "transcript.jsonl"
+                try:
+                    mtime = tpath.stat().st_mtime
+                except OSError:
+                    continue
                 if newest is None or mtime > newest[0]:
                     newest = (mtime, sub.name, tpath)
-        if newest is not None:
-            _, cid, tpath = newest
+            _BRAIN_SCAN_STATE["last_scan_mono"] = now
+            _BRAIN_SCAN_STATE["brain_mtime_ns"] = brain_mtime_ns
+            if newest is not None:
+                _BRAIN_SCAN_STATE["newest_cid"] = newest[1]
+                _BRAIN_SCAN_STATE["newest_tpath"] = newest[2]
+
+        cid = _BRAIN_SCAN_STATE["newest_cid"]
+        tpath = _BRAIN_SCAN_STATE["newest_tpath"]
+        if cid and tpath:
             if sess is None or sess.get("conversation_id") != cid:
                 store.register_session(
                     conversation_id=cid,
                     transcript_path=str(tpath),
                     artifact_dir=str(brain_dir / cid),
                 )
-                conversation_id = cid
+            conversation_id = cid
     return store.get_estimator_snapshot(conversation_id=conversation_id)
 
 
@@ -476,9 +668,12 @@ class ContextEstimatorApp:
 
     BTN_SIZE = 30
     ORB_SIZE = 30
-    POLL_MS = 2200
-    DOCK_MS = 140
-    KEEPALIVE_TICK_MS = 12000
+    POLL_MS = 3000
+    DOCK_MS = 250
+    DOCK_HIDDEN_MS = 600
+    KEEPALIVE_TICK_MS = 30000
+    HOST_ALIVE_CHECK_MS = 10000
+    HOST_ABSENT_EXIT_SEC = 30.0
 
     DEFAULT_REL_RIGHT = 152
     DEFAULT_REL_BOTTOM = 24
@@ -493,8 +688,17 @@ class ContextEstimatorApp:
         self.store = ACPStore(data_dir=self.data_dir)
         self.poll_ms = poll_ms
         self.auto_dock = auto_dock
-        self.snapshot: dict[str, Any] = fetch_snapshot(self.store)
+        self.snapshot: dict[str, Any] = fetch_snapshot(self.store, force_scan=True)
         self._ttl_local_sec: int = int((self.snapshot.get("kv_cache") or {}).get("ttl_remaining_sec") or 0)
+        self._host_hwnd: int = 0
+        self._host_absent_since: float | None = None
+        self._last_orb_render_key: tuple[Any, ...] | None = None
+        self._last_bar_render_key: tuple[Any, ...] | None = None
+        self._last_pill_state: tuple[str, str] | None = None
+        self._last_snapshot_sig: tuple[Any, ...] | None = None
+        self._last_heartbeat_mono: float = 0.0
+        self._last_heartbeat_detail: str = ""
+        self._quitting: bool = False
 
         self.root = tk.Tk()
         self.root.title("Billion Context ChatBarBtn")
@@ -530,6 +734,7 @@ class ContextEstimatorApp:
         if self.auto_dock:
             self._sync_dock_to_host()
             self._schedule_dock_tick()
+            self._schedule_host_watchdog()
         self._schedule_poll()
         self._schedule_second_ticker()
         self._schedule_keepalive_daemon()
@@ -631,11 +836,12 @@ class ContextEstimatorApp:
         self.menu.add_command(label="重置到对话栏默认位置", command=self._reset_position)
         self.menu.add_command(label="退出对话栏按钮", command=self.quit)
 
-    def _render_orb(self) -> None:
+    def _render_orb(self, *, force: bool = False) -> None:
         est = self.snapshot.get("estimator", {})
         kv = self.snapshot.get("kv_cache", {})
         level = str(est.get("pressure_level") or "OK").upper()
         pct = min(100.0, max(0.0, float(est.get("pressure_percent_num") or 0.0)))
+        pct_q = round(pct * 2.0) / 2.0
         has_usage = est.get("usage_display") not in (None, "", "暂不可用")
         warmth = str(kv.get("warmth") or "COLD").upper()
         if self._ttl_local_sec <= 0:
@@ -643,9 +849,14 @@ class ContextEstimatorApp:
         elif self._ttl_local_sec <= 75:
             warmth = "COOLING"
 
+        render_key = (pct_q, has_usage, level, warmth, self._hovered, self.popover_open)
+        if not force and render_key == self._last_orb_render_key and self._btn_photo is not None:
+            return
+        self._last_orb_render_key = render_key
+
         ppm = render_aa_button_ppm(
             size=self.BTN_SIZE,
-            pct=pct,
+            pct=pct_q,
             has_usage=has_usage,
             arc_rgb=LEVEL_RGB.get(level, LEVEL_RGB["OK"]),
             warmth_rgb=WARMTH_RGB.get(warmth, WARMTH_RGB["COLD"]),
@@ -680,17 +891,23 @@ class ContextEstimatorApp:
     def _sync_dock_to_host(self) -> None:
         if self._drag_origin is not None:
             return
-        found = find_antigravity_window_rect(own_hwnds=self._collect_own_hwnds())
+        found = find_antigravity_window_rect(
+            own_hwnds=self._collect_own_hwnds(),
+            foreground_only=True,
+            cached_host_hwnd=self._host_hwnd,
+        )
         if found is None:
-            # Antigravity is closed or minimized -> strictly hide button & popover
+            # Antigravity is not foreground, minimized, or closed -> strictly hide button & popover
             if self.popover_open:
                 self.close_popover()
             if not self._hidden_by_focus:
                 self.root.withdraw()
                 self._hidden_by_focus = True
             return
-        _hwnd, rect, is_fg = found
+        hwnd, rect, is_fg = found
+        self._host_hwnd = hwnd
         self._last_host_rect = rect
+        self._host_absent_since = None
 
         if not is_fg:
             # User switched to another app -> immediately hide both popover and circle button
@@ -701,10 +918,12 @@ class ContextEstimatorApp:
                 self._hidden_by_focus = True
             return
 
+        became_visible = False
         if self._hidden_by_focus:
             self.root.deiconify()
             self.root.attributes("-topmost", True)
             self._hidden_by_focus = False
+            became_visible = True
 
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
@@ -717,15 +936,49 @@ class ContextEstimatorApp:
             if self.popover_open and self.popover:
                 self._position_popover()
 
+        if became_visible:
+            # Refresh snapshot promptly when returning to Antigravity after being hidden
+            self._poll_once(force=True)
+
     def _schedule_dock_tick(self) -> None:
         def _dock_loop() -> None:
             try:
                 self._sync_dock_to_host()
             except Exception:
                 pass
-            self.root.after(self.DOCK_MS, _dock_loop)
+            delay = self.DOCK_HIDDEN_MS if self._hidden_by_focus else self.DOCK_MS
+            self.root.after(delay, _dock_loop)
 
         self.root.after(self.DOCK_MS, _dock_loop)
+
+    def _check_host_alive_once(self) -> bool:
+        """Return False and quit if no Antigravity host process has been running for HOST_ABSENT_EXIT_SEC."""
+        if not self._hidden_by_focus:
+            self._host_absent_since = None
+            return True
+        if is_antigravity_process_running():
+            self._host_absent_since = None
+            return True
+        now = time.monotonic()
+        if self._host_absent_since is None:
+            self._host_absent_since = now
+            return True
+        if (now - self._host_absent_since) >= self.HOST_ABSENT_EXIT_SEC:
+            self.quit()
+            return False
+        return True
+
+    def _schedule_host_watchdog(self) -> None:
+        def _watch_loop() -> None:
+            alive = True
+            try:
+                alive = self._check_host_alive_once()
+            except Exception:
+                alive = True
+            if alive:
+                self.root.after(self.HOST_ALIVE_CHECK_MS, _watch_loop)
+
+        self.root.after(self.HOST_ALIVE_CHECK_MS, _watch_loop)
 
     def _on_press(self, event: tk.Event) -> None:
         self._drag_origin = (event.x_root, event.y_root)
@@ -801,8 +1054,11 @@ class ContextEstimatorApp:
         self._render_orb()
 
     def open_popover(self) -> None:
-        self.snapshot = fetch_snapshot(self.store)
+        self.snapshot = fetch_snapshot(self.store, force_scan=True)
+        self._last_snapshot_sig = self._compute_live_data_sig()
         self._ttl_local_sec = int((self.snapshot.get("kv_cache") or {}).get("ttl_remaining_sec") or 0)
+        self._last_bar_render_key = None
+        self._last_pill_state = None
         self._render_orb()
 
         if self.popover is not None:
@@ -1043,11 +1299,15 @@ class ContextEstimatorApp:
         if self._ttl_local_sec > 0:
             mm, ss = divmod(self._ttl_local_sec, 60)
             if self._ttl_local_sec <= 75:
-                self.lbl_cache_pill.configure(text=f"⏳ {mm:02d}:{ss:02d} · {hit}", fg=LEVEL_HEX["RECOMMEND"])
+                state = (f"⏳ {mm:02d}:{ss:02d} · {hit}", LEVEL_HEX["RECOMMEND"])
             else:
-                self.lbl_cache_pill.configure(text=f"🔥 缓存热 {mm:02d}:{ss:02d} · {hit}", fg=LEVEL_HEX["OK"])
+                state = (f"🔥 缓存热 {mm:02d}:{ss:02d} · {hit}", LEVEL_HEX["OK"])
         else:
-            self.lbl_cache_pill.configure(text=f"缓存已冷却 · {hit}", fg=TEXT_MUTED)
+            state = (f"缓存已冷却 · {hit}", TEXT_MUTED)
+        if state == self._last_pill_state:
+            return
+        self._last_pill_state = state
+        self.lbl_cache_pill.configure(text=state[0], fg=state[1])
 
     def _render_popover_values(self) -> None:
         if not self.popover_open or not self.popover:
@@ -1060,14 +1320,18 @@ class ContextEstimatorApp:
 
         level = str(est.get("pressure_level") or "OK").upper()
         pct = min(100.0, max(0.0, float(est.get("pressure_percent_num") or 0.0)))
+        pct_q = round(pct * 2.0) / 2.0
 
-        # Anti-aliased progress bar
-        bar_ppm = render_aa_progress_bar_ppm(
-            self.bar_width, 6, pct, LEVEL_RGB.get(level, LEVEL_RGB["OK"])
-        )
-        self._bar_photo = tk.PhotoImage(data=bar_ppm)
-        self.bar_canvas.delete("all")
-        self.bar_canvas.create_image(0, 0, image=self._bar_photo, anchor="nw")
+        # Anti-aliased progress bar (dirty-checked & LRU-cached)
+        bar_key = (self.bar_width, pct_q, level)
+        if bar_key != self._last_bar_render_key or self._bar_photo is None:
+            self._last_bar_render_key = bar_key
+            bar_ppm = render_aa_progress_bar_ppm(
+                self.bar_width, 6, pct_q, LEVEL_RGB.get(level, LEVEL_RGB["OK"])
+            )
+            self._bar_photo = tk.PhotoImage(data=bar_ppm)
+            self.bar_canvas.delete("all")
+            self.bar_canvas.create_image(0, 0, image=self._bar_photo, anchor="nw")
 
         tc = lsm.get("tier_counts", {})
         tot_blocks = int(tc.get("T1", 0)) + int(tc.get("T2", 0)) + int(tc.get("T3", 0))
@@ -1154,9 +1418,10 @@ class ContextEstimatorApp:
 
     def refresh_now(self) -> None:
         try:
-            self.snapshot = fetch_snapshot(self.store)
+            self.snapshot = fetch_snapshot(self.store, force_scan=True)
+            self._last_snapshot_sig = self._compute_live_data_sig()
             self._ttl_local_sec = int((self.snapshot.get("kv_cache") or {}).get("ttl_remaining_sec") or 0)
-            self._render_orb()
+            self._render_orb(force=True)
             self._render_popover_values()
             if self.popover_open:
                 self._position_popover()
@@ -1214,14 +1479,36 @@ class ContextEstimatorApp:
         except Exception as exc:
             self._show_toast(f"生成失败: {exc}", is_err=True)
 
+    def _compute_live_data_sig(self) -> tuple[Any, ...]:
+        """Cheap stat signature of ACP SQLite DB + current transcript + brain root to skip unchanged full polls."""
+        db_path = getattr(self.store, "db_path", None)
+        db_sig = _stat_sig(Path(db_path)) if db_path else None
+        wal_sig = _stat_sig(Path(f"{db_path}-wal")) if db_path else None
+        tpath = _BRAIN_SCAN_STATE.get("newest_tpath")
+        tx_sig = _stat_sig(tpath) if isinstance(tpath, Path) else None
+        app_data = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR", ""))
+        brain_sig = _stat_sig(app_data / "brain") if app_data else None
+        return (db_sig, wal_sig, tx_sig, brain_sig)
+
+    def _poll_once(self, *, force: bool = False) -> bool:
+        """Poll snapshot with hidden-state pause and mtime signature gating. Returns True if refreshed."""
+        if not force and self._hidden_by_focus and not self.popover_open:
+            return False
+        sig = self._compute_live_data_sig()
+        if not force and not self.popover_open and sig == self._last_snapshot_sig:
+            return False
+        self._last_snapshot_sig = sig
+        self.snapshot = fetch_snapshot(self.store, force_scan=force)
+        self._ttl_local_sec = int((self.snapshot.get("kv_cache") or {}).get("ttl_remaining_sec") or 0)
+        self._render_orb()
+        if self.popover_open:
+            self._render_popover_values()
+        return True
+
     def _schedule_poll(self) -> None:
         def _tick() -> None:
             try:
-                self.snapshot = fetch_snapshot(self.store)
-                self._ttl_local_sec = int((self.snapshot.get("kv_cache") or {}).get("ttl_remaining_sec") or 0)
-                self._render_orb()
-                if self.popover_open:
-                    self._render_popover_values()
+                self._poll_once(force=False)
             except Exception:
                 pass
             self.root.after(self.poll_ms, _tick)
@@ -1234,7 +1521,7 @@ class ContextEstimatorApp:
                 self._ttl_local_sec -= 1
                 if self.popover_open:
                     self._update_cache_pill_text()
-                elif self._ttl_local_sec in (0, 75):
+                elif not self._hidden_by_focus and self._ttl_local_sec in (0, 75):
                     self._render_orb()
             self.root.after(1000, _sec_tick)
 
@@ -1247,21 +1534,27 @@ class ContextEstimatorApp:
                 res = guard.tick_auto_keepalive()
                 w_list = guard.list_watchdog_sessions()
                 stalled = sum(1 for w in w_list if w.get("stalled"))
-                guard.record_watchdog_heartbeat(
-                    worker_id="hud:chatbar",
-                    stalled_count=stalled,
-                    detail=f"pinged={len(res.get('pinged', []))}, sessions={len(w_list)}",
-                )
+                detail = f"pinged={len(res.get('pinged', []))}, sessions={len(w_list)}"
+                now = time.monotonic()
+                if detail != self._last_heartbeat_detail or (now - self._last_heartbeat_mono) >= 60.0:
+                    guard.record_watchdog_heartbeat(
+                        worker_id="hud:chatbar",
+                        stalled_count=stalled,
+                        detail=detail,
+                    )
+                    self._last_heartbeat_detail = detail
+                    self._last_heartbeat_mono = now
             except Exception:
                 pass
             self.root.after(self.KEEPALIVE_TICK_MS, _ka_tick)
 
-        self.root.after(1500, _ka_tick)
+        self.root.after(3000, _ka_tick)
 
     def _pid_file_path(self) -> Path:
         return self.data_dir / "chatbar_widget.pid"
 
     def quit(self) -> None:
+        self._quitting = True
         try:
             pf = self._pid_file_path()
             if pf.exists():
@@ -1285,17 +1578,12 @@ def is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if sys.platform == "win32":
+        if not _init_win32_api():
+            return False
         try:
             from ctypes import wintypes
 
             k32 = ctypes.windll.kernel32
-            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            k32.OpenProcess.restype = wintypes.HANDLE
-            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-            k32.GetExitCodeProcess.restype = wintypes.BOOL
-            k32.CloseHandle.argtypes = [wintypes.HANDLE]
-            k32.CloseHandle.restype = wintypes.BOOL
-
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
             handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
             if not handle:

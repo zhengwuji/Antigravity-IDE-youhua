@@ -1,5 +1,15 @@
 # 更新日志 (Changelog)
 
+## v3.3.2 (2026-12-04)
+
+- **彻底修复 `chatbar_widget.py` 高 CPU 与拖累 `dwm.exe` 问题**：
+  - **O(1) 前台窗口快速路径与 PID 缓存**：将 Win32 `ctypes` 函数签名提升至模块级一次性初始化，增加 30s TTL 的 PID→进程名缓存，平时仅通过 `GetForegroundWindow()` 检测前台窗口，彻底消除每 140ms 遍历全系统 `EnumWindows` + 反复 `OpenProcess` 的高开销；同时修复进程名匹配仅认 `antigravity.exe` 导致漏掉 `Antigravity IDE.exe` 的问题。
+  - **隐藏态暂停轮询 + 增量签名检测**：当 Antigravity 不在前台（按钮隐藏）时自动暂停 `fetch_snapshot()` 与重绘，并将停靠检测降频至 600ms；切回前台时立即刷新；采用 `brain/` 目录 `mtime` 缓存（10s 间隔）+ SQLite/transcript 文件签名比对，避免每 2.2s 全量扫描全部历史会话目录与无意义 `detail="full"` 重算。
+  - **SDF 渲染脏检查与 LRU 缓存**：为 `render_aa_button_ppm` / `render_aa_progress_bar_ppm` 添加 `@functools.lru_cache(maxsize=64)`，并对按钮、进度条、缓存胶囊添加状态键脏检查，状态未变化时零计算、零重建 `PhotoImage`、零触发 DWM 合成。
+  - **绑定宿主生命周期与心跳节流**：新增每 10s 一次的 `Toolhelp32` 宿主存活检测，连续 30s 无 Antigravity 进程时自动退出清理 PID 文件；将后台心跳周期调整为 30s 且仅在状态变更或间隔 ≥60s 时写入 SQLite。
+
+---
+
 ## v3.3.1 (2026-11-30)
 
 - **UI 自动跟随 Antigravity 宿主与系统主题**：实时监听 Antigravity Sidecar `theme-change`（基于 `--background` 亮度精准判定）与操作系统 `prefers-color-scheme`，切换深色/浅色/跟随系统时控制台毫秒级自动切换，彻底修复浅色模式下“白底黑卡片、标题隐身”问题。
