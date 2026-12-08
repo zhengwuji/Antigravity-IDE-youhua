@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -389,8 +390,50 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
             self.assertEqual(h1, h2)
             tool_names = [t["name"] for t in l1["result"]["tools"]]
             self.assertEqual(tool_names, sorted(tool_names))
-            for expected in ("batch_search", "read_slices", "run_checks", "ctx_index", "ctx_execute", "ctx_rescue"):
+            for expected in ("apply_edits", "batch_search", "quick_outline", "read_slices", "run_checks", "ctx_index", "ctx_execute", "ctx_rescue"):
                 self.assertIn(expected, tool_names)
+
+            # End-to-end JSON-RPC calls for newly added fast tools (quick_outline + apply_edits + batch_search)
+            demo_ts = self.tmp_path / "mcp_demo.ts"
+            demo_ts.write_text("export function hello(name: string) {\n  return `hi ${name}`;\n}\n", encoding="utf-8")
+            qo_call = send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 40,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "quick_outline",
+                        "arguments": {"paths": ["mcp_demo.ts"], "cwd": str(self.tmp_path), "conversation_id": "conv-mcp-v3"},
+                    },
+                }
+            )
+            self.assertFalse(qo_call["result"]["isError"])
+            self.assertIn("export function hello", qo_call["result"]["content"][0]["text"])
+
+            ae_call = send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 41,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "apply_edits",
+                        "arguments": {
+                            "cwd": str(self.tmp_path),
+                            "conversation_id": "conv-mcp-v3",
+                            "diff": True,
+                            "edits": [
+                                {
+                                    "path": "mcp_demo.ts",
+                                    "hunks": [{"target": "return `hi ${name}`;", "replacement": "return `hello ${name}`;"}],
+                                }
+                            ],
+                        },
+                    },
+                }
+            )
+            self.assertFalse(ae_call["result"]["isError"])
+            self.assertIn("APPLIED", ae_call["result"]["content"][0]["text"])
+            self.assertIn("hello ${name}", demo_ts.read_text(encoding="utf-8"))
 
             res_read = send(
                 {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "ui://billion-context/dashboard.html"}}
@@ -834,6 +877,245 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         finally:
             if not app._quitting:
                 app.quit()
+
+    def test_v34_fast_tools_apply_edits_quick_outline_search_checks_and_snapshot(self) -> None:
+        import os
+        from core.fast_tools import (
+            batch_search_fast,
+            build_workspace_snapshot,
+            unwrap_windows_powershell,
+            validate_readonly_git_args,
+        )
+
+        store = ACPStore(data_dir=self.data_dir)
+        ws = self.tmp_path / "ws_v34"
+        ws.mkdir(parents=True, exist_ok=True)
+        cid = "conv-v34-fast"
+        store.register_session(
+            conversation_id=cid,
+            transcript_path=str(self.tx_path),
+            artifact_dir=str(self.tmp_path / "conv_h"),
+            workspace_paths=[str(ws)],
+            cwd=str(ws),
+            model_name="gemini-4-neon-high",
+        )
+        guard = store.get_guard()
+
+        # 1) Multi-language quick_outline (TS, Vue, CSS, Rust, Markdown, JSON) + lineRanges shorthand
+        (ws / "src").mkdir()
+        ts_file = ws / "src" / "server.ts"
+        ts_file.write_text(
+            "export class ApiServer {\n  start() {}\n}\n"
+            "app.get('/health', () => 'ok');\n"
+            "export const compute = (x: number) => {\n  return x * 2;\n};\n",
+            encoding="utf-8",
+        )
+        vue_file = ws / "src" / "Card.vue"
+        vue_file.write_text(
+            "<template>\n  <div id=\"card-root\">Hi</div>\n</template>\n<script setup>\nconst a = 1;\n</script>\n<style>\n.card { color: red; }\n</style>\n",
+            encoding="utf-8",
+        )
+        rs_file = ws / "src" / "lib.rs"
+        rs_file.write_text("pub struct Engine {}\npub async fn run_job() -> usize {\n    1\n}\n", encoding="utf-8")
+        md_file = ws / "README_DEMO.md"
+        md_file.write_text("# Intro\nHello\n## Architecture\nDetails\n", encoding="utf-8")
+        (ws / "package.json").write_text('{\n  "name": "demo",\n  "scripts": {"build": "tsc", "test": "vitest"}\n}\n', encoding="utf-8")
+
+        qo = guard.quick_outline(
+            ["src/server.ts", "src/Card.vue", "src/lib.rs", "README_DEMO.md", "package.json"],
+            cwd=str(ws),
+            conversation_id=cid,
+        )
+        self.assertIn("export class ApiServer", qo)
+        self.assertIn("app.get('/health'", qo)
+        self.assertIn("<template>", qo)
+        self.assertIn("pub async fn run_job", qo)
+        self.assertIn("## Architecture", qo)
+        self.assertLessEqual(len(qo.encode("utf-8")), MAX_INLINE_UTF8_BYTES)
+
+        # read_slices compact lineRanges (including Windows absolute path with drive colon)
+        rs_txt = guard.read_slices(
+            line_ranges=["src/server.ts:1-3", f"{rs_file}:2-4"],
+            cwd=str(ws),
+            conversation_id=cid,
+        )
+        self.assertIn("export class ApiServer", rs_txt)
+        self.assertIn("pub async fn run_job", rs_txt)
+
+        # 2) apply_edits: atomic rollback, CRLF + BOM preservation, <=50-line drift recovery,
+        #    boundary & secret blocking, inline verify, and ACP read-dedup + rescue ledger sync!
+        bom_crlf_file = ws / "src" / "config.py"
+        bom_crlf_body = ("# header\r\n" * 12) + "TIMEOUT = 10\r\n" + ("# pad line for dedup size check\r\n" * 240)
+        bom_crlf_file.write_bytes(b"\xef\xbb\xbf" + bom_crlf_body.encode("utf-8"))
+
+        # Read once -> triggers duplicate-read guard on 2nd read
+        self.assertEqual(guard.evaluate_pre_read(cid, {"Path": str(bom_crlf_file)})["decision"], "allow")
+        self.assertEqual(guard.evaluate_pre_read(cid, {"Path": str(bom_crlf_file)})["decision"], "deny")
+
+        # Atomic failure: second edit invalid -> first edit MUST NOT touch disk
+        aborted = guard.apply_edits(
+            edits=[
+                {"path": "src/config.py", "hunks": [{"target": "TIMEOUT = 10", "replacement": "TIMEOUT = 99"}]},
+                {"path": "src/server.ts", "hunks": [{"target": "NON_EXISTENT_ANCHOR", "replacement": "x"}]},
+            ],
+            cwd=str(ws),
+            conversation_id=cid,
+        )
+        self.assertFalse(aborted["ok"])
+        self.assertIn("TIMEOUT = 10", bom_crlf_file.read_text(encoding="utf-8-sig"))
+
+        # Path escape, .git internals, and .env secret edits are blocked
+        for bad_path in ("../outside_escape.txt", ".git/config", ".env"):
+            bad = guard.apply_edits(
+                edits=[{"path": bad_path, "create": "blocked"}],
+                cwd=str(ws),
+                conversation_id=cid,
+            )
+            self.assertFalse(bad["ok"])
+
+        # Valid multi-file edit with drifted startLine (auto-recovered), new file creation, diff, and inline verify
+        applied = guard.apply_edits(
+            edits=[
+                {
+                    "path": "src/config.py",
+                    "hunks": [{"target": "TIMEOUT = 10", "replacement": "TIMEOUT = 30", "startLine": 1, "endLine": 4}],
+                },
+                {"path": "src/helper.py", "create": "def add(a, b):\n    return a + b\n"},
+            ],
+            cwd=str(ws),
+            conversation_id=cid,
+            diff=True,
+            verify=f'"{sys.executable}" -c "import sys; sys.path.insert(0, \'src\'); import helper; assert helper.add(2,3)==5; print(\'VERIFY_OK\')"',
+        )
+        self.assertTrue(applied["ok"])
+        self.assertIn("auto-shifted", applied["formatted"])
+        self.assertIn("[VERIFY PASS]", applied["formatted"])
+        self.assertIn("VERIFY_OK", applied["formatted"])
+        # CRLF and UTF-8 BOM preserved on config.py
+        raw_after = bom_crlf_file.read_bytes()
+        self.assertTrue(raw_after.startswith(b"\xef\xbb\xbf"))
+        self.assertIn(b"TIMEOUT = 30\r\n", raw_after)
+
+        # ACP read-dedup cache was invalidated automatically by apply_edits -> immediate allow!
+        self.assertEqual(guard.evaluate_pre_read(cid, {"Path": str(bom_crlf_file)})["decision"], "allow")
+        # Rescue brief automatically lists modified files and verify status!
+        rescue = guard.build_rescue_brief(cid)
+        self.assertTrue(any("config.py" in f for f in rescue["modified_files"]))
+        self.assertEqual(rescue["last_test_status"], "PASS")
+
+        # bestEffort commits valid file while reporting diagnostic for failed file
+        be = guard.apply_edits(
+            edits=[
+                {"path": "src/helper.py", "hunks": [{"target": "return a + b", "replacement": "return a + b + 0"}]},
+                {"path": "src/server.ts", "hunks": [{"target": "    return x * 2;", "replacement": "x"}]},
+            ],
+            cwd=str(ws),
+            conversation_id=cid,
+            best_effort=True,
+        )
+        self.assertFalse(be["ok"])
+        self.assertIn("modified=1", be["formatted"])
+        self.assertIn("Hint:", be["formatted"])
+
+        # 3) Upgraded batch_search: text, regex, glob with `|` recovery + mtime sort, fuzzy, read-only git
+        os.utime(rs_file, (time.time() + 10, time.time() + 10))
+        bs_all = guard.batch_search(
+            queries=[
+                {"type": "text", "pattern": "ApiServer", "fileType": "typescript"},
+                {"type": "regex", "pattern": r"fn\s+run_job", "outputMode": "files_with_matches"},
+                {"type": "glob", "pattern": "*.ts|*.rs", "sortBy": "mtime"},
+                {"type": "fuzzy", "pattern": "card vue"},
+                {"type": "git", "pattern": "branch -D main"},  # must be blocked!
+            ],
+            cwd=str(ws),
+            conversation_id=cid,
+        )
+        self.assertIn("server.ts", bs_all["formatted"])
+        self.assertIn("lib.rs", bs_all["formatted"])
+        self.assertIn("Card.vue", bs_all["formatted"])
+        self.assertIn("ERROR:", bs_all["formatted"])
+        # Python fallback engine also works identically
+        bs_py = batch_search_fast(
+            queries=[{"type": "text", "pattern": "ApiServer", "fileType": "ts", "outputMode": "count"}],
+            cwd=str(ws),
+            force_python=True,
+        )
+        self.assertIn("src/server.ts:1", bs_py["formatted"])
+        # Read-only git validator allows safe queries & blocks mutating/config flags
+        self.assertEqual(validate_readonly_git_args("status --short"), ["status", "--short"])
+        with self.assertRaises(ValueError):
+            validate_readonly_git_args("-c core.pager=calc status")
+        with self.assertRaises(ValueError):
+            validate_readonly_git_args("push origin main")
+
+        # 4) Upgraded run_checks: compact PASS + Head-Tail FAIL + full mode + Windows PS unwrap
+        if sys.platform == "win32":
+            self.assertEqual(unwrap_windows_powershell('powershell -NoProfile -Command "git status"'), "git status")
+            self.assertIn("Get-ChildItem", unwrap_windows_powershell('powershell -Command "Get-ChildItem"'))
+
+        rc_compact = guard.run_checks(
+            commands=[
+                {"name": "ok-cmd", "command": f'"{sys.executable}" -c "print(\'line1\\nALL_GREEN\')"'},
+                {
+                    "name": "fail-cmd",
+                    "command": f'"{sys.executable}" -c "import sys; print(\'ROOT_CAUSE_ERR\'); print(\'noise\\n\'*400); print(\'TAIL_SUMMARY_FAIL\'); sys.exit(2)"',
+                },
+            ],
+            cwd=str(ws),
+            conversation_id=cid,
+            concurrency=2,
+            output_mode="compact",
+        )
+        self.assertIn("[PASS] ok-cmd", rc_compact)
+        self.assertIn("ALL_GREEN", rc_compact)
+        self.assertIn("[FAIL (exit 2)] fail-cmd", rc_compact)
+        self.assertIn("ROOT_CAUSE_ERR", rc_compact)
+        self.assertLessEqual(len(rc_compact.encode("utf-8")), MAX_INLINE_UTF8_BYTES)
+
+        # 5) SessionStart 250ms snapshot with 2-level tree, npm_scripts, and >24KB oversized rule warning
+        (ws / "AGENTS.md").write_text("# Huge Rule\n" + ("rule line padding\n" * 1600), encoding="utf-8")
+        snap = build_workspace_snapshot(ws)
+        self.assertIn("src/", snap["layout_str"])
+        self.assertIn("npm_scripts=build,test", snap["layout_str"])
+        self.assertIn("Rule-Limit Warning", snap["rule_warning"])
+        self.assertIn("AGENTS.md", snap["rule_warning"])
+
+        # 6) bili multi-file outline & doctor ripgrep check
+        buf_out = io.StringIO()
+        with redirect_stdout(buf_out):
+            rc_out = bili.main(["outline", str(ts_file), str(rs_file)])
+        self.assertEqual(rc_out, 0)
+        self.assertIn("ApiServer", buf_out.getvalue())
+        self.assertIn("run_job", buf_out.getvalue())
+
+        # 7) Live Windows PowerShell execution check for PreToolUse cli_filter rewrite (--cmd-b64 + `&` call op)
+        if sys.platform == "win32":
+            ptu_win = process_hook(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": cid,
+                    "workspacePaths": [str(ws)],
+                    "cwd": str(ws),
+                    "toolCall": {"id": "t_ps1", "name": "run_command", "args": {"CommandLine": "git status"}},
+                },
+                data_dir=self.data_dir,
+            )
+            rewritten = ptu_win["overwrite"]["CommandLine"]
+            self.assertTrue(rewritten.startswith("& '"))
+            self.assertIn("--cmd-b64", rewritten)
+            ps_bin = "pwsh" if shutil.which("pwsh") else "powershell"
+            ps_res = subprocess.run(
+                [ps_bin, "-NoProfile", "-Command", rewritten],
+                cwd=str(ROOT_DIR),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(ps_res.returncode, 0, msg=f"PowerShell cli_filter failed: {ps_res.stderr}")
+            self.assertNotIn("ParserError", ps_res.stderr)
 
 
 if __name__ == "__main__":

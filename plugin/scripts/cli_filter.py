@@ -8,6 +8,7 @@ compact <=8.8KB error-anchor-preserving summary to stdout.
 from __future__ import annotations
 
 import argparse
+import base64
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +18,7 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from core.acp_store import ACPStore  # noqa: E402
+from core.fast_tools import decode_process_output  # noqa: E402
 from core.guard_engine import GuardEngine, compress_cli_output  # noqa: E402
 
 
@@ -30,19 +32,26 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Billion-Context CLI Noise Filter")
     parser.add_argument("--cid", default="", help="Conversation ID")
     parser.add_argument("--data-dir", default=None, help="ACP plugin_data directory")
-    parser.add_argument("--cmd", required=True, help="Original command string")
+    parser.add_argument("--cmd", default=None, help="Original command string")
+    parser.add_argument("--cmd-b64", default=None, help="UTF-8 Base64-encoded original command string (shell-safe)")
     args = parser.parse_args()
 
+    orig_cmd = args.cmd
+    if args.cmd_b64:
+        orig_cmd = base64.b64decode(args.cmd_b64.encode("ascii")).decode("utf-8")
+    if not orig_cmd:
+        parser.error("One of --cmd or --cmd-b64 is required.")
+
     proc = subprocess.run(
-        args.cmd,
+        orig_cmd,
         shell=True,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         check=False,
     )
-    raw = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+    stdout_txt = decode_process_output(proc.stdout or b"")
+    stderr_txt = decode_process_output(proc.stderr or b"")
+    raw = stdout_txt + ("\n" + stderr_txt if stderr_txt else "")
+    args.cmd = orig_cmd
     store = None
     guard = None
     try:

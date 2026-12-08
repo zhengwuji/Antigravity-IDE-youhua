@@ -16,8 +16,10 @@ Guaranteed Fail-Open & 0-byte stderr.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -28,6 +30,7 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from core.acp_store import ACPStore, default_data_dir, estimate_tokens, normalize_workspace_key  # noqa: E402
+from core.fast_tools import build_workspace_snapshot  # noqa: E402
 from core.guard_engine import analyze_kv_cache_and_loops, is_safe_filterable_command  # noqa: E402
 
 
@@ -45,36 +48,9 @@ def _make_ui_only_step(markdown_text: str) -> dict[str, Any]:
     }
 
 
-def _scan_workspace_layout(ws_paths: list[str], cwd: str | None) -> str:
+def _scan_workspace_layout(ws_paths: list[str], cwd: str | None) -> dict[str, str]:
     target = ws_paths[0] if ws_paths else (cwd or "")
-    if not target:
-        return ""
-    root = Path(target)
-    if not root.exists() or not root.is_dir():
-        return ""
-    ignore = {".git", "node_modules", "__pycache__", ".venv", "venv", ".gemini", ".pytest_cache"}
-    top_dirs: list[str] = []
-    manifests: list[str] = []
-    key_manifests = {
-        "package.json", "pyproject.toml", "Cargo.toml", "go.mod",
-        "pubspec.yaml", "plugin.json", "README.md", "requirements.txt",
-    }
-    try:
-        for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-            if entry.name in ignore:
-                continue
-            if entry.is_dir() and len(top_dirs) < 10:
-                top_dirs.append(entry.name + "/")
-            elif entry.is_file() and entry.name in key_manifests:
-                manifests.append(entry.name)
-    except Exception:
-        return ""
-    parts: list[str] = []
-    if top_dirs:
-        parts.append("dirs=" + ", ".join(top_dirs))
-    if manifests:
-        parts.append("manifests=" + ", ".join(manifests))
-    return " | ".join(parts)
+    return build_workspace_snapshot(target, timeout_ms=250, max_bytes=1200)
 
 
 def _ensure_chatbar_widget_running(store: ACPStore, settings: dict[str, Any]) -> None:
@@ -136,16 +112,20 @@ def handle_session_start(store: ACPStore, payload: dict[str, Any]) -> dict[str, 
     ]
     latest_cp = store.get_latest_checkpoint(workspace_key=ws_key) if ws_key else None
     ws_ledger = store.get_workspace_ledger(ws_key, cid)
-    layout_str = _scan_workspace_layout(ws_paths, cwd)
+    snap_info = _scan_workspace_layout(ws_paths, cwd)
+    layout_str = snap_info.get("layout_str") or ""
+    rule_warn = snap_info.get("rule_warning") or ""
 
     lines = [
         f"<acp-session conversation_id=\"{cid}\" parent=\"{sess.get('parent_conversation_id') or 'root'}\">",
-        "Billion-Context v3.0 active (ACP Memory + KV-Cache Guard + Fast Batch + Crash Rescue). "
-        "Core tools: `acp_status`, `compress`, `decompress`, `search_context`, `batch_search`, `read_slices`, "
-        "`run_checks`, `ctx_index`, `ctx_execute`, `ctx_rescue`, `context_estimator_ui`.",
+        "Billion-Context v3.0 active (ACP Memory + KV-Cache Guard + Fast Batch + Atomic Edits + Crash Rescue). "
+        "Core tools: `acp_status`, `compress`, `decompress`, `search_context`, `batch_search`, `quick_outline`, "
+        "`read_slices`, `apply_edits`, `run_checks`, `ctx_index`, `ctx_execute`, `ctx_rescue`, `context_estimator_ui`.",
     ]
     if layout_str:
-        lines.append(f"Workspace Layout: {layout_str}")
+        lines.append(f"Workspace Snapshot: {layout_str}")
+    if rule_warn:
+        lines.append(rule_warn)
     if ws_ledger["workspace_sessions_count"] > 1 or ws_ledger["workspace_cumulative_tokens"] > 0:
         lines.append(
             f"Workspace Continuity Ledger: {ws_ledger['workspace_sessions_count']} session(s), "
@@ -196,12 +176,22 @@ def handle_pre_tool_use(store: ACPStore, payload: dict[str, Any]) -> dict[str, A
             filter_script = PLUGIN_ROOT / "scripts" / "cli_filter.py"
             if filter_script.exists():
                 py = sys.executable
-                safe_cmd_arg = json.dumps(cmd_line)
-                safe_data_arg = json.dumps(str(store.data_dir))
-                rewritten = (
-                    f"\"{py}\" \"{filter_script}\" --cid \"{cid}\" "
-                    f"--data-dir {safe_data_arg} --cmd {safe_cmd_arg}"
-                )
+                cmd_b64 = base64.b64encode(cmd_line.encode("utf-8")).decode("ascii")
+                if sys.platform == "win32":
+                    def _ps_sq(val: str) -> str:
+                        return "'" + val.replace("'", "''") + "'"
+
+                    rewritten = (
+                        f"& {_ps_sq(py)} {_ps_sq(str(filter_script))} "
+                        f"--cid {_ps_sq(cid)} --data-dir {_ps_sq(str(store.data_dir))} "
+                        f"--cmd-b64 {_ps_sq(cmd_b64)}"
+                    )
+                else:
+                    rewritten = (
+                        f"{shlex.quote(py)} {shlex.quote(str(filter_script))} "
+                        f"--cid {shlex.quote(cid)} --data-dir {shlex.quote(str(store.data_dir))} "
+                        f"--cmd-b64 {shlex.quote(cmd_b64)}"
+                    )
                 return {
                     "decision": "allow",
                     "overwrite": {"CommandLine": rewritten},
@@ -237,6 +227,26 @@ def handle_post_tool_use(store: ACPStore, payload: dict[str, Any]) -> dict[str, 
         mod_file = str(targs.get("Path") or targs.get("TargetFile") or "") or None
         if mod_file:
             guard.invalidate_file_read(cid, mod_file)
+    elif isinstance(targs, dict) and (
+        tool_name.endswith("apply_edits")
+        or (tool_name == "call_mcp_tool" and str(targs.get("ToolName") or "") == "apply_edits")
+    ):
+        inner_args = targs.get("Arguments") if tool_name == "call_mcp_tool" else targs
+        if isinstance(inner_args, dict) and not inner_args.get("dryRun"):
+            edits_raw = inner_args.get("edits")
+            if isinstance(edits_raw, str):
+                try:
+                    edits_raw = json.loads(edits_raw)
+                except Exception:
+                    edits_raw = []
+            if isinstance(edits_raw, list):
+                base_cwd = Path(str(inner_args.get("cwd") or payload.get("cwd") or "."))
+                for item in edits_raw:
+                    if isinstance(item, dict) and item.get("path"):
+                        ep = Path(str(item["path"]))
+                        full_p = str(ep if ep.is_absolute() else (base_cwd / ep))
+                        guard.invalidate_file_read(cid, full_p)
+                        mod_file = full_p
 
     if tool_name == "run_command" and isinstance(targs, dict):
         cmd_s = str(targs.get("CommandLine") or "")

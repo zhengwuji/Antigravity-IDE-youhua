@@ -18,6 +18,7 @@ if str(PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR))
 
 from core.acp_store import ACPStore, default_data_dir  # noqa: E402
+from core.fast_tools import get_ripgrep_bin, quick_outline_batch  # noqa: E402
 from core.guard_engine import extract_code_outline  # noqa: E402
 import install as installer  # noqa: E402
 
@@ -110,6 +111,8 @@ def cmd_doctor(store: ACPStore) -> int:
         "data_dir": str(store.data_dir),
         "db_exists": store.db_path.exists(),
         "fts5_enabled": store._fts_available,
+        "ripgrep_available": get_ripgrep_bin() is not None,
+        "ripgrep_path": get_ripgrep_bin(),
         "ui_bundle_exists": ui_html.exists(),
         "watchdog_health": store.get_guard().get_watchdog_health(),
         "settings": store.get_guard().get_settings(),
@@ -198,8 +201,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ka = sub.add_parser("keepalive", help="Set global KV-Cache Auto-Keepalive schedule")
     sp_ka.add_argument("schedule", choices=["off", "auto", "4m", "9m", "15m", "55m"])
 
-    sp_ou = sub.add_parser("outline", help="Print compact symbol outline of a file")
-    sp_ou.add_argument("file")
+    sp_ou = sub.add_parser("outline", help="Print compact multi-language symbol outline for one or more files")
+    sp_ou.add_argument("files", nargs="+")
 
     sp_cp = sub.add_parser("checkpoint", help="Create or view continuation checkpoint")
     sp_cp.add_argument("--cid", default=None)
@@ -243,9 +246,13 @@ def main(argv: list[str] | None = None) -> int:
         print("[bili] Launched DWM anti-aliased chat-bar HUD.")
         return 0
     if args.cmd == "outline":
-        info = extract_code_outline(args.file, max_lines=80)
-        print(f"=== {info['path']} ({info.get('total_lines', 0)} lines) ===")
-        print("\n".join(info["outline"]))
+        if len(args.files) == 1:
+            info = extract_code_outline(args.files[0], max_lines=80)
+            print(f"=== {info['path']} ({info.get('total_lines', 0)} lines, {info.get('mode', 'outline')}) ===")
+            print("\n".join(info["outline"]))
+        else:
+            out_txt, _ = quick_outline_batch(args.files)
+            print(out_txt)
         return 0
 
     store = ACPStore(data_dir=args.data_dir or default_data_dir())

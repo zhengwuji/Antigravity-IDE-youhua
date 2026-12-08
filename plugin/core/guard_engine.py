@@ -254,6 +254,14 @@ OUTLINE_PATTERNS: list[re.Pattern[str]] = [
 ]
 
 
+from core.fast_tools import (  # noqa: E402
+    apply_edits_fast,
+    batch_search_fast,
+    quick_outline_batch,
+    quick_outline_file,
+    read_slices_fast,
+    run_checks_fast,
+)
 from core.smart_compressor import (  # noqa: E402
     compress_code_skeleton,
     compress_semantic_cli,
@@ -264,7 +272,7 @@ from core.smart_compressor import (  # noqa: E402
 
 
 def extract_code_outline(file_path: str | Path, max_lines: int = 65) -> dict[str, Any]:
-    return compress_code_skeleton(file_path, max_lines=max_lines)
+    return quick_outline_file(file_path, max_lines=max_lines)
 
 
 # ------------------------------------------------------------------
@@ -1595,7 +1603,7 @@ class GuardEngine:
         }
 
     # ------------------------------------------------------------------
-    # Fast Batch Suite (`batch_search`, `read_slices`, `run_checks`)
+    # Fast Batch Suite (`batch_search`, `quick_outline`, `read_slices`, `apply_edits`, `run_checks`)
     # ------------------------------------------------------------------
 
     def batch_search(
@@ -1603,179 +1611,149 @@ class GuardEngine:
         queries: list[dict[str, Any]],
         cwd: str | None = None,
         conversation_id: str | None = None,
+        max_chars: int = MAX_INLINE_UTF8_BYTES,
     ) -> dict[str, Any]:
-        """Run multiple literal/regex/glob searches across workspace in a single turn (<=8.8KB)."""
-        root = Path(cwd or os.getcwd()).resolve()
-        ignore_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".pytest_cache"}
-        all_files: list[Path] = []
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d not in ignore_dirs and not d.startswith(".gemini")]
-            for fn in filenames:
-                fp = Path(dirpath) / fn
-                all_files.append(fp)
-                if len(all_files) >= 4000:
-                    break
-            if len(all_files) >= 4000:
-                break
+        """Run up to 20 concurrent text/regex/glob/fuzzy/read-only-git queries (rg-first, <=8.8KB)."""
+        res = batch_search_fast(
+            queries=queries,
+            cwd=cwd,
+            max_chars=max_chars,
+            redact_fn=redact_secrets,
+        )
+        capped = res["formatted"]
+        scanned = int(res.get("scanned_bytes") or 0)
+        if conversation_id and scanned > len(capped.encode("utf-8")):
+            self.record_saving(conversation_id, "batch_search", min(scanned, 65536), f"{res['query_count']} queries")
+        return {"formatted": capped, "query_count": res["query_count"]}
 
-        results: list[dict[str, Any]] = []
-        raw_scanned_bytes = 0
-        for q in queries[:12]:
-            qtype = str(q.get("type") or "text").lower()
-            pattern = str(q.get("pattern") or "")
-            file_glob = str(q.get("glob") or "*")
-            max_hits = max(1, min(50, int(q.get("max_results") or 20)))
-
-            if qtype == "glob":
-                matched = [
-                    str(fp.relative_to(root)).replace("\\", "/")
-                    for fp in all_files
-                    if fnmatch.fnmatch(fp.name, pattern) or fnmatch.fnmatch(str(fp.relative_to(root)).replace("\\", "/"), pattern)
-                ][:max_hits]
-                results.append({"pattern": pattern, "type": "glob", "matches": matched})
-                continue
-
-            try:
-                rx = re.compile(pattern if qtype == "regex" else re.escape(pattern), re.I if q.get("case_insensitive", True) else 0)
-            except re.error as exc:
-                results.append({"pattern": pattern, "error": str(exc)})
-                continue
-
-            hits: list[str] = []
-            for fp in all_files:
-                if file_glob != "*" and not fnmatch.fnmatch(fp.name, file_glob):
-                    continue
-                try:
-                    st = fp.stat()
-                    if st.st_size > 512_000:
-                        continue
-                    raw_scanned_bytes += min(st.st_size, 8192)
-                    txt = fp.read_text(encoding="utf-8", errors="ignore")
-                except Exception:
-                    continue
-                for lno, line in enumerate(txt.splitlines(), 1):
-                    if rx.search(line):
-                        rel = str(fp.relative_to(root)).replace("\\", "/")
-                        hits.append(f"{rel}:{lno}: {line.strip()[:140]}")
-                        if len(hits) >= max_hits:
-                            break
-                if len(hits) >= max_hits:
-                    break
-            results.append({"pattern": pattern, "type": qtype, "hit_count": len(hits), "matches": hits})
-
-        out_json = json.dumps({"root": str(root).replace("\\", "/"), "results": results}, indent=2, ensure_ascii=False)
-        capped = truncate_utf8_safe(out_json, max_bytes=MAX_INLINE_UTF8_BYTES)
-        if conversation_id and raw_scanned_bytes > len(capped.encode("utf-8")):
-            self.record_saving(conversation_id, "batch_search", min(raw_scanned_bytes, 65536), f"{len(queries)} queries")
-        return {"formatted": capped, "query_count": len(queries)}
+    def quick_outline(
+        self,
+        paths: list[str],
+        cwd: str | None = None,
+        conversation_id: str | None = None,
+        max_chars: int = MAX_INLINE_UTF8_BYTES,
+    ) -> str:
+        """Extract multi-language symbol/section outlines for up to 40 files in one turn (<=8.8KB)."""
+        protect = bool(self.get_settings().get("protect_secrets", True))
+        capped, saved = quick_outline_batch(
+            paths=paths,
+            cwd=cwd,
+            max_chars=max_chars,
+            protect_secrets=protect,
+            is_sensitive_fn=is_sensitive_file,
+            redact_fn=redact_secrets,
+        )
+        if conversation_id and saved > 0:
+            self.record_saving(conversation_id, "quick_outline", saved, f"{len(paths or [])} files")
+        return capped
 
     def read_slices(
         self,
         outlines: list[str] | None = None,
         slices: list[dict[str, Any]] | None = None,
+        line_ranges: list[str] | None = None,
         cwd: str | None = None,
         conversation_id: str | None = None,
+        max_chars: int = MAX_INLINE_UTF8_BYTES,
     ) -> str:
-        """Batch-extract compact file outlines and/or 1-based line-range slices in one turn (<=8.8KB)."""
-        base = Path(cwd or os.getcwd()).resolve()
-        out_parts: list[str] = []
-        raw_total = 0
-
-        for opath in (outlines or [])[:20]:
-            fp = Path(opath) if Path(opath).is_absolute() else (base / opath)
-            info = extract_code_outline(fp, max_lines=45)
-            raw_total += int(info.get("size_bytes") or 0)
-            hdr = f"=== OUTLINE {info['path']} ({info.get('total_lines', 0)} lines) ==="
-            out_parts.append(hdr + "\n" + ("\n".join(info["outline"]) or "(empty/no symbols)"))
-
-        for sl in (slices or [])[:15]:
-            spath = str(sl.get("path") or "")
-            fp = Path(spath) if Path(spath).is_absolute() else (base / spath)
-            if not fp.exists() or not fp.is_file():
-                out_parts.append(f"=== SLICE {spath} (NOT FOUND) ===")
-                continue
-            if is_sensitive_file(str(fp)) and self.get_settings().get("protect_secrets", True):
-                out_parts.append(f"=== SLICE {fp.name} (BLOCKED BY SECRET GUARD) ===")
-                continue
-            raw_total += fp.stat().st_size
-            lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
-            for rng in (sl.get("ranges") or [[1, 120]])[:6]:
-                s_idx = max(1, int(rng[0]))
-                e_idx = min(len(lines), int(rng[1]))
-                body = "\n".join(f"{i}: {lines[i - 1]}" for i in range(s_idx, e_idx + 1))
-                out_parts.append(f"=== SLICE {fp.name}:{s_idx}-{e_idx} ===\n{body}")
-
-        joined = redact_secrets("\n\n".join(out_parts))
-        capped = truncate_utf8_safe(joined, max_bytes=MAX_INLINE_UTF8_BYTES)
-        ret_bytes = len(capped.encode("utf-8"))
-        if conversation_id and raw_total > ret_bytes:
-            self.record_saving(conversation_id, "read_slices", raw_total - ret_bytes, "batched outlines/slices")
+        """Batch-extract multi-language outlines and/or 1-based line slices in one turn (<=8.8KB)."""
+        protect = bool(self.get_settings().get("protect_secrets", True))
+        capped, saved = read_slices_fast(
+            outlines=outlines,
+            slices=slices,
+            line_ranges=line_ranges,
+            cwd=cwd,
+            max_chars=max_chars,
+            protect_secrets=protect,
+            is_sensitive_fn=is_sensitive_file,
+            redact_fn=redact_secrets,
+        )
+        if conversation_id and saved > 0:
+            self.record_saving(conversation_id, "read_slices", saved, "batched outlines/slices")
         return capped
+
+    def apply_edits(
+        self,
+        edits: list[dict[str, Any]] | str,
+        cwd: str | None = None,
+        conversation_id: str | None = None,
+        dry_run: bool = False,
+        best_effort: bool = False,
+        diff: bool = False,
+        verify: str | dict[str, Any] | None = None,
+        verify_timeout_sec: int = 45,
+        max_verify_chars: int = 4000,
+    ) -> dict[str, Any]:
+        """Atomically (or best-effort) apply up to 50 file edits + optional inline verify, synced with ACP caches."""
+        protect = bool(self.get_settings().get("protect_secrets", True))
+        res = apply_edits_fast(
+            edits=edits,
+            cwd=cwd,
+            dry_run=dry_run,
+            best_effort=best_effort,
+            diff=diff,
+            verify=verify,
+            verify_timeout_sec=verify_timeout_sec,
+            max_verify_chars=max_verify_chars,
+            protect_secrets=protect,
+            is_sensitive_fn=is_sensitive_file,
+            redact_fn=redact_secrets,
+        )
+        # Keep Billion-Context read dedup cache & crash rescue ledger 100% synchronized!
+        if conversation_id and not dry_run:
+            mod_files = res.get("modified_files") or []
+            for mf in mod_files:
+                self.invalidate_file_read(conversation_id, mf)
+                self.update_lease(
+                    conversation_id,
+                    phase="LLM_INFLIGHT",
+                    detail="done:apply_edits",
+                    modified_file=mf,
+                )
+            if res.get("verify_status"):
+                self.update_lease(
+                    conversation_id,
+                    phase="LLM_INFLIGHT",
+                    detail="done:apply_edits(verify)",
+                    last_test_status=str(res["verify_status"]),
+                )
+            if len(mod_files) >= 2:
+                # Batching N file edits saves N-1 round-trip turns of overhead
+                self.record_saving(conversation_id, "apply_edits", (len(mod_files) - 1) * 1800, f"{len(mod_files)} files")
+        return res
 
     def run_checks(
         self,
-        commands: list[dict[str, Any]],
+        commands: list[dict[str, Any] | str],
         cwd: str | None = None,
         conversation_id: str | None = None,
+        concurrency: int = 4,
+        timeout_sec: int = 30,
+        output_mode: str = "compact",
+        max_chars: int = MAX_INLINE_UTF8_BYTES,
     ) -> str:
-        """Run up to 6 short verification commands concurrently, shifting unused quota to failing traces."""
-        work_dir = cwd or os.getcwd()
-        items = commands[:6]
-
-        def _exec_one(spec: dict[str, Any]) -> dict[str, Any]:
-            name = str(spec.get("name") or spec.get("command") or "check")
-            cmd = str(spec.get("command") or "")
-            timeout_s = max(2, min(60, int(spec.get("timeoutSec") or 30)))
-            c_dir = str(spec.get("cwd") or work_dir)
-            t0 = time.time()
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    shell=True,
-                    cwd=c_dir,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout_s,
-                    check=False,
-                )
-                combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-                return {
-                    "name": name,
-                    "exit_code": proc.returncode,
-                    "duration_sec": round(time.time() - t0, 2),
-                    "raw": combined.strip(),
-                }
-            except subprocess.TimeoutExpired:
-                return {"name": name, "exit_code": 124, "duration_sec": timeout_s, "raw": f"[TIMEOUT after {timeout_s}s]"}
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max(1, len(items)))) as pool:
-            outcomes = list(pool.map(_exec_one, items))
-
-        failing = [o for o in outcomes if o["exit_code"] != 0]
-        fail_budget = max(1200, int(7200 / max(1, len(failing)))) if failing else 800
-        sections: list[str] = []
-        total_saved = 0
-
-        for o in outcomes:
-            status_tag = "PASS" if o["exit_code"] == 0 else f"FAIL (exit {o['exit_code']})"
-            budget = 420 if o["exit_code"] == 0 else fail_budget
-            trimmed, saved = compress_cli_output(o["raw"], exit_code=o["exit_code"], max_bytes=budget)
-            total_saved += saved
-            sections.append(f"[{status_tag}] {o['name']} ({o['duration_sec']}s)\n{trimmed}")
-
+        """Run up to 12 short verification commands concurrently with Head-Tail folding & 150s call budget."""
+        res = run_checks_fast(
+            commands=commands,
+            cwd=cwd,
+            concurrency=concurrency,
+            timeout_sec=timeout_sec,
+            output_mode=output_mode,
+            max_chars=max_chars,
+            redact_fn=redact_secrets,
+        )
         if conversation_id:
-            all_pass = len(failing) == 0
+            failing = int(res.get("failing") or 0)
+            total = int(res.get("total") or 0)
             self.update_lease(
                 conversation_id,
                 phase="LLM_INFLIGHT",
-                last_test_status="PASS" if all_pass else f"FAIL ({len(failing)}/{len(outcomes)})",
+                last_test_status="PASS" if failing == 0 else f"FAIL ({failing}/{total})",
             )
-            if total_saved > 0:
-                self.record_saving(conversation_id, "run_checks", total_saved, f"{len(outcomes)} checks")
-
-        return truncate_utf8_safe("\n\n".join(sections), max_bytes=MAX_INLINE_UTF8_BYTES)
+            saved = int(res.get("saved_bytes") or 0)
+            if saved > 0:
+                self.record_saving(conversation_id, "run_checks", saved, f"{total} checks")
+        return res["formatted"]
 
     # ------------------------------------------------------------------
     # Heading-Aware FTS5 Vault (`ctx_index`, `ctx_search`, `ctx_execute`, `ctx_purge`)

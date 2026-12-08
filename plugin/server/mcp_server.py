@@ -156,8 +156,59 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "apply_edits",
+        "description": (
+            "Atomically (or bestEffort) apply multi-hunk edits or create files across up to 50 workspace files "
+            "in one turn, with <=50-line drift auto-recovery, CRLF/BOM preservation, optional compact diff, "
+            "optional inline verify command, and automatic ACP read-cache invalidation."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["edits"],
+            "properties": {
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["path"],
+                        "properties": {
+                            "path": {"type": "string"},
+                            "hunks": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["target", "replacement"],
+                                    "properties": {
+                                        "target": {"type": "string"},
+                                        "replacement": {"type": "string"},
+                                        "startLine": {"type": "integer"},
+                                        "endLine": {"type": "integer"},
+                                        "replaceAll": {"type": "boolean", "default": False},
+                                    },
+                                },
+                            },
+                            "create": {"type": "string"},
+                            "overwrite": {"type": "boolean", "default": False},
+                        },
+                    },
+                },
+                "cwd": {"type": "string"},
+                "dryRun": {"type": "boolean", "default": False},
+                "bestEffort": {"type": "boolean", "default": False},
+                "diff": {"type": "boolean", "default": False},
+                "verify": {"type": "string", "description": "Optional post-edit shell command (e.g. pytest / npm run typecheck)."},
+                "verifyTimeoutSec": {"type": "integer", "default": 45},
+                "maxVerifyChars": {"type": "integer", "default": 4000},
+                "conversation_id": {"type": "string"},
+            },
+        },
+    },
+    {
         "name": "batch_search",
-        "description": "Run up to 12 literal, regex, or file-glob searches across the workspace in a single turn (<=8.8KB).",
+        "description": (
+            "Run up to 20 concurrent text, regex, glob, fuzzy-path, or read-only git queries across the workspace "
+            "in a single turn (rg-first with Python fallback, water-fill <=8.8KB)."
+        ),
         "inputSchema": {
             "type": "object",
             "required": ["queries"],
@@ -169,24 +220,53 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
                         "required": ["pattern"],
                         "properties": {
                             "pattern": {"type": "string"},
-                            "type": {"type": "string", "enum": ["text", "regex", "glob"], "default": "text"},
+                            "type": {"type": "string", "enum": ["text", "regex", "glob", "fuzzy", "git"], "default": "text"},
+                            "path": {"type": "string"},
                             "glob": {"type": "string", "default": "*"},
+                            "fileType": {"type": "string"},
+                            "multiline": {"type": "boolean", "default": False},
+                            "outputMode": {"type": "string", "enum": ["content", "files_with_matches", "count"], "default": "content"},
+                            "sortBy": {"type": "string", "enum": ["path", "mtime"], "default": "path"},
+                            "caseSensitive": {"type": "boolean"},
+                            "contextLines": {"type": "integer", "default": 0},
+                            "maxResults": {"type": "integer", "default": 20},
                             "max_results": {"type": "integer", "default": 20},
                         },
                     },
                 },
                 "cwd": {"type": "string"},
+                "maxChars": {"type": "integer", "default": 8800},
+                "conversation_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "quick_outline",
+        "description": (
+            "Extract compact multi-language symbol & section outlines ([startLine-endLine]) across up to 40 files "
+            "(Python AST, TS/JS, HTML/Vue/Svelte, CSS, Go, Rust, Java/C/C++, GDScript, Shell, Markdown, JSON/YAML) <=8.8KB."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["paths"],
+            "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Up to 40 file paths to outline."},
+                "cwd": {"type": "string"},
+                "maxChars": {"type": "integer", "default": 8800},
                 "conversation_id": {"type": "string"},
             },
         },
     },
     {
         "name": "read_slices",
-        "description": "Batch-extract compact code symbol outlines (`outlines`) and/or targeted line-range slices (`slices`) across multiple files in one turn.",
+        "description": (
+            "Batch-extract multi-language outlines (`outlines`) and/or targeted line-range slices (`slices` or "
+            "compact `lineRanges` like 'src/app.py:10-30,50-80') across multiple files in one turn (<=8.8KB)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "outlines": {"type": "array", "items": {"type": "string"}, "description": "File paths to outline."},
+                "outlines": {"type": "array", "items": {"type": "string"}, "description": "Up to 40 file paths to outline."},
                 "slices": {
                     "type": "array",
                     "items": {
@@ -198,14 +278,23 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
                         },
                     },
                 },
+                "lineRanges": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Compact range specs like 'src/app.py:10-30,50-80'.",
+                },
                 "cwd": {"type": "string"},
+                "maxChars": {"type": "integer", "default": 8800},
                 "conversation_id": {"type": "string"},
             },
         },
     },
     {
         "name": "run_checks",
-        "description": "Run up to 6 short test/lint/typecheck commands concurrently, preserving failing stack traces within an 8.8KB budget.",
+        "description": (
+            "Run up to 12 independent build/lint/test/diagnostic commands concurrently (<=150s shared budget), "
+            "with Windows PowerShell unwrapping and Head-Tail adaptive compact/full folding (<=8.8KB)."
+        ),
         "inputSchema": {
             "type": "object",
             "required": ["commands"],
@@ -224,6 +313,10 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
                     },
                 },
                 "cwd": {"type": "string"},
+                "concurrency": {"type": "integer", "default": 4},
+                "timeoutSec": {"type": "integer", "default": 30},
+                "outputMode": {"type": "string", "enum": ["compact", "full"], "default": "compact"},
+                "maxChars": {"type": "integer", "default": 8800},
                 "conversation_id": {"type": "string"},
             },
         },
@@ -567,22 +660,53 @@ def _handle_tool_call(store: ACPStore, name: str, args: dict[str, Any]) -> dict[
             res = {"checkpoints": store.list_checkpoints(workspace_key=ws_key)}
         return _text_result(json.dumps(res, indent=2, ensure_ascii=False))
 
+    if name == "apply_edits":
+        sess = store.resolve_session(args.get("conversation_id"))
+        res = guard.apply_edits(
+            edits=args.get("edits") or [],
+            cwd=args.get("cwd") or (sess.get("cwd") if sess else None),
+            conversation_id=sess["conversation_id"] if sess else args.get("conversation_id"),
+            dry_run=bool(args.get("dryRun", False)),
+            best_effort=bool(args.get("bestEffort", False)),
+            diff=bool(args.get("diff", False)),
+            verify=args.get("verify"),
+            verify_timeout_sec=int(args.get("verifyTimeoutSec", 45)),
+            max_verify_chars=int(args.get("maxVerifyChars", 4000)),
+        )
+        return {
+            "content": [{"type": "text", "text": truncate_utf8_safe(res["formatted"], max_bytes=MAX_INLINE_UTF8_BYTES)}],
+            "isError": not bool(res.get("ok", True)),
+        }
+
     if name == "batch_search":
         sess = store.resolve_session(args.get("conversation_id"))
         out = guard.batch_search(
             queries=args.get("queries") or [],
             cwd=args.get("cwd") or (sess.get("cwd") if sess else None),
             conversation_id=sess["conversation_id"] if sess else args.get("conversation_id"),
+            max_chars=int(args.get("maxChars", MAX_INLINE_UTF8_BYTES)),
         )
         return _text_result(out["formatted"])
+
+    if name == "quick_outline":
+        sess = store.resolve_session(args.get("conversation_id"))
+        text = guard.quick_outline(
+            paths=args.get("paths") or [],
+            cwd=args.get("cwd") or (sess.get("cwd") if sess else None),
+            conversation_id=sess["conversation_id"] if sess else args.get("conversation_id"),
+            max_chars=int(args.get("maxChars", MAX_INLINE_UTF8_BYTES)),
+        )
+        return _text_result(text)
 
     if name == "read_slices":
         sess = store.resolve_session(args.get("conversation_id"))
         text = guard.read_slices(
             outlines=args.get("outlines"),
             slices=args.get("slices"),
+            line_ranges=args.get("lineRanges"),
             cwd=args.get("cwd") or (sess.get("cwd") if sess else None),
             conversation_id=sess["conversation_id"] if sess else args.get("conversation_id"),
+            max_chars=int(args.get("maxChars", MAX_INLINE_UTF8_BYTES)),
         )
         return _text_result(text)
 
@@ -592,6 +716,10 @@ def _handle_tool_call(store: ACPStore, name: str, args: dict[str, Any]) -> dict[
             commands=args.get("commands") or [],
             cwd=args.get("cwd") or (sess.get("cwd") if sess else None),
             conversation_id=sess["conversation_id"] if sess else args.get("conversation_id"),
+            concurrency=int(args.get("concurrency", 4)),
+            timeout_sec=int(args.get("timeoutSec", 30)),
+            output_mode=str(args.get("outputMode", "compact")),
+            max_chars=int(args.get("maxChars", MAX_INLINE_UTF8_BYTES)),
         )
         return _text_result(text)
 

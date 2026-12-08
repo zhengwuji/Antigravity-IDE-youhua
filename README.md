@@ -1,8 +1,8 @@
 # Billion Context Studio
 
-> 面向 **Google Antigravity** 的原生上下文压缩、KV-Cache 按模型自适应保活与崩溃抢救插件（**v3.3.1**）
+> 面向 **Google Antigravity** 的原生上下文压缩、KV-Cache 按模型自适应保活、崩溃抢救与极速批处理加速插件（**v3.4.0**）
 
-![Version](https://img.shields.io/badge/version-v3.3.1-5e6ad2)
+![Version](https://img.shields.io/badge/version-v3.4.0-5e6ad2)
 ![Python](https://img.shields.io/badge/Python-3.12%2B%20Stdlib-34c77b)
 ![Deps](https://img.shields.io/badge/dependencies-zero-34c77b)
 ![License](https://img.shields.io/badge/license-MIT-8a8f98)
@@ -35,6 +35,12 @@
 ### 5. Watchdog 看门狗 & 一键崩溃抢救
 - 后台 Sidecar 每 20 秒检测多会话心跳与修改文件，异常卡死时自动生成脱敏抢救简报 `acp_rescue.md`，支持一键复制粘贴到新对话原地接盘。
 
+### 6. `agy-fast` 级极速批处理与原子多文件编辑引擎（v3.4.0 新增）
+- **原子/尽力而为多文件编辑 `apply_edits`**：单轮最多编辑或创建 **50 个文件**，支持工作区边界与 `.git`/敏感文件防护、全局唯一 `<=50` 行漂移自动恢复、保留 CRLF/UTF-8 BOM、缩进/Tab 错配诊断、可选紧凑 Diff 及内联 `verify` 命令校验；编辑后**自动刷新 ACP 读去重缓存并写入崩溃抢救已修改文件账本**。
+- **15+ 语言符号大纲 `quick_outline`**：单轮最多扫描 **40 个文件**（Python AST + TS/JS/Vue/HTML/CSS/Go/Rust/Java/Kotlin/C#/C++/GDScript/Shell/Markdown/JSON/YAML），广度优先水位预算严格 `<= 8.8 KB`。
+- **并发 `batch_search`（20 路） & `run_checks`（12 路）**：`batch_search` 支持 `text` / `regex` / `glob`（含 `mtime` 排序）/ `fuzzy` 模糊路径 / 只读白名单 `git` 查询，优先调用本地 `rg` 并无缝回退纯 Python；`run_checks` 共享 `150s` 全局预算、支持 Windows PowerShell 拆壳、UTF-8/GBK 混合防乱码、超时强杀进程树与 Head-Tail 折叠。
+- **250ms 熔断 `SessionStart` 快照**：自动注入 2 级目录树、git 分支、npm 脚本与 `>24KB` 超大规则文件截断预警。
+
 ---
 
 ## 快速安装
@@ -59,7 +65,7 @@ python bili.py install
 
 ### 方式二：Release 插件包解压安装
 
-1. 从 [Releases](../../releases) 下载 `billion-context-plugin-v3.3.1.zip`。
+1. 从 [Releases](../../releases) 下载 `billion-context-plugin-v3.4.0.zip`。
 2. 解压至 Antigravity 插件目录（确保目录内直接包含 `plugin.json`）：
    - **Windows**：`C:\Users\<你的用户名>\.gemini\config\plugins\billion-context\`
    - **macOS / Linux**：`~/.gemini/config/plugins/billion-context/`
@@ -96,7 +102,9 @@ python bili.py uninstall
 | `search_context` | 跨会话统一检索 Pins、LSM 记忆块、FTS5 知识库与历史转录 |
 | `pin_context` | 固定/更新/取消项目级或会话级关键约束（压缩与跨会话永久保留） |
 | `handoff_checkpoint` | 生成或读取无损续接点 `acp_handoff.md` |
-| `batch_search` / `read_slices` / `run_checks` | 单轮批量检索、AST 大纲/切片读取、并发短检查（输出严格 `≤ 8.8 KB`） |
+| `apply_edits` | 单轮原子/bestEffort 批量修改多文件（最多 50 文件），支持漂移自愈、紧凑 Diff、内联 `verify` 并自动同步 ACP 缓存与抢救账本 |
+| `quick_outline` | 单轮提取最多 40 个文件的 15+ 语言符号与行区间大纲（Python AST + 多语言大括号/标签/标题追踪，`≤ 8.8 KB`） |
+| `batch_search` / `read_slices` / `run_checks` | 20 路并发 `rg`/模糊/只读 `git` 检索、大纲+`lineRanges` 切片、12 路并发检查与 Head-Tail 折叠（`≤ 8.8 KB`） |
 | `ctx_index` / `ctx_execute` / `ctx_rescue` / `ctx_purge` | 大文档 FTS5 建索引、本地沙盒分析大日志、生成抢救简报、清理缓存 |
 
 ### 4. 命令行工具 (`python bili.py` / `.\bili.cmd`)
@@ -129,7 +137,8 @@ python bili.py uninstall
     ├── hooks.json                   # 5 阶段 Lifecycle Hooks 挂载配置
     ├── core/
     │   ├── acp_store.py             # SQLite WAL + FTS5 3 级 LSM 记忆内核与精准窗口统计
-    │   ├── guard_engine.py          # KV-Cache 按模型自适应学习、配额护栏、Watchdog 与批处理工具
+    │   ├── fast_tools.py            # 极速批处理引擎（apply_edits / quick_outline / 20x batch_search / 12x run_checks / 250ms 快照）
+    │   ├── guard_engine.py          # KV-Cache 按模型自适应学习、配额护栏、Watchdog 与批处理联动
     │   └── smart_compressor.py      # Python AST 骨架、命令语义 CLI 压缩与零耗抽取折叠引擎
     ├── server/mcp_server.py         # 纯标准库 JSON-RPC 2.0 MCP Stdio 服务
     ├── scripts/
@@ -150,5 +159,5 @@ python -m unittest discover -s tests -v
 
 ## 致谢与协议
 
-- 融合并借鉴了 [`YukinoWei/Antigravity-billion-context`](https://github.com/YukinoWei/Antigravity-billion-context)、[`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context)、[`zou172866/Antigravity-agy-dart`](https://github.com/zou172866/Antigravity-agy-dart)、[`headroomlabs-ai/headroom`](https://github.com/headroomlabs-ai/headroom)、[`rtk-ai/rtk`](https://github.com/rtk-ai/rtk)、[`ojuschugh1/sqz`](https://github.com/ojuschugh1/sqz)、[`Martian-Engineering/lossless-claw`](https://github.com/Martian-Engineering/lossless-claw) 与 [`VoltAgent/awesome-design-md`](https://github.com/VoltAgent/awesome-design-md) 的优秀设计理念。
+- 融合并借鉴了 [`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast)、[`YukinoWei/Antigravity-billion-context`](https://github.com/YukinoWei/Antigravity-billion-context)、[`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context)、[`zou172866/Antigravity-agy-dart`](https://github.com/zou172866/Antigravity-agy-dart)、[`headroomlabs-ai/headroom`](https://github.com/headroomlabs-ai/headroom)、[`rtk-ai/rtk`](https://github.com/rtk-ai/rtk)、[`ojuschugh1/sqz`](https://github.com/ojuschugh1/sqz)、[`Martian-Engineering/lossless-claw`](https://github.com/Martian-Engineering/lossless-claw) 与 [`VoltAgent/awesome-design-md`](https://github.com/VoltAgent/awesome-design-md) 的优秀设计理念。
 - 采用 [MIT License](LICENSE) 开源。
