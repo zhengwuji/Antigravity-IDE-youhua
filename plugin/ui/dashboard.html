@@ -1987,7 +1987,7 @@
         const curLease = wList.find((w) => w.conversation_id === data.conversation_id);
         const activeKa = (curLease && curLease.keepalive_mode && curLease.keepalive_mode !== "inherit")
           ? curLease.keepalive_mode
-          : (cfg.keepalive_mode || "off");
+          : (cfg.keepalive_mode || "auto");
         document.querySelectorAll("#keepaliveGroup .seg-btn").forEach((b) => {
           b.classList.toggle("active", b.dataset.ka === activeKa);
         });
@@ -2054,10 +2054,10 @@
           "T1:" + (tc.T1 || 0) + " · T2:" + (tc.T2 || 0) + " · T3:" + (tc.T3 || 0) + " · Pins:" + (lsm.pins_count || 0);
 
         // Settings
-        const extremeOn = cfg.extreme_auto_compress === true;
+        const extremeOn = cfg.extreme_auto_compress !== false;
         const autoCmpOn = cfg.auto_compress !== false;
         const autoCptOn = cfg.auto_compact !== false;
-        const autoDispatchOn = cfg.auto_compact_dispatch === true || extremeOn;
+        const autoDispatchOn = cfg.auto_compact_dispatch !== false || extremeOn;
         const autoBadge = document.getElementById("lblAutoCompressMode");
         if (autoBadge) {
           if (extremeOn) {
@@ -2081,7 +2081,7 @@
         document.getElementById("swAutoCompress").checked = autoCmpOn;
         document.getElementById("swAutoCompact").checked = autoCptOn;
         document.getElementById("swAutoCompactDispatch").checked = autoDispatchOn;
-        const curThresh = String(cfg.auto_compact_threshold_pct || 82);
+        const curThresh = String(cfg.auto_compact_threshold_pct || 80);
         document.querySelectorAll("#compactThreshGroup .seg-btn").forEach((b) => {
           b.classList.toggle("active", b.dataset.thresh === curThresh);
         });
@@ -2090,7 +2090,7 @@
           b.classList.toggle("active", b.dataset.budget === curBudget);
         });
 
-        const curPreset = cfg.read_preset || "host-45k";
+        const curPreset = cfg.read_preset || "extreme-12k";
         document.querySelectorAll("#presetGroup .seg-btn").forEach((b) => {
           b.classList.toggle("active", b.dataset.preset === curPreset);
         });

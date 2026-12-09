@@ -150,6 +150,7 @@ class TestACPKernelAndFusedGuards(unittest.TestCase):
 
     def test_read_quota_guard_secret_block_dedup_and_edit_invalidation(self) -> None:
         guard = self.store.get_guard()
+        guard.update_settings({"read_preset": "host-45k", "extreme_auto_compress": False})
 
         # 1. Sensitive .env file is blocked; .env.example is allowed
         self.assertTrue(is_sensitive_file("d:/repo/.env"))
@@ -1174,7 +1175,7 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
             "\n".join(f"def fn_{i}(x: int) -> int:\n    return x + {i}  # padding_line_content_1234567890" for i in range(320)) + "\n",
             encoding="utf-8",
         )
-        guard.update_settings({"read_preset": "host-45k", "dedup_reads": True, "auto_compress": True, "target_context_budget": 0})
+        guard.update_settings({"read_preset": "host-45k", "extreme_auto_compress": False, "dedup_reads": True, "auto_compress": True, "target_context_budget": 0})
         r_first = guard.evaluate_pre_read("conv-v37-cli", {"Path": str(big_src), "StartLine": 1, "EndLine": 180})
         self.assertEqual(r_first["decision"], "allow")
         r_dup = guard.evaluate_pre_read("conv-v37-cli", {"Path": str(big_src), "StartLine": 1, "EndLine": 180})
@@ -2128,6 +2129,18 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
 
         store = ACPStore(data_dir=self.data_dir)
         guard = store.get_guard()
+        # 0) Verify out-of-the-box defaults enable Extreme Closed Loop + Adaptive Keepalive
+        defaults = guard.get_settings()
+        self.assertTrue(defaults["extreme_auto_compress"])
+        self.assertTrue(defaults["auto_compress"])
+        self.assertTrue(defaults["auto_compact"])
+        self.assertTrue(defaults["auto_compact_dispatch"])
+        self.assertEqual(defaults["auto_compact_threshold_pct"], 80)
+        self.assertEqual(defaults["read_preset"], "extreme-12k")
+        self.assertEqual(defaults["keepalive_mode"], "auto")
+        self.assertEqual(defaults["target_context_budget"], 0)
+        self.assertFalse(defaults["diff_read"])
+
         sr = guard.batch_search(
             queries=[
                 {"type": "glob", "pattern": "*"},

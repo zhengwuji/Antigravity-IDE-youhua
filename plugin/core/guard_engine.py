@@ -39,21 +39,21 @@ from typing import Any
 MAX_INLINE_UTF8_BYTES = 8800  # Antigravity spills >10KB MCP/CLI outputs to temp files
 
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "read_preset": "host-45k",          # host-45k | fast-32k | balanced-16k | extreme-12k | strict-8k | off
-    "cli_noise_filter": True,           # Trim noisy test/git/build/script outputs to <=6KB & archive full log
+    "read_preset": "extreme-12k",       # host-45k | fast-32k | balanced-16k | extreme-12k | strict-8k | off
+    "cli_noise_filter": True,           # Trim noisy test/git/build/script outputs to <=2.4KB (extreme) / <=6KB & archive full log
     "dedup_reads": True,                # Warn/dedup repeated full or ranged reads of unchanged files
     "diff_read": False,                 # Return unified diff vs saved snapshot when a read file changes (off by default)
     "protect_secrets": True,            # Block .env/private keys & redact API tokens
     "zero_prefix_alerts": True,         # Emit UI-only PreInvocation alerts (systemMessage="") to protect KV-cache
     "model_compress_nudge": True,       # Nudge model on RECOMMEND/URGENT unfolded ACP ranges
-    "keepalive_mode": "off",            # off | auto | 4m | 9m | 15m | 55m
+    "keepalive_mode": "auto",           # off | auto | 4m | 9m | 15m | 55m
     "keepalive_max_pings": 1,           # Max automatic keepalive pings per idle window (1..10)
     "keepalive_orchestrator_target": "planner",  # planner (follow 4n/frontier) | shortest (follow shortest TTL)
     "auto_compress": True,              # Auto real-time tool-gate compression + zero-LLM T1->T2->T3 LSM folding
     "auto_compact": True,               # Auto seal LSM + checkpoint on idle threshold breach for lossless /compact
-    "auto_compact_dispatch": False,     # Auto-send real `/compact` via Antigravity composer when IDLE & over threshold (foreground-only)
-    "extreme_auto_compress": False,     # Extreme closed-loop mode: adaptive budget (or custom) + 18-lang skeleton guard (12KB + burst) + 2.4KB CLI cap + idle auto /compact
-    "auto_compact_threshold_pct": 82,   # Trigger % for pre-compact seal & alert (75 | 80 | 82 | 88)
+    "auto_compact_dispatch": True,      # Auto-send real `/compact` via Antigravity composer when IDLE & over threshold (foreground-only)
+    "extreme_auto_compress": True,      # Extreme closed-loop mode: adaptive budget (or custom) + 18-lang skeleton guard (12KB + burst) + 2.4KB CLI cap + idle auto /compact
+    "auto_compact_threshold_pct": 80,   # Trigger % for pre-compact seal & alert (75 | 80 | 82 | 88)
     "target_context_budget": 0,         # 0 = model physical window, or 100000 (100K small-window mode) / 200000 / 512000
 }
 
@@ -2000,7 +2000,7 @@ class GuardEngine:
         Strictly skips headless subagent transcripts (no `USER_INPUT` steps).
         """
         cfg = self.get_settings()
-        global_mode = str(cfg.get("keepalive_mode") or "off")
+        global_mode = str(cfg.get("keepalive_mode") or "auto")
         max_pings = max(1, min(10, int(cfg.get("keepalive_max_pings") or 1)))
         orch_target = str(cfg.get("keepalive_orchestrator_target") or "planner")
         now = float(now_ts if now_ts is not None else time.time())

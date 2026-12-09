@@ -542,10 +542,10 @@ def main(argv: list[str] | None = None) -> int:
             cfg = guard.get_settings()
             bud = cfg.get("target_context_budget") or 0
             print(
-                f"[bili] extreme={cfg.get('extreme_auto_compress', False)} | "
+                f"[bili] extreme={cfg.get('extreme_auto_compress', True)} | "
                 f"auto_compress={cfg.get('auto_compress', True)} | auto_compact={cfg.get('auto_compact', True)} | "
-                f"dispatch_compact={cfg.get('auto_compact_dispatch', False)} | read_preset={cfg.get('read_preset', 'host-45k')} | "
-                f"threshold={cfg.get('auto_compact_threshold_pct', 82)}% | budget={'auto' if not bud else str(bud // 1000) + 'K'}"
+                f"dispatch_compact={cfg.get('auto_compact_dispatch', True)} | read_preset={cfg.get('read_preset', 'extreme-12k')} | "
+                f"threshold={cfg.get('auto_compact_threshold_pct', 80)}% | budget={'auto' if not bud else str(bud // 1000) + 'K'}"
             )
             return 0
         if args.state == "extreme":
