@@ -1,24 +1,143 @@
 # 更新日志 (Changelog)
 
-## v3.4.0 (2026-12-08)
+## v4.0.0 (2026-12-09)
 
-- **深度融合 `agy-fast` 核心加速能力（纯 Python 3.12 零依赖原生实现，零冲突整合）**：
-  - **新增 `apply_edits` 原子多文件批量编辑 + 内联校验工具**：单轮最多支持 50 个文件（`hunks` 替换或 `create` 新建），提供工作区路径边界与 `.git`/敏感文件防护、全原子提交与 `bestEffort` 模式、全局唯一 `<=50` 行漂移自动恢复、保留原文件 CRLF/UTF-8 BOM、缩进/Tab 错配诊断、可选紧凑 Diff 及内联 `verify` 命令；落盘后**自动触发 ACP 读去重缓存失效与 Watchdog `modified_files` / `last_test_status` 同步**，彻底消除多工具协作盲区。
-  - **新增 `quick_outline` 15+ 语言符号大纲工具**：单轮最多提取 40 个文件的 `[startLine-endLine]` 符号/结构地图（Python AST 骨架 + TS/JS/Vue/HTML/CSS/Go/Rust/Java/Kotlin/C#/C++/GDScript/Shell/Markdown/JSON/YAML），配合广度优先水位字节预算严格控制在 `≤ 8.8 KB`；`read_slices` 同步支持 `lineRanges` 紧凑语法（如 `"src/app.py:10-30,50-80"`）。
-  - **全面升级 `batch_search`（20 路并发）**：支持 `text` / `regex` / `glob`（含 `sortBy="mtime"`）/ `fuzzy` 模糊路径打分 / 严格只读白名单 `git` 查询，优先调用本地 `rg`（ripgrep）并在缺失时无缝回退纯 Python，自动修复 `a|b` glob 写法并按水位预算公平分配输出。
-  - **全面升级 `run_checks`（12 路并发）**：支持 `concurrency`（1–8）、共享 `150s` 调用预算防 MCP 超时、`outputMode="compact"|"full"`、Windows 简单 PowerShell 包装自动拆壳、UTF-8/GBK 混合防乱码解码、超时强杀进程树以及 Head-Tail 错误折叠。
-  - **升级 `SessionStart` 250ms 熔断快照与 `rules/AGENTS.md`**：自动注入 2 级目录树、git 当前分支、npm 脚本、`>24KB` 超大规则文件截断预警，以及 `>150k` 长会话图片隔离建议；`bili outline` 支持多文件、`bili doctor` 新增 `ripgrep` 探测。
-  - **修复 Windows PowerShell 下 `PreToolUse` `cli_filter.py` 改写报 `ParserError` 的问题**：改用 PowerShell 合法调用符 `& '...'` 与 `--cmd-b64` UTF-8 Base64 传参，彻底解决含中文/空格/双引号命令（如 `python -m unittest discover -s "..."`）被 Hook 改写后解析崩溃及中文乱码问题。
+### 极致自动压缩闭环：18 语言源头 Skeleton 强控 + 空闲超阈值自动真 `/compact`
+- **前端源头控流升级——18 语言 `agy_outliners` 骨架强控（`guard_engine.py`）**：
+  - 将 `PreToolUse` 大文件拦截引擎从单语言 Python AST 全面升级为 **18+ 语言 `agy_outliners` `mode="skeleton"` 签名骨架引擎**（覆盖 TS/JS、Vue/Svelte、Astro、Python、GDScript、Go、Rust、Java/Kotlin/C#/Swift/C++/Dart、SQL、Dockerfile、Terraform、JSON/YAML 等，支持 UTF-16/GB18030 只读解码），首读直出导入与函数签名骨架（削减 **75%–90%** 原始体积，二连读自动放行绝不死锁）。
+  - 新增 **`extreme-12k` 极致读配额档位**（代码 `12 KB` / 补丁 `48 KB` / 日志 `6 KB`，大行号切片收紧至 `>12KB & >240 行`）与 **120 秒滑动窗口突发读流控（Burst Read Guard）**：短时连读 `≥3` 个中等代码文件（或累计 `≥32KB`）时自动首读切骨架并引导改用 `quick_outline(mode="skeleton")`、`read_slices(symbols=...)` 或 `research` 子代理。
+  - **极致模式 CLI 强限流（`hook_runner.py`）**：开启极致闭环后，自动将 `cli_filter.py` 内联输出上限进一步收紧至 **`2.4 KB`**（全量原文依旧 100% 无损归档 FTS5 知识库），显著延缓窗口膨胀速度。
+- **后端无人值守自动清窗——空闲超阈值自动真 `/compact`（`guard_engine.py`、`watchdog_sidecar.py`）**：
+  - Watchdog Sidecar 巡检引擎 `tick_auto_compact()` 新增 **`auto_compact_dispatch`** 能力：当上下文超过目标预算阈值（目标预算默认**自适应模型容量**，阈值默认 `80%`，可按需切换 `100K / 200K / 512K`）并完成全量 LSM 零耗折叠 + 7 段式 `acp_handoff.md` 续接点封存后，可自动通过 `composer_dispatch.py` 触发原生 `/compact` 真正清空物理窗口，下轮 `PreInvocation` 自动无损回注全部 Pins、修改账本与 LSM 记忆树。
+  - **6 重铁律防误触安全护栏**：① 全局无活跃 `LLM_INFLIGHT` / `TOOL_RUNNING` 任务（绝不打断正在执行中的回复）；② 仅作用于**当前最新活跃的交互式主标签页**（绝不跨标签误发）；③ 严格跳过后台子代理；④ 会话需稳定空闲 `20s..900s`；⑤ 强校验 OS 前台窗口确认为 Antigravity（切到浏览器/其他应用时静默跳过且不消耗冷却，切回 Antigravity 自动补发）；⑥ 单会话 **10 分钟（600s）防循环冷却**。
+- **一键总开关、CLI 预设与全量测试验证（`dashboard.html`、`bili.py`、`test_acp.py`）**：
+  - 控制台「配额护栏与设置」新增 **「极致自动压缩闭环 (18语言骨架 + 突发流控 + 空闲自动 /compact)」** 一键总开关、独立的 **「空闲超阈值自动发送 /compact（真清窗）」** 开关、`80%` 阈值档位与 `12KB` (`extreme-12k`) 读档位（目标上下文预算默认保持**自适应**），顶部压缩徽章实时显示 **`极致闭环`**。
+  - CLI 新增 `python bili.py autocompress extreme`、`--dispatch-compact on|off`、`--threshold 80` 与 `python bili.py mode extreme-12k`，并完整保留 `python bili.py widget` 与 `chatbar_widget.py` 低 CPU 优化。
+- **额外安全与 Windows 可靠性加固（吸收 `agy-fast v0.3.5` 与 `agy-dart v1.21.13–15`）**：
+  - **Windows PowerShell 5.1 退出码传播 & 混合编码防乱码（`agy_utils.py`、`cli_filter.py`）**：PowerShell 子进程统一改用 `-EncodedCommand` 并显式检查 `$LASTEXITCODE` 与 `$?`，根治 `run_checks` / `apply_edits(verify)` / `cli_filter` 在失败时误报退出码 `0` 的问题；新增 `decode_process_output()`（UTF-8 优先 + Windows GB18030/codepage 回退）。
+  - **子进程环境变量安全净化（`agy_utils.py`、`agy_fast.py`）**：新增 `build_safe_child_env()`，默认剥离 `ANTIGRAVITY_CSRF_TOKEN` 与常见云/AI 密钥环境变量（支持 `AGY_FAST_PRESERVE_ENV=1` 按需透传），防止测试脚本或搜索子进程意外读取宿主凭证。
+  - **`batch_search` 全模式敏感路径过滤（`agy_fast.py`、`guard_engine.py`）**：将 `is_sensitive_file` 接入 `glob`、`fuzzy`、`rg` 与 Python fallback 检索链路，阻止通过批搜索枚举 `.env` / 私钥文件。
+  - **文件读缓存内容 SHA-256 指纹校验（`guard_engine.py`）**：为 `file_reads` 幂等迁移 `content_sha256` 列，文件被同长度改写并恢复旧 `mtime` 时自动刷新重复读去重与 `diff_read` 缓存。
+  - 新增 `test_v40_extreme_auto_compress_closed_loop`、`test_chatbar_widget_low_cpu_optimizations` 与 `test_v40_windows_ps_security_and_cache_hardening`，全部 **18/18** 单元与端到端测试、语法校验与 Turn-0 前缀审计全绿通过。
 
 ---
 
-## v3.3.2 (2026-12-04)
+## v3.9.0 (2026-12-09)
 
-- **彻底修复 `chatbar_widget.py` 高 CPU 与拖累 `dwm.exe` 问题**：
-  - **O(1) 前台窗口快速路径与 PID 缓存**：将 Win32 `ctypes` 函数签名提升至模块级一次性初始化，增加 30s TTL 的 PID→进程名缓存，平时仅通过 `GetForegroundWindow()` 检测前台窗口，彻底消除每 140ms 遍历全系统 `EnumWindows` + 反复 `OpenProcess` 的高开销；同时修复进程名匹配仅认 `antigravity.exe` 导致漏掉 `Antigravity IDE.exe` 的问题。
-  - **隐藏态暂停轮询 + 增量签名检测**：当 Antigravity 不在前台（按钮隐藏）时自动暂停 `fetch_snapshot()` 与重绘，并将停靠检测降频至 600ms；切回前台时立即刷新；采用 `brain/` 目录 `mtime` 缓存（10s 间隔）+ SQLite/transcript 文件签名比对，避免每 2.2s 全量扫描全部历史会话目录与无意义 `detail="full"` 重算。
-  - **SDF 渲染脏检查与 LRU 缓存**：为 `render_aa_button_ppm` / `render_aa_progress_bar_ppm` 添加 `@functools.lru_cache(maxsize=64)`，并对按钮、进度条、缓存胶囊添加状态键脏检查，状态未变化时零计算、零重建 `PhotoImage`、零触发 DWM 合成。
-  - **绑定宿主生命周期与心跳节流**：新增每 10s 一次的 `Toolhelp32` 宿主存活检测，连续 30s 无 Antigravity 进程时自动退出清理 PID 文件；将后台心跳周期调整为 30s 且仅在状态变更或间隔 ≥60s 时写入 SQLite。
+### 完整融合移植 GitHub `INK-Q/agy-fast v0.3.5` 全部功能（纯 Python 3.12 零依赖）
+- **新增第 5 个批处理工具 `quick_outline` 与 18+ 语言模块化大纲 + `skeleton` 骨架引擎（`core/agy_outliners.py`）**：
+  - 完整覆盖 **TS/JS**（含 Express/Fastify 路由与 `describe`/`it` 测试块）、**Vue / Svelte SFC**、**Astro**、**HTML**、**CSS/SCSS/Less**、**Python**（含 Flask/FastAPI 路由、`@dataclass`、`@pytest.fixture` 装饰器元数据）、**Godot GDScript (`.gd`)**、**Go**、**Rust**、**Java / Kotlin / C# / Swift / C / C++ / Dart**、**Shell**、**Markdown**、**JSON / YAML**、**SQL**、**Dockerfile/Containerfile**、**Protobuf**、**GraphQL** 与 **Terraform/HCL**。
+  - 支持 `mode="skeleton"` 仅输出导入与函数/类签名骨架（省去函数体），配合水填充预算分配、1 行截断摘要，以及 **BOM UTF-16 LE/BE** 与 **GB18030 只读解码回退**。
+- **全面升级 `read_slices`**：在保留 Billion-Context `repo_map`（PageRank 仓库地图）与 FTS5 超限归档的基础上，补齐 **`symbols` 符号体直读**（`"path::sym1,Cls.m"` / `"path#sym"`，含类方法与 Rust `impl` 规范化）、**`lineRanges` 紧凑行段**（`"path:1-40,60-80"`，兼容 Windows 盘符）与裸字符串自动包数组容错。
+- **全面升级 `batch_search` 至 7 大查询模式（`core/agy_fast.py`）**：
+  - 新增 **`symbol` 定义优先分桶检索**（`definitions → exports/imports → usages → tests/comments`）、**`related` 4 路关联发现**（`Imports` / `Imported by` / `Tests` / `Git co-change`）与 **`enclosing: true`**（自动展开命中的最内层函数/类块）；
+  - 完整支持 16 条加固只读 Git 子命令（`status / diff / log / show / branch / rev-parse / ls-files / ls-tree / blame / shortlog / describe / tag --list / remote -v / grep / rev-list / cat-file`）、逐条 `path` 跨目录/跨仓查询、`fileType`、`multiline`、`outputMode`（`content` / `files_with_matches` / `count`）、`sortBy`（`path` / `mtime`）、`contextLines <= 20`、默认跳过 lockfile / `*.min.*` / `*.map`（显式 `glob` 或单文件 `path` 自动放行）、共享 `dir_cache` 限预算扫描、`AGY_FAST_SEARCH_ENGINE=auto|rg|python` 路由与私有 `spills/` 溢写。
+- **全面升级 `apply_edits`（融合 WAL `rollback_id` 撤销）**：
+  - 新增 **`create` / `overwrite`**（WAL 撤销可自动删除新建文件）、**`bestEffort: true`** 按文件原子提交、**`startLine`/`endLine` 行窗 + 全局唯一偏移 `≤50` 行自动纠偏（`auto-shifted`）**、**`diff: true`（`±2` 行紧凑差异）**、懒加载 JSON 字符串 `edits` 兼容、`oldText`/`newText` 别名容错、自重叠目标拦截、Tab/空格错位可见 `→` 诊断、进程内写锁 + 写前过期快照检测、`.git` 元数据与软链逃逸拦截（`AGY_FAST_ALLOW_OUTSIDE_CWD=1` 可覆写）、非 UTF-8 文件写入拦截，以及内联 `verify`（默认 `CI=1`、首行 `[VERIFY FAILED]` 徽章、失败源码上下文自动回填、watch 超时提示与溢写）。
+- **全面升级 `run_checks`**：上限提至 **12 条命令**，新增 **`concurrency`（1..8）**、共享 **150s MCP 预算**、**`failFast: true`**（首败即中止剩余任务）、默认 **`CI=1`**、Windows 白名单 CLI 冗余 PowerShell 透明解包、`compact` 1 行通过摘要 + exit-0 警告信号标签、Pino/Bunyan/Maven/pytest 噪声折叠、POSIX 信号（`SIGKILL/SIGSEGV/SIGABRT`）与 Windows NTSTATUS（`0xC0000005` 等）崩溃诊断、失败错误源码自动回填（`hydrate_error_context`）、双编码 JSON 命令自愈与超限溢写（`core/agy_utils.py`）。
+- **MCP 协议、宿主兼容与 `SessionStart` 全面加固（`core/agy_compat.py`、`core/agy_snapshot.py`、`server/mcp_server.py`）**：
+  - 新增双向 JSON-RPC **`roots/list`** 自动探测工作区、全绝对路径 `cwd` 智能推断与插件目录/`$HOME`/根目录防误扫保护；支持 `--tools` 子集暴露、`--schema-compat=minimal` 严格子集裁剪与宿主版本兼容矩阵；
+  - `SessionStart` 新增 **`<1ms` 24KB 规则截断预警**、`pyproject.toml`/`Cargo.toml` 行首锚定表头防误报、`Env=` 锚点与 `git status -uno` 超时降级；`install.py` 自动保留用户自定义 `rules/*.local.md`。
+- **Swarm/子代理直调 CLI、流式离线基准分析与维护命令全量移植（`core/agy_cli.py`、`core/agy_benchmark.py`、`bili.py`）**：
+  - 支持 `python plugin/server/mcp_server.py --cli <search|outline|slice|edit|check>` 与 `python bili.py cli ...`（含 `--json-b64`、`--from-file`、`--stdin`、内联 `edit --path --old --new`）；
+  - 新增 `bili.py swarm-brief`、`bili.py mcp-config`、`bili.py config`、增强 `bili.py doctor --json`（含 `rg`、溢写缓存、24KB 规则体检与本地存储盘点），并将 `bili.py benchmark` 升级为流式 JSONL 分析器（支持 `--since/--days/--recent/--split-usage/--before/--after/--surfaces`、逻辑操作打包率、双条件 `Actionable Diagnostics`）；
+  - 升级 `rules/AGENTS.md` 融合混合路由表、`<150k` vs `>150k` 读图卫生与 Swarm CLI 指引，15/15 单元与端到端测试全绿通过。
+
+---
+
+## v3.8.2 (2026-12-09)
+
+### 修复自动发送 `/compact` 走剪贴板粘贴未激活斜杠命令胶囊的问题
+- **实测根因定位**：`v3.8.1` 已成功通过 `Ctrl+L` 自动聚焦输入框并提交文本，但实测发现 Antigravity 富文本输入框对整段 `Ctrl+V` 粘贴的 `/compact ` 仅按普通纯文本发送，不会弹出斜杠命令联想菜单将其转换为原生 `/compact` 命令胶囊。
+- **改用逐字 Unicode 键入 + 双回车触发斜杠命令胶囊（`core/composer_dispatch.py`）**：
+  - `Ctrl+L` 聚焦输入框后，改用 `KEYEVENTF_UNICODE` 逐字键入 `/compact`（无尾随空格，**100% 免疫中文输入法且完全不触碰用户剪贴板**），激活 Antigravity 原生斜杠联想菜单；
+  - 停顿 `280ms` 后发送第 1 次 `Enter` 选中 `/compact` 命令胶囊，再停顿 `240ms` 发送第 2 次 `Enter` 正式提交触发真正的原生 `CHECKPOINT` 压缩。
+
+---
+
+## v3.8.1 (2026-12-09)
+
+### 修复「手动压缩」自动发送 `/compact` 走 `sendMessage` 误唤醒模型的问题
+- **实测根因定位**：在 Antigravity 实机验证中，确认 `window.sidecar.agent.sendMessage("/compact")`（以及 `agentapi send-message [--as-user]`）会将 `/compact` 作为 `<SYSTEM_MESSAGE>` / 普通文本唤醒模型，而**不会**触发 Antigravity 输入框的原生 `/compact` 压缩（`CHECKPOINT`）。
+- **纯标准库 Antigravity 原生输入框 `/compact` 发送器（`core/composer_dispatch.py`）**：
+  - 点击「手动压缩」后，后端先完成全量零耗 LSM 折叠并保底生成最新续接点（`cp000xx` + `acp_handoff.md`）；
+  - 随后严格校验当前前台窗口确认为 Antigravity（防误触任何其他应用），自动调用 Antigravity 官方快捷键 `Ctrl+L`（macOS 为 `Cmd+L`）聚焦聊天输入框、免疫中文输入法写入 `/compact `（若原剪贴板为文本则自动备份并在提交后无损恢复；若为图片/二进制则改用 `KEYEVENTF_UNICODE` 零污染写入），最后自动 `Enter` 提交触发真正的原生 `/compact` 压缩。
+  - 若前台窗口不是 Antigravity 或平台不支持自动键入，自动复制 `/compact` 至剪贴板并给出清晰原因提示。
+
+---
+
+## v3.8.0 (2026-12-09)
+
+### 新增「手动压缩」一键自动生成续接点并发送 `/compact`
+- **一键闭环压缩工作流（零手动输入 `/compact`）**：在控制台点击 **「手动压缩」** 按钮时，按严格顺序执行：
+  1. 后端先完成全量零耗 3 级 LSM 折叠/蒸馏（`T1→T2→T3`），并**强制保底生成最新 7 段式无损续接点**（`cp000xx` 与 `acp_handoff.md`，即使当前无新增可折叠区间也确保续接点已落盘）。
+  2. 控制台立即刷新遥测状态，随后自动通过 Antigravity 原生对话消息桥接（Sidecar 侧边栏 `window.sidecar.agent.sendMessage("/compact")` / MCP App `ui/message`）向当前会话**自动发送 `/compact` 指令**，彻底免去手动输入 `/compact`；压缩完成后下一轮对话将自动触发 `<acp-memory-rehydration>` 无损回注。
+  3. 增加防连点锁与按钮执行态反馈（`压缩并发送中…`），并在不支持绑定会话输入框的全局视图下自动复制 `/compact` 到剪贴板并给出清晰提示。
+- **解除 Sidecar 交互限制**：清理 `sidecars/watchdog/sidecar.json` 中冗余的 `allows_user_interactions: false` 字段，保障 Sidecar 侧边栏交互式发送消息畅通。
+- **Windows CLI 降噪细节优化**：`cli_filter.py` 在 Windows PowerShell 执行层设置 `$ProgressPreference = 'SilentlyContinue'`、`-OutputFormat Text` 并过滤残留 `#< CLIXML` 进度标签，进一步消除无关输出噪音。
+
+---
+
+## v3.7.0 (2026-12-09)
+
+### 深度重构自动压缩引擎（彻底解决“和正常 `/compact` 没啥区别”）
+- **全命令实时源头压降 (`cli_filter.py --cmd-b64`)**：突破旧版仅匹配 10 个无管道/无分号命令的局限，改用 Base64 + PowerShell `-EncodedCommand`（强制 UTF-8 编码与精确退出码保留），透明覆盖绝大多数非交互命令（支持 `|` 管道、`;` 组合、`$var`、`python/node/git/pytest/npm/rg/Get-Content/docker logs` 等）；超限输出（常规 `6 KB` / `100K` 或高压模式 `3.6 KB`）**进入物理上下文前即实时压缩**，全量原文自动无损归档至本地 FTS5 知识库，显著拉慢窗口膨胀速度。
+- **压力自适应 Read Guard + 行号切片重复读去重**：为带 `StartLine..EndLine` 的 `read_file` 补齐未变更切片重复读去重；开启自动压缩后，在 `100K` 小窗模式或占用 `≥72%` 时自动收紧大文件/超长切片上限，首读先返精准 AST/符号骨架（二连读放行），真正减少进入物理轨迹的 Token。
+- **修复 `/compact` 后无损记忆回注漏触发 & 强化回注保真度**：
+  - 修复旧版依赖 `≥60K` 跌幅导致 `<60K`（如 `100K` 模式）漏回注、以及遭遇网络 EOF 重试时一次性标志被吞掉的 Bug；改为直接核验 `transcript.jsonl` 最新 `CHECKPOINT` 后是否已实际落盘 `<acp-memory-rehydration`，**100% 不漏发、抗 EOF 重试**。
+  - 回注前自动补折 `CHECKPOINT` 前所有未归档旧区间，并将回注包升级至 **6,000 字符高保真结构化锚点**（完整保留工作区 Pins、当前目标/下一步、修改文件与测试状态、T3→T2→T1 分层记忆树及真实决策、FTS5 知识库条数与 `decompress` 还原指引），同时在聊天流输出零前缀污染 UI 确认卡。
+- **修复 `auto_compress_sweep()` 统计键名 Bug 并升级零耗抽取算法**：修复 `raw_tokens_estimate` 键名不匹配导致归档 Token 恒显 `0` 的问题；升级 `build_extractive_episode_fold()` 区分已编辑文件与只读文件、抽取每轮最终结论与真实决策/修复/测试结果；降低 `Stop`/`PreInvocation` 自动折叠门槛并修正 `invocationNum == 0` 触发判定。
+- **100K 小窗目标模式与压缩收益可视升级**：控制台 Card 1 支持直接按 `100K / 200K` 目标预算展示进度条与动态红线阈值（`75% / 82% / 88%`），Card 3 明确拆分展示 **「源头直省」** 与 **「LSM 归档」**。
+
+### 修复 Orchestrator 多模型模式保活误按 `4h` 触发 & 缓存学习污染
+- **分模型族独立 KV 追踪 + 自动识别 Orchestrator 模式（如 `4n` 审查 + `4h` 执行）**：不再让执行器最后一步 `4h` 覆盖整个会话的 `model_name` 与 TTL；自动识别同会话混用的 Planner 主模型（如 `gemini-4-neon`, 60 分钟）与 Executor 执行模型（如 `gemini-4-hydrogen`, 5 分钟），**默认按主模型 (`4n`, 60m) 计算倒计时与自动续温**，彻底修复在 Orchestrator 模式下每 4 分钟误按 `4h` 保活的问题（控制台同步新增「主模型优先 / 最短 TTL」策略开关与 Orchestrator 状态横幅）。
+- **修复 `-xhigh` / `-tiered` 模型族归一化与 `model_cache_ttl` 历史污染**：归一化合并 `gemini-4-neon-xhigh → gemini-4-neon`、`gemini-4-hydrogen-tiered-high → gemini-4-hydrogen`；排除 `<300s`、重启/压缩边界及部分命中的伪冷启动样本，启动时自动清洗修复已被误降级的历史 `model_cache_ttl` 记录。
+- **拦截子代理会话误保活**：新增 `is_subagent_transcript()`，彻底禁止 Watchdog 对已结束的无用户输入子代理会话（如图片/后台子代理）发送 `"Reply with OK only."`。
+
+---
+
+## v3.6.1 (2026-12-02)
+
+### 核心修复与体验优化
+- **修复后台巡检经 `agentapi` 误唤醒对话的问题**：实测确认 Antigravity 的 `agentapi send-message <cid> "/compact"` 会作为 `<SYSTEM_MESSAGE>` 唤醒模型，而非执行输入框斜杠命令 `/compact`。现将超阈值后台巡检升级为**纯静默全量 LSM 折叠 + 自动封存 7 段式 `acp_handoff.md` 续接点**（0 误唤醒、0 Token 消耗），确保用户随时在输入框执行 `/compact` 时毫秒级无损释放物理窗口并自动回注记忆。
+- **完善自动 + 手动双模式文档与版本号同步**：同步 `plugin.json`、Sidecar Watchdog、原生控制台、Hook 引导横幅与发布校验和至 `v3.6.1`，12/12 单元与端到端测试全绿通过。
+
+---
+
+## v3.6.0 (2026-12-02)
+
+### 完整实现 `ranxianglei/billion-context` 自动压缩上下文引擎（自动 + 手动双模式并行）
+- **全自动 3 级 LSM 零耗压缩引擎（`auto_compress`，默认开启）**：新增 `auto_compress_sweep()`，在 `Stop` 回合结束、`PreInvocation` 压力上升以及后台 Watchdog 轮询时，`<20ms` / `0 Token` 自动执行 `T1 片段折叠 → T2 里程碑蒸馏 → T3 纪元浓缩`，硬保护近期工作尾，并通过零前缀污染 UI 提示告知用户。
+- **超阈值自动 `/compact` 物理窗口释放 + 无损记忆回注（`auto_compact`，默认开启）**：新增 `tick_auto_compact()`（带 10 分钟防循环冷却，且仅在会话空闲 `≥15s` 时执行，绝不打断活跃任务）；当上下文达到可配置阈值（`75% / 82% / 88%`，默认 `82%`）或自定义预算时，自动先完成 LSM 全量封存与 7 段式 `acp_handoff.md` 续接点，再通过 `agentapi` 触发 `/compact` 释放真实物理窗口，下轮对话由 `PreInvocation` 自动回注 `<acp-memory-rehydration>`，随时可用 `decompress` 无损还原原文。
+- **支持 `100K` 小窗口目标预算模式**：控制台与 CLI 新增目标上下文预算设置（`自适应 / 100K / 200K / 512K`），复刻 `ranxianglei/billion-context`“100K 窗口即可承载超长会话”的工作流。
+- **完整保留并强化手动压缩控制**：控制台顶部新增「一键手动压缩」主按钮（同步保留单区间「折叠」「蒸馏」「生成续接点」）；MCP `compress` 新增 `auto_condense` 与 `auto_sweep` 操作；CLI 新增 `python bili.py compress [--compact]` 与 `python bili.py autocompress on|off`。
+
+---
+
+## v3.5.0 (2026-12-02)
+
+### 深度自检 Bug 修复
+- **修复 Windows PowerShell 下 `cli_filter.py` 透明降噪命令报错**：`PreToolUse` 重写 `run_command` 时，Windows 改为使用 PowerShell 安全的 `& '...'` 单引号调用语法（POSIX 端改为 `shlex.quote`），彻底修复含空格 Python 路径（如 `C:\Program Files\Python312\python.exe`）在 PowerShell 中直接执行触发语法错误的问题。
+- **修复 `/compact` 文本误触发强制压缩回注**：`PreInvocation` 改为严格匹配以 `/compact` 开头的斜杠命令，避免在普通对话中仅仅提及 `/compact` 就误清 `cli_dedup_cache` 并触发假压缩回注。
+- **修复 Sidecar Watchdog 守护潜在死锁**：为 `sidecars/watchdog/main.mjs` 的 `tickWatchdog()` 补齐 15 秒超时强杀保护，防止单次子进程挂起导致 `watchdogBusy` 永久锁死、后续心跳与自动续温停摆。
+- **移除桌面悬浮窗 / 输入栏小组件**：全面移除 `chatbar_widget.py`、`desktop_widget.py`、`launch_widget.pyw`、`start_widget.bat`、对应 `SessionStart` 自启钩子、`app_toggle_widget` MCP 工具与 `bili.py widget` 命令，聚焦原生 Sidecar 控制台以进一步精简架构。
+- **修复 `PreInvocation` 振荡检测未读取跨会话学习 TTL 的偏差**，并同步清理插件内遗留的 `v3.0 / 3.2.1` 版本字样。
+
+### 融合 GitHub 开源生态高价值能力（零新增 MCP 工具，保持 Turn-0 精简）
+- **PageRank 依赖图仓库地图（借鉴 `MCK564/token-context-mcp` & Aider Repo-Map）**：纯 Python 标准库解析跨语言 import 依赖图并执行 12 轮 PageRank 排序，输出核心架构文件与符号骨架（`≤ 8.8 KB`）；通过 `read_slices(repo_map=True, focus_query=...)` 与 `python bili.py map` 调用。
+- **`apply_edits` 原子 WAL 撤销回滚（借鉴 `BobbyCats/agy-hyper`）**：每次非演练批量编辑自动在本地 SQLite `edit_wal` 表留存精确原字节快照（保留最近 25 批）并返回 `rollback_id`；通过 `apply_edits(rollback_id=...)` 或 `python bili.py undo` 一键原子还原全部文件。
+- **零开销紧凑 MCP 响应 + 超限自动入库 FTS5（借鉴 `MStock2025/mcp-context-cleaner` & `mksglu/context-mode`）**：自动剥离 MCP 工具返回 JSON 的冗余缩进与 `null` 字段以节省 25%–35% 响应 Token；`batch_search` / `read_slices` 超出 8.8 KB 上限时自动将全量原文归档至 FTS5 知识库并附带 `source_id` 检索提示。
+
+---
+
+## v3.4.0 (2026-12-01)
+
+### 深度融合 `INK-Q/agy-fast` 高速本地批处理引擎（纯 Python 3.12 零依赖单进程）
+- **新增原子批量编辑工具 `apply_edits`**：支持单轮跨最多 50 个文件执行多 hunk 批量修改；落盘前在内存完成全量校验、重复匹配与重叠冲突检测（任意报错 0 文件受影响），保留原始 CRLF/LF 换行符与 UTF-8 BOM，提供 Tab/空格缩进错位诊断；自带工作区越界与敏感文件护栏、支持 `dry_run` 预演与可选行内 `verify` 命令，修改成功后自动同步失效 `file_reads` 缓存并登记 Watchdog 已改文件账本。
+- **强化 `batch_search`（并发 20 条 + `fuzzy` + 只读 `git` + `rg` 自动加速）**：新增 `fuzzy` 模糊路径/文件名打分检索与严格白名单只读 `git` 查询（`status / log / diff / branch / show`，禁用 hooks）；自动探测本地 `rg`（ripgrep）加速文本与正则搜索，无 `rg` 无缝回退纯 Python 标准库。
+- **扩展 `read_slices` 多语言符号大纲至 40 文件**：补齐 Dart/Flutter、Kotlin、Swift、C/C++、C#、TOML/INI 等语言结构识别，不拆分多余工具以保持 Turn-0 前缀精简。
+- **升级 `SessionStart` 轻量工作区快照（`<50ms / ≤1.5KB`）**：新增 2 层浅目录树、构建/测试脚本自动探测（`package.json / pyproject.toml / Cargo.toml / go.mod / Makefile`）以及本地 Git 分支与最近 3 条提交摘要。
+- **新增离线基准分析 `python bili.py benchmark`**：离线统计本地转录日志，对比加速会话与基线会话的平均回合数、工具调用数、单轮 Token 与缓存命中率。
 
 ---
 
@@ -32,7 +151,6 @@
 ## v3.3.0 (2026-11-30)
 
 ### 基于 `DESIGN.md`（Linear 极简工程风）全面重做控制台 UI
-
 - **引入工程级设计规范 [DESIGN.md](DESIGN.md)**：参照 `VoltAgent/awesome-design-md/design-md/linear` 完整定义深邃蓝黑阶梯画布（`#08090a` / `#0f1011` / `#121315` / `#191a1b`）、发丝边框（`#23252a` / `#34343a`）、4 级文本亮度阶梯、克制靛蓝强调（`#5e6ad2` / `#7170ff`）与负字距精密排版。
 - **全面去 Emoji 化与微矢量图标**：控制台所有按钮、状态胶囊与导航菜单统一升级为 `13px` 极细描边矢量 SVG 图标，视觉密度与专业感大幅提升。
 - **重构「上下文窗口」卡片与内嵌数据条**：采用 Linear 标志性 `6px` 精准分段进度条（含 88% 警戒线）与发丝分割 3 列数据条（缓存前缀 / 本轮新增 / 生成速度 `tok/s`），信息层级一眼清晰。
@@ -60,7 +178,6 @@
 ## v3.2.0 (2026-11-27)
 
 ### 上下文压缩引擎升级
-
 - **零 LLM 抽取式折叠与蒸馏**：新增 `compress(operation='auto_fold' | 'auto_distill')` 与控制台一键零耗折叠，内置观测掩码与 3 级收敛保证，`<20ms` 完成历史轮次压缩且不消耗模型 Token。
 - **命令语义级 CLI 压缩**：针对 `git diff`、`git status`、`pytest/unittest/vitest/cargo/go test` 及常见 Linter 输出做结构化降噪，保留 100% 报错堆栈与变更行。
 - **会话级 SHA-256 去重与日志模板折叠**：同会话重复命令输出自动替换为极简 `§ref` 引用，连续相似日志自动合并。
@@ -68,7 +185,6 @@
 - **续接点与 `/compact` 自动回注升级**：自动携带当前修改文件列表与最近测试结果，跨会话与压缩后不丢进度。
 
 ### 控制台与统计修复
-
 - **重设计「上下文窗口」卡片**：取消“水位”与“物理”冗余说明，直接展示实测占比、已用/总容量、剩余空间、分段进度条（含 88% 警戒线）及缓存/新增/`tok/s`。
 - **修复 `/compact` 压缩边界统计偏差**：严格以最新 `CHECKPOINT` 作为活跃窗口分界，按 API 实测 `input_tokens + cache_read_tokens` 精准计数，同步修正上下文构成与缓存失效归因字段。
 - **无缝会话自动跟随**：通过原生 Sidecar Web UI 自动识别当前对话与 `+ 新建对话`，切对话瞬间同步，无需手动切换。
@@ -78,7 +194,6 @@
 ## v3.0.0 (2026-11-26)
 
 ### 首个正式发布版本
-
 - **3 级 LSM 无损记忆树**：支持 `capture` (T1) → `distill` (T2) → `condense` (T3) 分层折叠、受保护近期工作尾、跨会话 FTS5 检索与 `decompress` 原文无损还原。
 - **KV-Cache 监测与自动续温**：实时计算缓存命中率、15 轮趋势、TTL 倒计时与失效归因，支持 Auto-Keepalive 自动保活。
 - **配额护栏与防噪工具链**：4 档大文件读限额、重复读去重、`diff_read` 增量守卫、敏感文件/密钥脱敏、`<=8.8KB` 终端降噪，以及 `batch_search` / `read_slices` / `run_checks` / `ctx_index` / `ctx_execute`。

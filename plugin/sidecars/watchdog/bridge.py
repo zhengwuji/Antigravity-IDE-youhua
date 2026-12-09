@@ -13,9 +13,15 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from core.acp_store import ACPStore  # noqa: E402
+from core.composer_dispatch import dispatch_composer_compact  # noqa: E402
 
 
-def handle_action(store: ACPStore, action: str, args: dict[str, Any]) -> dict[str, Any]:
+def handle_action(
+    store: ACPStore,
+    action: str,
+    args: dict[str, Any],
+    dispatch_fn: Any = None,
+) -> dict[str, Any]:
     guard = store.get_guard()
     cid = args.get("conversation_id")
     if isinstance(cid, str):
@@ -85,6 +91,34 @@ def handle_action(store: ACPStore, action: str, args: dict[str, Any]) -> dict[st
         )
         snap = store.get_estimator_snapshot(conversation_id=cid)
         snap["action_result"] = dist_res
+        return snap
+
+    if action == "app_manual_compress":
+        sw_res = store.auto_compress_sweep(
+            conversation_id=cid,
+            max_folds=8,
+            create_checkpoint=True,
+            include_prior_epochs=True,
+            reason="manual_sidecar_compress",
+        )
+        if not sw_res.get("checkpoint_id"):
+            cp = store.create_checkpoint(
+                conversation_id=cid,
+                reason="manual_sidecar_compress",
+                write_artifact=True,
+            )
+            sw_res["checkpoint_id"] = cp.get("checkpoint_id")
+            sw_res["artifact_path"] = cp.get("artifact_path")
+            sw_res["checkpoint_created"] = bool(sw_res["checkpoint_id"])
+        sw_res["rehydration_ready"] = True
+        sw_res["compact_command"] = "/compact"
+        if bool(args.get("dispatch_compact", False)):
+            fn = dispatch_fn if callable(dispatch_fn) else dispatch_composer_compact
+            sw_res["compact_dispatch"] = fn("/compact")
+        else:
+            sw_res["compact_dispatch"] = {"dispatched": False, "method": "skipped", "reason": "未请求自动发送"}
+        snap = store.get_estimator_snapshot(conversation_id=cid)
+        snap["action_result"] = sw_res
         return snap
 
     raise ValueError(f"Unknown action: {action}")

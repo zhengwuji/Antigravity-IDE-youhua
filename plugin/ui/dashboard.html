@@ -1066,7 +1066,7 @@
           </svg>
         </div>
         <div style="min-width:0;">
-          <div class="brand-title">Billion Context <span class="brand-ver">v3.3.1</span></div>
+          <div class="brand-title">Billion Context <span class="brand-ver">v4.0.0</span></div>
           <div id="lblModelSub" class="brand-sub">采样模型加载中 · 动态窗口引擎</div>
         </div>
       </div>
@@ -1112,10 +1112,10 @@
           </div>
         </div>
 
-        <div class="wm-bar-wrap" title="绿色/蓝色=缓存命中前缀 · 靛蓝=本轮新增输入 · 红线=88% 压缩警戒线">
+        <div class="wm-bar-wrap" title="绿色/蓝色=缓存命中前缀 · 靛蓝=本轮新增输入 · 红线=自动封存阈值警戒线">
           <div id="barCached" class="wm-seg-cached" style="width:0%;"></div>
           <div id="barUncached" class="wm-seg-fresh" style="width:0%;"></div>
-          <div class="wm-threshold" title="88% 压缩警戒线"></div>
+          <div id="barThreshold" class="wm-threshold" title="自动封存警戒线"></div>
         </div>
 
         <div class="wm-stats-grid">
@@ -1149,25 +1149,35 @@
         <div id="sparkContainer" class="sparkline" title="最近 15 轮缓存命中率 (绿=高命中, 红=缓存失效)"></div>
       </div>
 
-      <!-- Card 3: Token Savings & Zero-LLM Folding -->
+      <!-- Card 3: Token Savings & Zero-LLM Auto/Manual Compression -->
       <div class="bento-card">
         <div class="card-kicker">
-          <span>净省 Token 与 LSM 折叠</span>
-          <span id="lblLsmCount" class="tag purple">LSM 0 块</span>
+          <span>净省 Token 与上下文压缩</span>
+          <span style="display:inline-flex;align-items:center;gap:5px;">
+            <span id="lblAutoCompressMode" class="tag ok">自动压缩</span>
+            <span id="lblLsmCount" class="tag purple">LSM 0 块</span>
+          </span>
         </div>
         <div>
           <div id="valSavedBig" class="metric-big">已省 0</div>
           <div id="valWorkspaceLedger" class="metric-sub">累计: 0 (1 会话)</div>
         </div>
         <div class="quick-actions">
+          <button id="btnManualCompress" class="btn primary" type="button" title="一键执行零耗 LSM 折叠、自动生成续接点并自动发送 /compact 指令">
+            <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/>
+              <line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>
+            </svg>
+            <span id="lblManualCompress">手动压缩</span>
+          </button>
           <button id="btnQuickCheckpoint" class="btn" type="button">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
             </svg>
             <span>生成续接点</span>
           </button>
-          <button id="btnQuickFold" class="btn primary" type="button" style="display:none;">折叠推荐区间</button>
-          <button id="btnQuickDistill" class="btn primary" type="button" style="display:none;">蒸馏 T1→T2</button>
+          <button id="btnQuickFold" class="btn" type="button" style="display:none;">折叠推荐区间</button>
+          <button id="btnQuickDistill" class="btn" type="button" style="display:none;">蒸馏 T1→T2</button>
         </div>
       </div>
     </div>
@@ -1270,10 +1280,11 @@
         <div class="panel-head">
           <div>
             <div class="panel-title">自动缓存续温 (Auto-Keepalive)</div>
-            <div class="panel-desc">按模型自动适配与学习真实 KV 缓存 TTL（如 Neon 60m / Flash 8m），临近过期前轻量保活。</div>
+            <div class="panel-desc">按模型族独立学习真实 KV 缓存 TTL（如 Neon 60m / Hydrogen 5m），Orchestrator 模式默认按主模型保活。</div>
           </div>
           <span id="lblAdaptiveTtl" class="tag">自适应 TTL: —</span>
         </div>
+        <div id="orchKeepaliveBanner" class="wm-note" style="display:none;"></div>
         <div id="keepaliveGroup" class="seg-group">
           <button class="seg-btn active" data-ka="off" type="button">关闭</button>
           <button class="seg-btn" data-ka="auto" type="button">自适应</button>
@@ -1281,6 +1292,13 @@
           <button class="seg-btn" data-ka="9m" type="button">9 分钟</button>
           <button class="seg-btn" data-ka="15m" type="button">15 分钟</button>
           <button class="seg-btn" data-ka="55m" type="button">55 分钟</button>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-top:2px;">
+          <span style="font-size:11px;color:var(--text-ter);">Orchestrator 多模型保活基准</span>
+          <div id="orchTargetGroup" class="seg-group" style="width:auto;min-width:190px;">
+            <button class="seg-btn active" data-orch="planner" type="button">主模型优先 (4n)</button>
+            <button class="seg-btn" data-orch="shortest" type="button">最短 TTL</button>
+          </div>
         </div>
       </div>
 
@@ -1335,17 +1353,73 @@
       </div>
     </div>
 
-    <!-- Pane 4: Quota Guards & Policy Settings -->
+    <!-- Pane 4: Auto-Compression & Quota Guards Settings -->
     <div id="pane-settings" class="section-pane">
       <div class="panel-box">
         <div>
+          <div class="panel-title">上下文自动压缩引擎 (Auto + Manual)</div>
+          <div class="panel-desc">支持极致自动压缩闭环：18 语言骨架强控 + 突发读流控 + 2.4KB CLI 限流 + 空闲超阈值自动真 /compact + 100% 无损回注。</div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>极致自动压缩闭环 (18语言骨架 + 突发流控 + 空闲自动 /compact)</strong>
+            <span>一键开启 12KB/突发读骨架拦截、2.4KB 命令上限与空闲自动清窗（预算默认自适应，可按需切 100K）</span>
+          </div>
+          <input id="swExtremeAuto" class="switch" type="checkbox" />
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>实时源头压降 + 后台自动 LSM 折叠 (T1→T2→T3)</strong>
+            <span>压力升高或 100K 模式自动收紧读/命令上限，对话间隙零 Token 折叠旧步骤</span>
+          </div>
+          <input id="swAutoCompress" class="switch" type="checkbox" checked />
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>超阈值自动静默封存续接点 (Pre-Compact Seal)</strong>
+            <span>达到阈值时自动封存全量 LSM 与续接点；发 /compact 后自动无损回注全部记忆</span>
+          </div>
+          <input id="swAutoCompact" class="switch" type="checkbox" checked />
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>空闲超阈值自动发送 /compact（真清窗）</strong>
+            <span>仅在对话空闲 ≥20s、无活跃任务且 Antigravity 在前台时自动触发，10 分钟防循环冷却</span>
+          </div>
+          <input id="swAutoCompactDispatch" class="switch" type="checkbox" />
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:5px;padding-top:2px;">
+          <div style="font-size:11px;color:var(--text-ter);font-weight:500;">自动封存与警戒线触发阈值</div>
+          <div id="compactThreshGroup" class="seg-group">
+            <button class="seg-btn" data-thresh="75" type="button">75%</button>
+            <button class="seg-btn" data-thresh="80" type="button">80%</button>
+            <button class="seg-btn active" data-thresh="82" type="button">82%</button>
+            <button class="seg-btn" data-thresh="88" type="button">88%</button>
+          </div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:5px;padding-top:2px;">
+          <div style="font-size:11px;color:var(--text-ter);font-weight:500;">目标上下文预算（100K 小窗模式 / 自适应模型容量）</div>
+          <div id="budgetGroup" class="seg-group">
+            <button class="seg-btn active" data-budget="0" type="button">自适应</button>
+            <button class="seg-btn" data-budget="100000" type="button">100K</button>
+            <button class="seg-btn" data-budget="200000" type="button">200K</button>
+            <button class="seg-btn" data-budget="512000" type="button">512K</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel-box">
+        <div>
           <div class="panel-title">读文件配额护栏模式</div>
-          <div class="panel-desc">超限大文件首读返回 Python AST / 符号骨架（二连读放行），二进制媒体直通。</div>
+          <div class="panel-desc">超限大文件首读返回 18 语言签名骨架（二连读放行），支持突发读流控与二进制媒体直通。</div>
         </div>
         <div id="presetGroup" class="seg-group">
           <button class="seg-btn active" data-preset="host-45k" type="button">45KB</button>
           <button class="seg-btn" data-preset="fast-32k" type="button">32KB</button>
           <button class="seg-btn" data-preset="balanced-16k" type="button">16KB</button>
+          <button class="seg-btn" data-preset="extreme-12k" type="button">12KB</button>
           <button class="seg-btn" data-preset="strict-8k" type="button">8KB</button>
           <button class="seg-btn" data-preset="off" type="button">关闭</button>
         </div>
@@ -1533,13 +1607,13 @@
         });
       }
 
-      function showToast(msg, isError) {
+      function showToast(msg, isError, durationMs) {
         const el = document.getElementById("toast");
         el.textContent = msg;
         el.style.borderLeftColor = isError ? "var(--coral)" : "var(--emerald)";
         el.style.display = "block";
         clearTimeout(toastTimer);
-        toastTimer = setTimeout(() => { el.style.display = "none"; }, 2600);
+        toastTimer = setTimeout(() => { el.style.display = "none"; }, Number(durationMs || 3200));
       }
 
       function esc(s) {
@@ -1691,14 +1765,26 @@
         dotEl.className = "dot " + warmth.toLowerCase();
         document.getElementById("lblCachePill").textContent = warmth + " · " + (kv.ttl_display || "已冷却");
 
-        // Card 1: Linear Precision Context Window
+        // Card 1: Linear Precision Context Window (supports both custom 100K target budget & full model window)
         const physTok = Number(est.physical_prompt_tokens || 0);
         const physWin = Math.max(1, Number(est.physical_window_tokens || 512000));
-        const pct = isBlank ? 0 : Math.max(0, Math.min(100, Number(est.physical_percent_num ?? est.pressure_percent_num ?? 0)));
-        const lvl = isBlank ? "OK" : (est.physical_pressure_level || est.pressure_level || "OK");
+        const targetBudget = Number(est.target_budget_tokens || 0);
+        const activeCap = Math.max(1, Number(est.active_cap_tokens || (targetBudget >= 32000 ? Math.min(physWin, targetBudget) : physWin)));
+        const activeCapLbl = isBlank ? "—" : (est.active_cap_label || winLabel);
+        const isCustomBudget = targetBudget >= 32000 && activeCap < physWin;
+        const pct = isBlank ? 0 : Math.max(0, Math.min(100, Number(est.pressure_percent_num ?? est.physical_percent_num ?? 0)));
+        const lvl = isBlank ? "OK" : (est.pressure_level || est.physical_pressure_level || "OK");
         const src = isBlank ? "empty" : (est.measurement_source || (physTok > 0 ? "exact" : "empty"));
         const cachedTok = Number(est.cached_tokens || 0);
         const uncachedTok = Number(est.uncached_tokens || 0);
+        const threshPct = Number(cfg.auto_compact_threshold_pct || 82);
+
+        const barThresh = document.getElementById("barThreshold");
+        if (barThresh) {
+          barThresh.style.left = Math.max(50, Math.min(95, threshPct)) + "%";
+          barThresh.title = threshPct + "% 自动封存警戒线";
+        }
+        document.getElementById("lblWindowCap").textContent = isCustomBudget ? (activeCapLbl + " 目标") : activeCapLbl;
 
         const pctEl = document.getElementById("valHeroPct");
         const usageEl = document.getElementById("valHeroUsage");
@@ -1737,7 +1823,7 @@
           pctEl.textContent = isBlank ? "0%" : "—";
           pctEl.className = "wm-pct dim";
           usageEl.innerHTML = isBlank ? "新会话待开始" : "等待首轮统计";
-          remainEl.textContent = isBlank ? "等待首条消息" : ("窗口容量 " + winLabel);
+          remainEl.textContent = isBlank ? "等待首条消息" : ("窗口容量 " + activeCapLbl);
           barCached.style.width = "0%";
           barUncached.style.width = "0%";
           barCached.className = "wm-seg-cached";
@@ -1750,14 +1836,15 @@
         } else {
           pctEl.textContent = pct.toFixed(1) + "%";
           pctEl.className = "wm-pct " + levelMeta.pctCls;
-          usageEl.innerHTML = esc(est.used_display || fmtCompact(physTok)) + ' <span class="wm-denom">/ ' + esc(winLabel) + '</span>';
-          remainEl.textContent = "剩余 " + (est.remaining_display || fmtCompact(Math.max(0, physWin - physTok)));
+          usageEl.innerHTML = esc(est.used_display || fmtCompact(physTok)) + ' <span class="wm-denom">/ ' + esc(activeCapLbl) + '</span>';
+          const remTxt = "剩余 " + (est.remaining_display || fmtCompact(Math.max(0, activeCap - physTok)));
+          remainEl.textContent = isCustomBudget ? (remTxt + " · 总窗 " + (est.physical_window_label || "512K")) : remTxt;
 
           let cachedPct = 0;
           let freshPct = 0;
           if (src === "exact" && (cachedTok > 0 || uncachedTok > 0)) {
-            cachedPct = Math.max(0, Math.min(100, (cachedTok / physWin) * 100));
-            freshPct = Math.max(0, Math.min(100 - cachedPct, (uncachedTok / physWin) * 100));
+            cachedPct = Math.max(0, Math.min(100, (cachedTok / activeCap) * 100));
+            freshPct = Math.max(0, Math.min(100 - cachedPct, (uncachedTok / activeCap) * 100));
           } else {
             cachedPct = pct;
             freshPct = 0;
@@ -1775,14 +1862,14 @@
           document.getElementById("valStatSpeed").textContent =
             (est.request_speed_display || "—").replace("等待有效请求", "—").replace(/^~/, "");
 
-          if (lvl === "URGENT") {
+          if (pct >= threshPct || lvl === "URGENT") {
             noteEl.style.display = "block";
             noteEl.className = "wm-note danger";
-            noteEl.textContent = "已达 88% 警戒线，建议先点「生成续接点」再执行 /compact。";
+            noteEl.textContent = "已达 " + threshPct + "% 封存阈值，点「手动压缩」可一键生成续接点并自动发送 /compact 无损清空物理窗。";
           } else if (lvl === "RECOMMEND") {
             noteEl.style.display = "block";
             noteEl.className = "wm-note warn";
-            noteEl.textContent = "窗口占用偏高（>75%），可点击「折叠」或「生成续接点」留存上下文。";
+            noteEl.textContent = "窗口占用偏高（已自动收紧读/命令源头压缩），点「手动压缩」可一键生成续接点并自动发送 /compact。";
           } else {
             noteEl.style.display = "none";
             noteEl.textContent = "";
@@ -1806,12 +1893,13 @@
           }).join("");
         }
 
-        // Card 3: Savings & Quick Actions
+        // Card 3: Savings & Quick Actions (clearly separate real tool-gate savings vs LSM archived memory)
         const activeBlocksCnt = (tc.T1 || 0) + (tc.T2 || 0) + (tc.T3 || 0);
         document.getElementById("lblLsmCount").textContent = "LSM " + activeBlocksCnt + " 块";
         document.getElementById("valSavedBig").textContent = "已省 " + (g.combined_saved_display || "0");
         document.getElementById("valWorkspaceLedger").textContent =
-          "累计: " + (est.workspace_cumulative_display || "0") + " (" + (est.workspace_sessions_count || 1) + " 会话)";
+          "源头直省 " + (g.guard_saved_display || "0") + " · LSM 归档 " + (lsm.raw_tokens_folded_display || lsm.net_tokens_saved_display || "0") +
+          " · 累计 " + (est.workspace_cumulative_display || "0");
 
         const foldBtn = document.getElementById("btnQuickFold");
         const ranges = data.unfolded_compressible_ranges || [];
@@ -1874,6 +1962,27 @@
             ttlPill.className = "tag " + (kv.ttl_source === "empirical_learned" || kv.ttl_source === "empirical_tightened" ? "ok" : "");
           }
         }
+        const orchBanner = document.getElementById("orchKeepaliveBanner");
+        const orch = kv.orchestrator || {};
+        if (orchBanner) {
+          if (!isBlank && orch.is_orchestrator && orch.planner_model_key) {
+            const pName = String(orch.planner_model_key).replace("gemini-4-", "");
+            const eName = orch.executor_model_key ? String(orch.executor_model_key).replace("gemini-4-", "") : "";
+            const tgtName = String(orch.keepalive_model_key || orch.planner_model_key).replace("gemini-4-", "");
+            orchBanner.style.display = "block";
+            orchBanner.className = "wm-note";
+            orchBanner.textContent =
+              "检测到 Orchestrator 多模型（主模型 " + pName + " " + (orch.planner_ttl_label || "") +
+              (eName ? (" + 执行 " + eName + " " + (orch.executor_ttl_label || "")) : "") +
+              "），当前按 " + tgtName + " 保活。";
+          } else {
+            orchBanner.style.display = "none";
+          }
+        }
+        const curOrchTarget = cfg.keepalive_orchestrator_target || "planner";
+        document.querySelectorAll("#orchTargetGroup .seg-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.orch === curOrchTarget);
+        });
         const wList = data.watchdog_sessions || [];
         const curLease = wList.find((w) => w.conversation_id === data.conversation_id);
         const activeKa = (curLease && curLease.keepalive_mode && curLease.keepalive_mode !== "inherit")
@@ -1945,6 +2054,42 @@
           "T1:" + (tc.T1 || 0) + " · T2:" + (tc.T2 || 0) + " · T3:" + (tc.T3 || 0) + " · Pins:" + (lsm.pins_count || 0);
 
         // Settings
+        const extremeOn = cfg.extreme_auto_compress === true;
+        const autoCmpOn = cfg.auto_compress !== false;
+        const autoCptOn = cfg.auto_compact !== false;
+        const autoDispatchOn = cfg.auto_compact_dispatch === true || extremeOn;
+        const autoBadge = document.getElementById("lblAutoCompressMode");
+        if (autoBadge) {
+          if (extremeOn) {
+            autoBadge.textContent = "极致闭环";
+            autoBadge.className = "tag ok";
+          } else if (autoCmpOn && autoCptOn && autoDispatchOn) {
+            autoBadge.textContent = "全自动+清窗";
+            autoBadge.className = "tag ok";
+          } else if (autoCmpOn && autoCptOn) {
+            autoBadge.textContent = "全自动压缩";
+            autoBadge.className = "tag ok";
+          } else if (autoCmpOn) {
+            autoBadge.textContent = "自动折叠";
+            autoBadge.className = "tag";
+          } else {
+            autoBadge.textContent = "手动模式";
+            autoBadge.className = "tag warn";
+          }
+        }
+        document.getElementById("swExtremeAuto").checked = extremeOn;
+        document.getElementById("swAutoCompress").checked = autoCmpOn;
+        document.getElementById("swAutoCompact").checked = autoCptOn;
+        document.getElementById("swAutoCompactDispatch").checked = autoDispatchOn;
+        const curThresh = String(cfg.auto_compact_threshold_pct || 82);
+        document.querySelectorAll("#compactThreshGroup .seg-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.thresh === curThresh);
+        });
+        const curBudget = String(cfg.target_context_budget || 0);
+        document.querySelectorAll("#budgetGroup .seg-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.budget === curBudget);
+        });
+
         const curPreset = cfg.read_preset || "host-45k";
         document.querySelectorAll("#presetGroup .seg-btn").forEach((b) => {
           b.classList.toggle("active", b.dataset.preset === curPreset);
@@ -2104,6 +2249,57 @@
       document.getElementById("btnTopRescue").addEventListener("click", generateRescueBrief);
       document.getElementById("btnGenRescue").addEventListener("click", generateRescueBrief);
 
+      let manualCompressInFlight = false;
+
+      document.getElementById("btnManualCompress").addEventListener("click", async () => {
+        if (manualCompressInFlight) return;
+        if (!state || !state.conversation_id) {
+          showToast("新会话尚无对话记录，发送首条消息后可用", true);
+          return;
+        }
+        const btn = document.getElementById("btnManualCompress");
+        const lbl = document.getElementById("lblManualCompress");
+        manualCompressInFlight = true;
+        btn.disabled = true;
+        try { btn.blur(); } catch (_) {}
+        try { const sel = window.getSelection && window.getSelection(); if (sel) sel.removeAllRanges(); } catch (_) {}
+        if (lbl) lbl.textContent = "压缩并发送中…";
+        try {
+          const p = await callBackendAction("app_manual_compress", {
+            conversation_id: state.conversation_id,
+            dispatch_compact: true,
+          });
+          if (p) renderAll(p);
+          const ar = (p && p.action_result) || {};
+          const cpId = ar.checkpoint_id || "";
+          const cpPart = cpId ? ("续接点 " + cpId) : "续接点";
+          const foldPart = (ar.status === "COMPRESSED")
+            ? ("T1:" + (ar.folded_t1_count || 0) + " · T2:" + (ar.distilled_t2_count || 0) + " · T3:" + (ar.condensed_t3_count || 0) +
+                (ar.total_raw_tokens_folded ? (" · 归档 " + fmtCompact(ar.total_raw_tokens_folded)) : "") + " · ")
+            : "";
+          const disp = ar.compact_dispatch || {};
+
+          if (disp.dispatched) {
+            showToast("已完成压缩并生成" + cpPart + "（" + foldPart + "已自动向输入框发送 /compact）", false, 4200);
+            setTimeout(() => { if (initialized) refreshDashboard(true); }, 2000);
+            setTimeout(() => { if (initialized) refreshDashboard(true); }, 4500);
+          } else {
+            try { await navigator.clipboard.writeText("/compact"); } catch (_) {}
+            showToast(
+              "已生成" + cpPart + "；自动发送 /compact 未触发（" + (disp.reason || "请确认 Antigravity 在前台") + "），已复制 /compact",
+              true,
+              4800
+            );
+          }
+        } catch (err) {
+          showToast("手动压缩失败: " + err.message, true, 4000);
+        } finally {
+          manualCompressInFlight = false;
+          btn.disabled = false;
+          if (lbl) lbl.textContent = "手动压缩";
+        }
+      });
+
       document.getElementById("btnQuickCheckpoint").addEventListener("click", async () => {
         if (!state || !state.conversation_id) {
           showToast("新会话尚无对话记录，发送首条消息后可用", true);
@@ -2127,7 +2323,7 @@
           const p = await callBackendAction("app_auto_fold", args);
           if (p) renderAll(p);
           const ar = p && p.action_result;
-          const ratio = (ar && ar.compression_ratio) ? (" · 压缩率 " + ar.compression_ratio) : "";
+          const ratio = (ar && (ar.reduction_percent || ar.compression_ratio)) ? (" · 压缩率 " + (ar.reduction_percent || ar.compression_ratio)) : "";
           showToast("已零耗折叠 " + ref + ratio, false);
         } catch (err) {
           showToast("折叠失败: " + err.message, true);
@@ -2162,10 +2358,40 @@
         });
       });
 
+      document.querySelectorAll("#orchTargetGroup .seg-btn").forEach((btn) => {
+        btn.addEventListener("click", () => saveSettings({ keepalive_orchestrator_target: btn.dataset.orch }));
+      });
+
       document.querySelectorAll("#presetGroup .seg-btn").forEach((btn) => {
         btn.addEventListener("click", () => saveSettings({ read_preset: btn.dataset.preset }));
       });
+      document.querySelectorAll("#compactThreshGroup .seg-btn").forEach((btn) => {
+        btn.addEventListener("click", () => saveSettings({ auto_compact_threshold_pct: Number(btn.dataset.thresh) }));
+      });
+      document.querySelectorAll("#budgetGroup .seg-btn").forEach((btn) => {
+        btn.addEventListener("click", () => saveSettings({ target_context_budget: Number(btn.dataset.budget) }));
+      });
 
+      document.getElementById("swExtremeAuto").addEventListener("change", (e) => {
+        if (e.target.checked) {
+          saveSettings({
+            extreme_auto_compress: true,
+            auto_compress: true,
+            auto_compact: true,
+            auto_compact_dispatch: true,
+            auto_compact_threshold_pct: 80,
+            read_preset: "extreme-12k",
+          });
+        } else {
+          saveSettings({
+            extreme_auto_compress: false,
+            auto_compact_dispatch: false,
+          });
+        }
+      });
+      document.getElementById("swAutoCompress").addEventListener("change", (e) => saveSettings({ auto_compress: e.target.checked }));
+      document.getElementById("swAutoCompact").addEventListener("change", (e) => saveSettings({ auto_compact: e.target.checked }));
+      document.getElementById("swAutoCompactDispatch").addEventListener("change", (e) => saveSettings({ auto_compact_dispatch: e.target.checked }));
       document.getElementById("swCliFilter").addEventListener("change", (e) => saveSettings({ cli_noise_filter: e.target.checked }));
       document.getElementById("swDedupReads").addEventListener("change", (e) => saveSettings({ dedup_reads: e.target.checked }));
       document.getElementById("swDiffRead").addEventListener("change", (e) => saveSettings({ diff_read: e.target.checked }));
@@ -2242,7 +2468,7 @@
         try {
           const res = await requestHost("ui/initialize", {
             protocolVersion: "2026-01-26",
-            appInfo: { name: "billion-context-studio", version: "3.3.1" },
+            appInfo: { name: "billion-context-studio", version: "4.0.0" },
             appCapabilities: { availableDisplayModes: ["inline"] }
           });
           if (res) {

@@ -36,11 +36,13 @@ def install() -> None:
             shutil.copy2(src, dst)
             copied += 1
 
-    # Prune obsolete files left behind from older versions (never touching data/)
+    # Prune obsolete files left behind from older versions (never touching data/ or user rules/*.local.md)
     removed = 0
     for existing in sorted(TARGET_DIR.rglob("*"), reverse=True):
         rel = existing.relative_to(TARGET_DIR)
         if _should_ignore(rel.parts):
+            continue
+        if len(rel.parts) == 2 and rel.parts[0] == "rules" and rel.parts[1].lower().endswith(".local.md"):
             continue
         if existing.is_file() and rel not in expected_files:
             try:

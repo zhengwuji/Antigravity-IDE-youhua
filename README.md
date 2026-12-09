@@ -1,13 +1,32 @@
+<div align="center">
+
 # Billion Context Studio
 
-> 面向 **Google Antigravity** 的原生上下文压缩、KV-Cache 按模型自适应保活、崩溃抢救与极速批处理加速插件（**v3.4.0**）
+**面向 Google Antigravity 的全链路上下文工程、自适应缓存保活、高速本地批处理与崩溃抢救插件**
 
-![Version](https://img.shields.io/badge/version-v3.4.0-5e6ad2)
-![Python](https://img.shields.io/badge/Python-3.12%2B%20Stdlib-34c77b)
-![Deps](https://img.shields.io/badge/dependencies-zero-34c77b)
-![License](https://img.shields.io/badge/license-MIT-8a8f98)
+![Version](https://img.shields.io/badge/version-v4.0.0-5e6ad2?style=flat-square)
+![Python](https://img.shields.io/badge/Python-3.12%2B%20Stdlib-34c77b?style=flat-square)
+![Dependencies](https://img.shields.io/badge/dependencies-zero-34c77b?style=flat-square)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-56b6f6?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT-8a8f98?style=flat-square)
 
-**纯 Python 3.12 标准库实现（零外部 `pip` / `npm` 依赖）**，通过原生 **MCP Server + 5 阶段 Lifecycle Hooks + Sidecar Web UI** 深度集成进 Google Antigravity，解决长对话上下文爆窗、大文件与终端日志刷屏浪费 Token、KV 缓存频繁冷启动、`/compact` 后记忆丢失及会话卡死问题。
+[核心特性](#核心特性) · [快速安装](#快速安装) · [使用指南](#使用指南) · [MCP 工具速查](#核心-mcp-工具速查) · [命令行工具](#命令行工具) · [更新日志](CHANGELOG.md)
+
+</div>
+
+---
+
+**纯 Python 3.12 标准库实现（零外部 `pip` / `npm` 依赖，单 MCP 进程运行）**，通过原生 **MCP Server + 5 阶段 Lifecycle Hooks + Sidecar Web UI** 深度集成进 Google Antigravity。
+
+它直击长周期 AI 编程的 5 大痛点：
+
+| 常见痛点 | Billion Context Studio v4.0.0 解决方案 |
+| :--- | :--- |
+| 长对话越写越慢、上下文突然爆窗 | **极致自动压缩闭环（Auto + Manual）**：前端 18 语言骨架强控（`12KB` + 突发读流控 + `2.4KB` CLI 上限）+ 后台 `<20ms / 0 Token` 自动 `T1→T2→T3` LSM 折叠 + **空闲超阈值自动真 `/compact` 清窗** + 一键手动压缩自动生成续接点并发送 `/compact` |
+| 感觉和正常 `/compact` 没区别，压缩后丢架构与细节 | 抗 EOF 重试的 `CHECKPOINT` 精准检测 + 6,000 字符高保真 `<acp-memory-rehydration>` 自动无损回注（Pins + 真实决策 + 修改账本 + LSM 树 + FTS5 知识库）+ 随时 `decompress` 还原原文 |
+| 读大文件、刷屏测试日志狂烧 Token | 通用 Base64 CLI 透明降噪（`≤6KB` / 高压 `3.6KB`，0% 丢堆栈）、压力自适应 AST 骨架、切片级重复读去重 + `agy-fast` 超限私有 `spills/` 溢写与失败源码自动回填 |
+| Orchestrator（`4n` 审查 + `4h` 执行）或长思考导致误保活/冷启动 | 分模型族独立 KV 追踪 + 自动识别 Orchestrator 模式，默认按主模型（`4n` 60m）保活不误按 `4h`（5m）狂发；自动屏蔽子代理误保活 |
+| 多文件重构、批量检索、大文件探索来回回合过多 | **100% 完整移植 `INK-Q/agy-fast v0.3.5`**：`quick_outline`（18+ 语言 + `skeleton`）、7 模 `batch_search`（含 `symbol`/`related`/`enclosing`/16 只读 git）、`read_slices`（`symbols` 符号体 + `lineRanges` + PageRank `repo_map`）、50 文件原子/`bestEffort` WAL `apply_edits`、12 路 `failFast` `run_checks` 与 `--cli` 模式 |
 
 ---
 
@@ -15,61 +34,62 @@
 
 ### 1. Linear 工程风原生控制台 · 自动跟随会话与主题
 - **无缝会话自动跟随**：基于 Antigravity 原生 Sidecar Web UI，切换任意历史对话或点击 `+ 新建对话` 时自动切换/重置，每 **1.5 秒**实时同步，无需手动选会话或手动刷新。
-- **自动跟随深浅主题**：基于 [`DESIGN.md`](DESIGN.md)（参照 `VoltAgent/awesome-design-md/linear`）打造，实时监听宿主 `--background` 与系统 `prefers-color-scheme`，深色 / 浅色模式零闪烁毫秒级切换。
-- **一目了然「上下文窗口」卡片**：严格按最新 API 实测 `input_tokens + cache_read_tokens` 与 `/compact` 边界精准统计，自动识别模型容量（`128K / 200K / 256K / 512K / 1M`），直观展示占比、剩余空间、分段进度条（含 88% 警戒线）、缓存前缀、本轮新增与 `tok/s`。
+- **零闪烁深浅双主题**：严格遵循 [`DESIGN.md`](DESIGN.md)（Linear 极简工程风），实时监听宿主 `--background` 与系统 `prefers-color-scheme`，深色 / 浅色模式毫秒级自动切换。
+- **一目了然「上下文窗口」卡片**：严格按最新 API 实测 `input_tokens + cache_read_tokens` 与 `/compact` 边界精准统计，自动适配 `128K / 200K / 256K / 512K / 1M` 模型容量，展示占比、剩余空间、分段进度条（含 88% 警戒线）、缓存前缀、本轮新增与 `tok/s`。
 
-### 2. 多引擎无损上下文压缩（零 LLM 消耗 + 3 级 LSM 记忆树）
-- **零 LLM 抽取式折叠与蒸馏**：控制台一键或通过 `compress(operation='auto_fold' | 'auto_distill')` 在 `<20ms` 内、**消耗 0 Token** 完成历史步骤折叠与 T1→T2 蒸馏，内置观测掩码与 3 级收敛保证。
-- **3 级 LSM 分级存储 & 无损还原**：支持 `T1 片段 → T2 里程碑 → T3 纪元` 持久化至本地 SQLite WAL + FTS5，硬保护近期工作尾；随时可用 `search_context` 跨会话检索或 `decompress` 还原原文。
-- **活体状态锚点 & `/compact` 自动回注**：续接点（`acp_handoff.md`）与 `/compact` 后自动回注 `<acp-memory-rehydration>` 自动携带 Pinned 约束、LSM 记忆块、已修改文件列表与最近测试结果，压缩或换新会话不丢进度。
+### 2. 极致自动压缩闭环 + 手动双模式无损压缩（v4.0，超越原生 `/compact`）
+- **18 语言源头骨架强控 & 突发读流控（进入物理窗口前砍掉 75%–90% 体积）**：`PreToolUse` 大文件拦截全面升级为 `agy_outliners` 18+ 语言签名骨架引擎（支持 TS/JS/Vue/Python/Go/Rust/Java/C++/SQL/Dockerfile/Terraform 等，首读出骨架、二连读放行）；开启 **极致模式（`extreme-12k`）** 后，单文件收紧至 `12 KB`、120 秒内连读 `≥3` 个中等文件自动触发突发读骨架流控，同时 `cli_filter.py --cmd-b64` 内联命令输出收紧至 **`2.4 KB`**（常规 `6 KB` / 高压 `3.6 KB`，原文全量入 FTS5 知识库）。
+- **空闲超阈值自动真 `/compact` 清窗（6 重防误触安全护栏）**：Watchdog Sidecar 在全自动 `T1→T2→T3` 零耗折叠与 `acp_handoff.md` 续接点封存完成后，可在**零活跃任务 + 当前最新主标签页空闲 20s..900s + 非子代理 + 前台窗口确认为 Antigravity + 10 分钟防循环冷却**的前提下自动向输入框发送 `/compact` 释放真实物理窗口；切到其他应用时静默跳过且不消耗冷却。
+- **100% 抗重试无损回注（`/compact` 后立即可见差异）**：基于 `transcript.jsonl` 真实 `CHECKPOINT` 步骤自检（支持 `<60K` / `100K` 小窗模式，遭遇 API EOF 重试也不丢失），压缩后自动补折遗留步骤并回注 **6,000 字符级 `<acp-memory-rehydration>`**（Pins + 目标/下一步 + 修改账本 + LSM 分层记忆 + FTS5 知识库索引），同步弹出零前缀污染 UI 确认卡；随时可用 `decompress` 无损还原压缩前任意原文。
+- **保留并升级一键手动压缩闭环**：控制台点击 **「手动压缩」** 自动完成全量零耗 `T1→T2→T3` 折叠、**保底生成最新续接点 (`acp_handoff.md`)** 并**自动发送 `/compact` 指令**（无需再手动输入 `/compact`）；同时保留独立的「生成续接点」「折叠」「蒸馏」与 MCP `compress` / `python bili.py compress`。
 
-### 3. 按模型自适应 KV-Cache 监测与自动续温
-- **按模型预设 + 跨会话实测学习**：内置模型缓存 TTL 预设（如 Neon `60 分钟`、Flash `8 分钟`），并在 `5m / 8m / 15m / 30m / 60m` 梯度间基于真实缓存命中与空闲失效间隔**双向自动校准**，跨会话持久化复用。
-- **智能动态保活（Auto-Keepalive）**：实时追踪 15 轮缓存命中趋势、TTL 倒计时与缓存失效归因；提供 `关闭 / 自适应 / 4m / 9m / 15m / 55m` 档位，「自适应」模式在缓存临近过期前（最后 8%）自动轻量保活。
+### 3. Orchestrator 感知的分模型自适应 KV-Cache 监测与自动续温
+- **Orchestrator 多模型精准保活（`4n` 审查 + `4h` 执行）**：为每个模型族独立追踪缓存时间与命中率，自动识别同会话混用的 Planner 主模型（如 `Gemini 4 Neon` 60m）与 Executor 执行模型（如 `Gemini 4 Hydrogen` 5m）；**默认按主模型 (`4n`) 节拍保活**，不再误按 `4h`（5m）高频触发，并可在控制台按需切换「主模型优先 / 最短 TTL」。
+- **抗污染双向 TTL 学习 + 子代理防误保活**：统一归一化 `-xhigh / -tiered` 等变体后缀，严格过滤 `<300s`、重启与前缀变动伪冷启动样本；自动跳过无 `USER_INPUT` 的后台子代理会话，杜绝给已结束子代理发 `OK`。
 
-### 4. 全链路源头控膨护栏
-- **Python AST 代码骨架 & 4 档读限额**：模型盲读超大文件时首读返回精准 AST 函数签名、类型注解与行号区间（二连读放行）；图片、PDF、音视频等二进制文件自动直通。
-- **命令语义级 CLI 降噪（`≤ 8.8 KB`）**：针对 `git diff`、`git status`、`pytest / unittest / vitest / cargo / go test` 及常见 Linter 输出做结构化压缩，折叠刷屏日志、**0% 丢弃报错堆栈**，全量日志归档至本地 FTS5 知识库。
-- **会话级 SHA-256 去重与增量 Diff**：同会话重复命令输出自动压成 ~15 Token `§ref` 引用；重复读未改大文件自动提醒；支持可选 `diff_read` 增量差异守卫；自动拦截 `.env` / 私钥直读并对日志密钥脱敏。
+### 4. 完整移植 `INK-Q/agy-fast v0.3.5` 全部能力 + PageRank 仓库地图 & WAL 撤销（v3.9）
+- **18+ 语言符号大纲与 `skeleton` 签名骨架 (`quick_outline` / `read_slices`)**：完整支持 TS/JS（含 Express/Fastify 路由与测试块）、Vue/Svelte SFC、Astro、HTML/CSS、Python（含路由/`@dataclass`/`@pytest.fixture`）、GDScript、Go、Rust、Java/Kotlin/C#/Swift/C++/Dart、Shell、Markdown、JSON/YAML、SQL、Dockerfile、Protobuf、GraphQL、Terraform；支持 `mode="skeleton"`、`symbols` 符号体直读（`"path::Cls.method"`）、`lineRanges`、UTF-16/GB18030 只读兼容与 PageRank `repo_map`。
+- **7 模并发检索 (`batch_search`)**：单轮 20 路并发，支持 `text / regex / symbol（定义优先分桶） / related（Imports+被引用+测试+Git共变） / glob（sortBy=mtime） / fuzzy / 16 条加固只读 git`，支持 `enclosing: true` 展开最内层函数/类、`multiline`、`fileType`、默认排除 lockfile/`*.min.*`/`*.map`、`rg` 加速与超限 `spills/` + FTS5 双归档。
+- **原子 & `bestEffort` 跨文件编辑 + WAL 一键撤销 (`apply_edits` / `bili.py undo`)**：单回合跨最多 **50 文件**，支持 `create`/`overwrite`、`startLine`/`endLine`（唯一匹配偏移 `≤50` 行自动纠偏）、`diff: true`（`±2` 行差异）、JSON 字符串兼容、`→` 缩进诊断、`.git`/软链边界防护、内联 `verify`（`CI=1` + 错误源码自动回填 + 溢写）以及 SQLite WAL `rollback_id` 原子撤销。
+- **12 路并发检查与 Swarm `--cli` 直调 (`run_checks` / `--cli`)**：支持 `concurrency`（1..8）、共享 150s 预算、`failFast`、`CI=1`、Windows 冗余 PowerShell 透明解包、1 行通过摘要 + 失败源码自动回填 + 信号/NTSTATUS 崩溃诊断；支持 `mcp_server.py --cli` / `bili.py cli`、`bili.py swarm-brief`、`bili.py mcp-config`、流式 `bili.py benchmark` 与 `SessionStart` 24KB 规则超限预警。
 
-### 5. Watchdog 看门狗 & 一键崩溃抢救
-- 后台 Sidecar 每 20 秒检测多会话心跳与修改文件，异常卡死时自动生成脱敏抢救简报 `acp_rescue.md`，支持一键复制粘贴到新对话原地接盘。
+### 5. 全链路源头控膨护栏
+- **Python AST 骨架 & 4 档读限额**：盲读超大文件首读返回精准 AST 函数签名、类型注解与行号区间（二连读自动放行）；图片、PDF、音视频等二进制文件自动直通。
+- **命令语义级 CLI 降噪（`≤ 8.8 KB`）**：针对 `git diff / status`、`pytest / unittest / vitest / cargo / go test` 及常见 Linter 输出做结构化压缩，折叠刷屏日志、**0% 丢弃报错堆栈**，全量日志归档至本地 FTS5 知识库。
+- **会话级 SHA-256 去重与安全脱敏**：同会话重复命令输出自动压缩为 ~15 Token `§ref` 引用；支持未改文件重复读去重与可选 `diff_read` 增量差异守卫；拦截 `.env` / 私钥直读并对日志密钥自动脱敏。
 
-### 6. `agy-fast` 级极速批处理与原子多文件编辑引擎（v3.4.0 新增）
-- **原子/尽力而为多文件编辑 `apply_edits`**：单轮最多编辑或创建 **50 个文件**，支持工作区边界与 `.git`/敏感文件防护、全局唯一 `<=50` 行漂移自动恢复、保留 CRLF/UTF-8 BOM、缩进/Tab 错配诊断、可选紧凑 Diff 及内联 `verify` 命令校验；编辑后**自动刷新 ACP 读去重缓存并写入崩溃抢救已修改文件账本**。
-- **15+ 语言符号大纲 `quick_outline`**：单轮最多扫描 **40 个文件**（Python AST + TS/JS/Vue/HTML/CSS/Go/Rust/Java/Kotlin/C#/C++/GDScript/Shell/Markdown/JSON/YAML），广度优先水位预算严格 `<= 8.8 KB`。
-- **并发 `batch_search`（20 路） & `run_checks`（12 路）**：`batch_search` 支持 `text` / `regex` / `glob`（含 `mtime` 排序）/ `fuzzy` 模糊路径 / 只读白名单 `git` 查询，优先调用本地 `rg` 并无缝回退纯 Python；`run_checks` 共享 `150s` 全局预算、支持 Windows PowerShell 拆壳、UTF-8/GBK 混合防乱码、超时强杀进程树与 Head-Tail 折叠。
-- **250ms 熔断 `SessionStart` 快照**：自动注入 2 级目录树、git 分支、npm 脚本与 `>24KB` 超大规则文件截断预警。
+### 6. Watchdog 看门狗 & 一键崩溃抢救
+- 后台 Sidecar 每 20 秒检测多会话心跳与修改文件，突发卡死或异常中断时一键生成并复制脱敏抢救简报 `acp_rescue.md`，粘贴到新对话即可原地接盘。
 
 ---
 
 ## 快速安装
 
 ### 环境要求
-- **Python 3.12+**（零外部依赖）
-- **Node.js 18+**（用于运行 Antigravity 原生 Sidecar Web UI）
+- **Python 3.12+**（纯标准库，零外部依赖）
+- **Node.js 18+**（运行 Antigravity 原生 Sidecar Web UI）
 - **Google Antigravity**（Windows / macOS / Linux）
 
 ### 方式一：源码一键安装（推荐）
 
 ```powershell
-# 1. 克隆仓库或解压源码发布包
+# 1. 克隆仓库
 git clone https://github.com/zhengwuji/Antigravity-IDE-youhua.git
 cd Antigravity-IDE-youhua
 
-# 2. 一键安装到 ~/.gemini/config/plugins/billion-context 并热重载 MCP
+# 2. 一键同步安装到 ~/.gemini/config/plugins/billion-context 并热重载 MCP
 python bili.py install
-# Windows 也可以直接运行：
+# Windows 亦可直接运行：
 .\bili.cmd install
 ```
 
 ### 方式二：Release 插件包解压安装
 
-1. 从 [Releases](../../releases) 下载 `billion-context-plugin-v3.4.0.zip`。
+1. 前往 [Releases](../../releases) 下载 `billion-context-plugin-v4.0.0.zip`。
 2. 解压至 Antigravity 插件目录（确保目录内直接包含 `plugin.json`）：
    - **Windows**：`C:\Users\<你的用户名>\.gemini\config\plugins\billion-context\`
    - **macOS / Linux**：`~/.gemini/config/plugins/billion-context/`
-3. 重启一次 Antigravity 即可启用右侧 **Billion Context 控制台** 与全部工具。
+3. 重启一次 Antigravity 即可在侧边栏打开 **Billion Context 控制台** 并启用全部工具。
 
 ### 卸载
 
@@ -81,45 +101,65 @@ python bili.py uninstall
 
 ## 使用指南
 
-### 1. 右侧原生控制台
+### 1. 原生控制台操作
 在 Antigravity 侧边栏打开 **「Billion Context 控制台」**：
-- **顶部卡片**：实时查看当前会话的上下文窗口占用、剩余额度、缓存命中率、生成速度（`tok/s`）与累计节省 Token。
-- **一键操作**：点击 **「生成续接点」** 生成 `acp_handoff.md`；点击 **「折叠」/「蒸馏」** 零耗归档历史步骤；点击右上角 **「抢救」** 生成并复制脱敏抢救简报。
-- **4 大功能视图**（通过下拉菜单切换）：`概览与自动续温` · `看门狗与崩溃抢救` · `记忆树与知识库` · `配额护栏与设置`。
+- **顶部遥测区**：实时查看当前会话的上下文窗口占用、剩余空间、缓存命中率、`tok/s`、累计节省 Token 与自动压缩模式状态（`极致闭环 / 全自动+清窗 / 全自动压缩 / 自动折叠 / 手动模式`）。
+- **一键动作**：点击 **「手动压缩」** 自动执行全量零耗 `T1→T2→T3` 折叠、生成最新续接点并自动向当前对话发送 `/compact` 指令（免手动输入）；亦可按需单独点击 **「生成续接点」**、单区间 **「折叠」/「蒸馏」**，或点击右上角 **「抢救」** 一键复制脱敏崩溃抢救简报。
+- **4 大视图切换**（下拉菜单）：`概览与自动续温` · `看门狗与崩溃抢救` · `记忆树与知识库` · `配额护栏与设置`（内置 **「极致自动压缩闭环」一键总开关**、「空闲超阈值自动发送 `/compact`」开关、`75% / 80% / 82% / 88%` 触发阈值、`12KB` 极致读配额与 `自适应 / 100K / 200K / 512K` 目标预算）。
 
-### 2. 续接点怎么用
+### 2. 自动压缩、`/compact` 与无损换会话
+- **日常零干预自动压缩**：默认开启 `auto_compress` 与超阈值静默封存，回合结束与上下文达到阈值（或 `100K` 小窗预算）时，后台自动完成 `T1→T2→T3` 零耗归档并更新 `acp_handoff.md`（0 误唤醒、0 Token 消耗）。
+- **当前对话一键释放物理窗口**：直接点击控制台 **「手动压缩」** 即可自动生成续接点并自动发送 `/compact` 无损清空物理窗口（或在输入框手动发 `/compact`），下一轮 `PreInvocation` Hook 会自动回注 Pins、LSM 记忆块与活跃修改文件（`<acp-memory-rehydration>`），随时可用 `decompress` 还原任意原文。
 - **开新对话无缝接力**：点击 `+ 新建对话`（同一工作区），发送：
   > 请先读取 `<会话目录>/acp_handoff.md`（或用 `search_context(workspace_wide=True)` 恢复上个会话记忆），然后继续做：……
-- **当前对话压缩续写**：生成续接点后直接发 `/compact`，下一轮插件 Hook 会自动回注 Pins、LSM 记忆块与活跃文件状态。
 
-### 3. 核心 MCP 工具速查
+---
 
-| 工具 | 作用 |
+## 核心 MCP 工具速查
+
+| 工具 | 核心作用 |
 | :--- | :--- |
 | `acp_status` | 查看当前窗口占用、KV-Cache 状态、节省账本与可折叠区间 |
-| `compress` | `capture` / 零耗 `auto_fold` 折叠为 T1；`distill` / `auto_distill` / `condense` 升 T2/T3 |
+| `compress` | `capture` / 零耗 `auto_fold` 折叠为 T1；`distill` / `auto_distill` / `condense` / `auto_condense` 升 T2/T3；`auto_sweep` 一键全量扫描 |
 | `decompress` | 按 `block_id` 或 `range_ref` 跨会话无损还原原始转录或子块摘要 |
 | `search_context` | 跨会话统一检索 Pins、LSM 记忆块、FTS5 知识库与历史转录 |
-| `pin_context` | 固定/更新/取消项目级或会话级关键约束（压缩与跨会话永久保留） |
+| `pin_context` | 固定/更新/取消工作区级或会话级架构不变量（压缩与换会话永久保留） |
 | `handoff_checkpoint` | 生成或读取无损续接点 `acp_handoff.md` |
-| `apply_edits` | 单轮原子/bestEffort 批量修改多文件（最多 50 文件），支持漂移自愈、紧凑 Diff、内联 `verify` 并自动同步 ACP 缓存与抢救账本 |
-| `quick_outline` | 单轮提取最多 40 个文件的 15+ 语言符号与行区间大纲（Python AST + 多语言大括号/标签/标题追踪，`≤ 8.8 KB`） |
-| `batch_search` / `read_slices` / `run_checks` | 20 路并发 `rg`/模糊/只读 `git` 检索、大纲+`lineRanges` 切片、12 路并发检查与 Head-Tail 折叠（`≤ 8.8 KB`） |
-| `ctx_index` / `ctx_execute` / `ctx_rescue` / `ctx_purge` | 大文档 FTS5 建索引、本地沙盒分析大日志、生成抢救简报、清理缓存 |
+| `quick_outline` | 极简扁平参数提取最多 40 文件 18+ 语言符号大纲或 `mode="skeleton"` 签名骨架（支持 UTF-16/GB18030 只读） |
+| `apply_edits` | 单轮跨最多 50 文件原子/`bestEffort` 批量修改或 `create`（偏移 ≤50 行自动纠偏、`diff`、`verify` 错误回填、WAL `rollback_id` 撤销） |
+| `batch_search` | 单轮 20 路并发检索（`text / regex / symbol / related / glob / fuzzy / 16 只读 git`、`enclosing`、`multiline`、`rg` 加速 + 溢写入库） |
+| `read_slices` | PageRank 仓库地图（`repo_map=True`）、40 文件大纲、`symbols` 符号体直读（`path::Cls.m`）及 `slices`/`lineRanges` 行切片 |
+| `run_checks` | 并发执行最多 12 条非交互检查（`concurrency`、`failFast`、`CI=1`、错误源码自动回填、信号/NTSTATUS 诊断、溢写） |
+| `ctx_index` / `ctx_execute` | 大文档/URL 建 FTS5 索引；本地沙盒分析数 MB JSON/CSV/日志并返回精炼摘要 |
+| `ctx_rescue` / `ctx_purge` | 生成脱敏崩溃抢救简报；清理 FTS5 知识库、去重缓存与文件快照 |
+| `context_estimator_ui` | 打开 Billion Context Studio 原生交互式控制台 |
 
-### 4. 命令行工具 (`python bili.py` / `.\bili.cmd`)
+---
+
+## 命令行工具
+
+支持 `python bili.py <命令>` 或 Windows 快捷命令 `.\bili.cmd <命令>`：
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `python bili.py install` | 同步安装插件并自动清理旧版本残留文件、热重载 MCP |
+| `python bili.py install` | 同步安装插件、自动清理旧版残留文件并热重载 MCP |
 | `python bili.py pack` | 按 `plugin.json` 版本号自动打包插件包、源码包与 `SHA256SUMS.txt` |
 | `python bili.py status` | 查看当前会话窗口占用、KV 缓存、节省统计与 LSM 记忆树 |
-| `python bili.py doctor` | 诊断安装状态、SQLite FTS5、Watchdog 心跳与 `agentapi` 健康度 |
+| `python bili.py compress` | 手动立即执行全量零耗 `T1→T2→T3` LSM 压缩并生成 `acp_handoff.md` 续接点 |
+| `python bili.py autocompress extreme\|on\|off\|status` | 一键开启极致闭环（`extreme`）或细粒度配置自动压缩（支持 `--compact-auto`、`--dispatch-compact on\|off`、`--threshold 75\|80\|82\|88`、`--budget auto\|100k\|200k\|512k`） |
+| `python bili.py map` | 生成基于 PageRank 依赖图的工作区核心架构地图（支持 `--focus` / `--max-files`） |
+| `python bili.py undo [wal_id]` | 一键原子回滚最近一次或指定的 `apply_edits` WAL 批量编辑 |
+| `python bili.py cli <search\|outline\|slice\|edit\|check>` | 直接在终端/Swarm Worker 调用 5 大批处理工具（支持 `--json-b64` / `--from-file` / `--stdin`） |
+| `python bili.py swarm-brief` | 输出 `<1 KB` 的 Swarm Worker / 子代理 `--cli` 极简指引（支持 `--profile` / `--tools`） |
+| `python bili.py mcp-config [--rules]` | 生成跨客户端标准 MCP 配置片段（支持 `--host` / `--tools` / `--schema-compat minimal`） |
+| `python bili.py config` | 持久化 `agy-fast` 引擎配置（`--spill on\|off`、`--profile`、`--edits-format`、`--search-engine`、`--reset`） |
+| `python bili.py benchmark` | 流式离线分析本地转录（支持 `--recent`/`--since`/`--days`/`--split-usage`/`--before`/`--after`/`--surfaces` 与诊断建议） |
+| `python bili.py doctor [--json]` | 诊断安装状态、`rg`、溢写缓存、24KB 规则超限、本地存储体积、SQLite FTS5 与 Watchdog 健康度 |
 | `python bili.py audit` | 体检 MCP Turn-0 前缀开销与本地 Skills Frontmatter 开销 |
-| `python bili.py mode <preset>` | 切换读文件护栏：`host-45k` / `fast-32k` / `balanced-16k` / `strict-8k` / `off` |
-| `python bili.py keepalive <mode>` | 切换自动续温：`off` / `auto` / `4m` / `9m` / `15m` / `55m` |
+| `python bili.py mode <preset>` | 切换读文件护栏：`host-45k` / `fast-32k` / `balanced-16k` / `extreme-12k` / `strict-8k` / `off` |
+| `python bili.py keepalive <mode>` | 切换自动续温：`off` / `auto` / `4m` / `9m` / `15m` / `55m`（支持 `--orchestrator-target planner\|shortest`） |
 | `python bili.py rescue` | 输出当前会话的脱敏崩溃抢救简报 |
-| `python bili.py widget` | 启动 Windows 底部输入栏固定按钮小组件（可双击 `start_widget.bat`） |
+| `python bili.py widget` | 启动 Windows 低 CPU DWM 抗锯齿输入栏小组件（也可双击 `start_widget.bat`） |
 
 ---
 
@@ -128,23 +168,31 @@ python bili.py uninstall
 ```text
 ├── DESIGN.md                        # Linear 极简工程风 UI 设计规范
 ├── CHANGELOG.md                     # 版本更新日志
-├── bili.py / bili.cmd               # CLI 工具（install / pack / status / doctor / audit）
-├── install.py                       # 插件同步安装器
+├── bili.py / bili.cmd               # CLI 工具（install / pack / status / benchmark / doctor / audit）
+├── install.py                       # 插件同步安装器（自动清理旧残留）
 ├── tests/test_acp.py                # 完整单元与端到端集成测试套件
 └── plugin/
     ├── plugin.json                  # 插件清单与单一版本源
     ├── mcp_config.json              # MCP Server 配置
     ├── hooks.json                   # 5 阶段 Lifecycle Hooks 挂载配置
+    ├── rules/AGENTS.md              # 内置 Agent 上下文工程与批处理纪律
     ├── core/
-    │   ├── acp_store.py             # SQLite WAL + FTS5 3 级 LSM 记忆内核与精准窗口统计
-    │   ├── fast_tools.py            # 极速批处理引擎（apply_edits / quick_outline / 20x batch_search / 12x run_checks / 250ms 快照）
-    │   ├── guard_engine.py          # KV-Cache 按模型自适应学习、配额护栏、Watchdog 与批处理联动
-    │   └── smart_compressor.py      # Python AST 骨架、命令语义 CLI 压缩与零耗抽取折叠引擎
+    │   ├── acp_store.py             # SQLite WAL + FTS5 3 级 LSM 内核与精准窗口统计
+    │   ├── agy_utils.py             # 参数容错、私有 spills/ 溢写、输出过滤、崩溃信号诊断与错误源码回填
+    │   ├── agy_compat.py            # 宿主版本兼容矩阵、roots/list 与全绝对路径 cwd 推断、Schema 裁剪
+    │   ├── agy_outliners.py         # 18+ 语言符号大纲与 signatures-only skeleton 骨架引擎
+    │   ├── agy_fast.py              # 完整 agy-fast v0.3.5 五工具引擎（quick_outline/read_slices/batch_search/apply_edits/run_checks）
+    │   ├── agy_snapshot.py          # <50ms SessionStart 工作区快照与 24KB 规则截断预警
+    │   ├── agy_cli.py               # Swarm/子代理 --cli 直调器、swarm-brief 与 mcp-config 生成器
+    │   ├── agy_benchmark.py         # 流式 JSONL 离线基准分析器与双条件 Actionable Diagnostics
+    │   ├── composer_dispatch.py     # 纯标准库 Antigravity 原生输入框 /compact 发送器
+    │   ├── guard_engine.py          # 自适应 KV-Cache、配额护栏、Watchdog 与 WAL 调度中心
+    │   └── smart_compressor.py      # PageRank Repo-Map、AST 骨架、语义 CLI 压缩与零耗抽取折叠引擎
     ├── server/mcp_server.py         # 纯标准库 JSON-RPC 2.0 MCP Stdio 服务
     ├── scripts/
     │   ├── hook_runner.py           # 5 阶段 Hook 调度器（0-byte stderr & Fail-Open）
-    │   ├── cli_filter.py            # 透明 CLI 降噪与 SHA-256 去重归档器
-    │   └── chatbar_widget.py        # Windows DWM 硬件圆角 + SDF 抗锯齿输入栏小组件
+    │   ├── cli_filter.py            # 透明 CLI 降噪与 SHA-256 去重归档器（UTF-8/GB18030 防乱码）
+    │   └── chatbar_widget.py        # Windows 低 CPU DWM 硬件圆角 + SDF 抗锯齿输入栏小组件
     ├── sidecars/watchdog/           # 原生 Sidecar Web UI（自动跟会话）+ 后台 Watchdog 守护
     └── ui/dashboard.html            # Linear 风格深浅双主题控制台页面
 ```
@@ -157,7 +205,7 @@ python -m unittest discover -s tests -v
 
 ---
 
-## 致谢与协议
+## 致谢与开源协议
 
-- 融合并借鉴了 [`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast)、[`YukinoWei/Antigravity-billion-context`](https://github.com/YukinoWei/Antigravity-billion-context)、[`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context)、[`zou172866/Antigravity-agy-dart`](https://github.com/zou172866/Antigravity-agy-dart)、[`headroomlabs-ai/headroom`](https://github.com/headroomlabs-ai/headroom)、[`rtk-ai/rtk`](https://github.com/rtk-ai/rtk)、[`ojuschugh1/sqz`](https://github.com/ojuschugh1/sqz)、[`Martian-Engineering/lossless-claw`](https://github.com/Martian-Engineering/lossless-claw) 与 [`VoltAgent/awesome-design-md`](https://github.com/VoltAgent/awesome-design-md) 的优秀设计理念。
-- 采用 [MIT License](LICENSE) 开源。
+- 融合并借鉴了 [`YukinoWei/Antigravity-billion-context`](https://github.com/YukinoWei/Antigravity-billion-context)、[`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context)、[`zou172866/Antigravity-agy-dart`](https://github.com/zou172866/Antigravity-agy-dart)、[`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast)、[`BobbyCats/agy-hyper`](https://github.com/BobbyCats/agy-hyper)、[`MCK564/token-context-mcp`](https://github.com/MCK564/token-context-mcp)、[`mksglu/context-mode`](https://github.com/mksglu/context-mode)、[`MStock2025/mcp-context-cleaner`](https://github.com/MStock2025/mcp-context-cleaner)、[`headroomlabs-ai/headroom`](https://github.com/headroomlabs-ai/headroom)、[`rtk-ai/rtk`](https://github.com/rtk-ai/rtk)、[`ojuschugh1/sqz`](https://github.com/ojuschugh1/sqz)、[`Martian-Engineering/lossless-claw`](https://github.com/Martian-Engineering/lossless-claw) 与 [`VoltAgent/awesome-design-md`](https://github.com/VoltAgent/awesome-design-md) 的优秀设计理念。
+- 本项目采用 [MIT License](LICENSE) 开源协议，欢迎 Star、Issue 与 PR。

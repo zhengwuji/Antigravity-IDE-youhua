@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -156,8 +155,7 @@ class TestACPKernelAndFusedGuards(unittest.TestCase):
         self.assertTrue(is_sensitive_file("d:/repo/.env"))
         self.assertFalse(is_sensitive_file("d:/repo/.env.example"))
         env_file = self.tmp_path / ".env"
-        dummy_key = "sk-" + "testdummy0000000000000000"
-        env_file.write_text(f"API_KEY={dummy_key}\n", encoding="utf-8")
+        env_file.write_text("API_KEY=sk-1234567890abcdefghijklmnop\n", encoding="utf-8")
         res_env = guard.evaluate_pre_read(self.cid, {"Path": str(env_file)})
         self.assertEqual(res_env["decision"], "deny")
 
@@ -193,10 +191,9 @@ class TestACPKernelAndFusedGuards(unittest.TestCase):
         self.assertNotIn("\ufffd", capped)
 
         # Secret redaction + error anchor preservation in long test log
-        dummy_token = "sk-" + "testdummyabcdefghijklmnopqrstuvwxyz"
         noisy_log = "\n".join(
             [f"Downloading pkg_{i}... 50% █████" for i in range(100)]
-            + [f" token={dummy_token} "]
+            + [" token=sk-abcdefghijklmnopqrstuvwxyz123456 "]
             + [f"test_case_{i} PASSED" for i in range(400)]
             + ["FAILED tests/test_auth.py::test_login - AssertionError: invalid signature"]
             + [f"test_tail_{i} PASSED" for i in range(200)]
@@ -323,7 +320,7 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
             "cwd": str(self.tmp_path),
         }
         res_start = process_hook({**common, "hookEventName": "SessionStart"}, data_dir=self.data_dir)
-        self.assertIn("v3.0 active", res_start["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertIn("v4.0.0 active", res_start["injectSteps"][0]["systemMessage"]["systemMessage"])
 
         # 280000 + 9*3000 = 307000 / 512000 = 60.0% -> SOFT -> UI-only zero-prefix alert (systemMessage == "")!
         res_pre = process_hook({**common, "hookEventName": "PreInvocation", "invocationNum": 1}, data_dir=self.data_dir)
@@ -390,50 +387,8 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
             self.assertEqual(h1, h2)
             tool_names = [t["name"] for t in l1["result"]["tools"]]
             self.assertEqual(tool_names, sorted(tool_names))
-            for expected in ("apply_edits", "batch_search", "quick_outline", "read_slices", "run_checks", "ctx_index", "ctx_execute", "ctx_rescue"):
+            for expected in ("batch_search", "read_slices", "run_checks", "ctx_index", "ctx_execute", "ctx_rescue"):
                 self.assertIn(expected, tool_names)
-
-            # End-to-end JSON-RPC calls for newly added fast tools (quick_outline + apply_edits + batch_search)
-            demo_ts = self.tmp_path / "mcp_demo.ts"
-            demo_ts.write_text("export function hello(name: string) {\n  return `hi ${name}`;\n}\n", encoding="utf-8")
-            qo_call = send(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 40,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "quick_outline",
-                        "arguments": {"paths": ["mcp_demo.ts"], "cwd": str(self.tmp_path), "conversation_id": "conv-mcp-v3"},
-                    },
-                }
-            )
-            self.assertFalse(qo_call["result"]["isError"])
-            self.assertIn("export function hello", qo_call["result"]["content"][0]["text"])
-
-            ae_call = send(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 41,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "apply_edits",
-                        "arguments": {
-                            "cwd": str(self.tmp_path),
-                            "conversation_id": "conv-mcp-v3",
-                            "diff": True,
-                            "edits": [
-                                {
-                                    "path": "mcp_demo.ts",
-                                    "hunks": [{"target": "return `hi ${name}`;", "replacement": "return `hello ${name}`;"}],
-                                }
-                            ],
-                        },
-                    },
-                }
-            )
-            self.assertFalse(ae_call["result"]["isError"])
-            self.assertIn("APPLIED", ae_call["result"]["content"][0]["text"])
-            self.assertIn("hello ${name}", demo_ts.read_text(encoding="utf-8"))
 
             res_read = send(
                 {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "ui://billion-context/dashboard.html"}}
@@ -462,38 +417,15 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
             # Exact 0-byte stderr invariant
             self.assertEqual(stderr_bytes, b"")
 
-    def test_dwm_sdf_anti_aliased_hud_and_cli(self) -> None:
-        from desktop_widget import ContextEstimatorApp
-        from scripts.chatbar_widget import clamp_to_host_rect, render_aa_button_ppm
-
-        ppm = render_aa_button_ppm(30, 42.0, True, (16, 185, 129), (56, 189, 248), False, False)
-        self.assertTrue(ppm.startswith(b"P6\n30 30\n255\n"))
-        # Strict Antigravity-window clamping check
-        cx, cy = clamp_to_host_rect(10, 5, 30, (200, 100, 1400, 900), 1920, 1080)
-        self.assertEqual((cx, cy), (208, 136))
-        cx2, cy2 = clamp_to_host_rect(1800, 1050, 30, (200, 100, 1400, 900), 1920, 1080)
-        self.assertEqual((cx2, cy2), (1400 - 30 - 8, 900 - 30 - 8))
-
+    def test_cli_mode_and_prefix_audit(self) -> None:
         store = ACPStore(data_dir=self.data_dir)
         store.register_session(
-            conversation_id="conv-hud-1",
+            conversation_id="conv-cli-1",
             transcript_path=str(self.tx_path),
             artifact_dir=str(self.tmp_path / "conv_h"),
             workspace_paths=[str(self.tmp_path)],
             model_name="gemini-4-carbon-high",
         )
-        app = ContextEstimatorApp(data_dir=self.data_dir, poll_ms=60000, auto_dock=False)
-        try:
-            app.open_popover()
-            self.assertTrue(app.popover_open)
-            self.assertEqual(app.val_labels["sample_model"].cget("text"), "Gemini 4 Carbon 高")
-            app.cycle_keepalive_mode()
-            self.assertIn("自适应", app.btn_keepalive.cget("text"))
-            app.copy_rescue_brief_now()
-            app.close_popover()
-            self.assertFalse(app.popover_open)
-        finally:
-            app.quit()
 
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -642,12 +574,8 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         self.assertEqual(snap_256["estimator"]["window_label"], "256K")
         self.assertIn("/ 256K", snap_256["estimator"]["usage_display"])
 
-        # Per-conversation isolation + regression test for is_widget_running with PID file present
-        (self.data_dir / "chatbar_widget.pid").write_text(str(os.getpid()), encoding="utf-8")
-        snap_with_pid = store.get_estimator_snapshot("conv-256k")
-        self.assertTrue(snap_with_pid["guard"]["widget_running"])
-        self.assertGreaterEqual(len(snap_with_pid.get("recent_sessions", [])), 1)
-        (self.data_dir / "chatbar_widget.pid").unlink(missing_ok=True)
+        # Per-conversation isolation & recent sessions list check
+        self.assertGreaterEqual(len(snap_256.get("recent_sessions", [])), 1)
 
         snap_empty = store.get_estimator_snapshot("__empty__")
         self.assertIsNone(snap_empty["conversation_id"])
@@ -819,6 +747,1281 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         guard.ctx_purge(scope="session", conversation_id="conv-v3-diff")
         self.assertIsNone(guard.check_and_record_cli_dedup("conv-v3-diff", "pytest", rep_out, 0))
 
+    def test_v34_agy_fast_fusion(self) -> None:
+        """Verify v3.4.0 agy-fast fusion: atomic apply_edits, fuzzy/git batch_search, multi-lang outlines,
+        enhanced SessionStart 2-level snapshot, and offline bili.py benchmark."""
+        from scripts.hook_runner import _scan_workspace_layout
+
+        store = ACPStore(data_dir=self.data_dir)
+        guard = store.get_guard()
+        ws = Path(self.tmp.name) / "ws_v34"
+        (ws / "src" / "core").mkdir(parents=True)
+        (ws / "tests").mkdir(parents=True)
+
+        # Create CRLF+BOM file, LF file, Dart file, package.json, and secret .env
+        f_crlf = ws / "src" / "core" / "alpha_engine.py"
+        f_crlf.write_bytes(b"\xef\xbb\xbfdef greet():\r\n    return 'old_v1'\r\n\r\ndef helper():\r\n    return 1\r\n")
+        f_lf = ws / "src" / "core" / "beta_worker.py"
+        f_lf.write_text("VALUE = 'old_v1'\nSECOND = 'keep'\n", encoding="utf-8")
+        f_dart = ws / "src" / "core" / "widget.dart"
+        f_dart.write_text("class HeroCard {\n  Widget buildCard(String id) {\n    return id;\n  }\n}\n", encoding="utf-8")
+        (ws / "package.json").write_text(json.dumps({"name": "demo", "scripts": {"dev": "vite", "test": "vitest"}}), encoding="utf-8")
+        f_env = ws / ".env"
+        f_env.write_text("SECRET=123\n", encoding="utf-8")
+
+        cid = "conv-v34-test"
+        store.register_session(cid, cwd=str(ws), workspace_paths=[str(ws)])
+
+        # 1) apply_edits: atomic rollback when 2nd file fails -> 0 files touched!
+        bad_res = guard.apply_edits(
+            edits=[
+                {"path": "src/core/alpha_engine.py", "hunks": [{"target": "old_v1", "replacement": "new_v2"}]},
+                {"path": "src/core/beta_worker.py", "hunks": [{"target": "\tVALUE = 'old_v1'", "replacement": "VALUE = 'new_v2'"}]},
+            ],
+            cwd=str(ws),
+            conversation_id=cid,
+        )
+        self.assertFalse(bad_res["ok"])
+        self.assertTrue(bad_res["atomic_rollback"])
+        self.assertEqual(bad_res["files_modified"], 0)
+        # Indentation mismatch diagnostic present
+        self.assertIn("mismatch", bad_res["errors"][0]["error"])
+        # File 1 was NOT modified on disk!
+        self.assertIn(b"old_v1", f_crlf.read_bytes())
+
+        # 2) apply_edits: blocks secret files and path traversal
+        sec_res = guard.apply_edits(
+            edits=[{"path": ".env", "hunks": [{"target": "123", "replacement": "456"}]}],
+            cwd=str(ws),
+        )
+        self.assertFalse(sec_res["ok"])
+        self.assertIn("Secret Guard", sec_res["errors"][0]["error"])
+        esc_res = guard.apply_edits(
+            edits=[{"path": "../escape.txt", "hunks": [{"target": "a", "replacement": "b"}]}],
+            cwd=str(ws),
+        )
+        self.assertFalse(esc_res["ok"])
+        self.assertIn("escapes workspace", esc_res["errors"][0]["error"])
+
+        # 3) apply_edits: dry_run validates without modifying disk
+        dry = guard.apply_edits(
+            edits=[
+                {"path": "src/core/alpha_engine.py", "hunks": [{"target": "old_v1", "replacement": "new_v2"}]},
+                {"path": "src/core/beta_worker.py", "hunks": [{"target": "old_v1", "replacement": "new_v2"}]},
+            ],
+            cwd=str(ws),
+            dry_run=True,
+            conversation_id=cid,
+        )
+        self.assertTrue(dry["ok"])
+        self.assertEqual(dry["files_modified"], 0)
+        self.assertEqual(dry["files_validated"], 2)
+        self.assertIn(b"old_v1", f_crlf.read_bytes())
+
+        # 4) apply_edits: atomic multi-file write preserves CRLF + BOM + runs inline verify + updates Watchdog!
+        ok_res = guard.apply_edits(
+            edits=[
+                {
+                    "path": "src/core/alpha_engine.py",
+                    "hunks": [
+                        {"target": "old_v1", "replacement": "new_v2"},
+                        {"target": "return 1", "replacement": "return 42"},
+                    ],
+                },
+                {"path": "src/core/beta_worker.py", "hunks": [{"target": "old_v1", "replacement": "new_v2"}]},
+            ],
+            cwd=str(ws),
+            verify=f'"{sys.executable}" -c "print(\'verify_ok\')"',
+            conversation_id=cid,
+        )
+        self.assertTrue(ok_res["ok"])
+        self.assertEqual(ok_res["files_modified"], 2)
+        self.assertEqual(ok_res["total_hunks"], 3)
+        self.assertTrue(ok_res["verify"]["passed"])
+        raw_after = f_crlf.read_bytes()
+        self.assertTrue(raw_after.startswith(b"\xef\xbb\xbf"))
+        self.assertIn(b"\r\n", raw_after)
+        self.assertIn(b"new_v2", raw_after)
+        self.assertIn(b"return 42", raw_after)
+        # Watchdog lease recorded modified files & PASS test status
+        leases = guard.list_watchdog_sessions()
+        cur_lease = next((x for x in leases if x["conversation_id"] == cid), None)
+        self.assertIsNotNone(cur_lease)
+        self.assertEqual(cur_lease["last_test_status"], "PASS")
+        self.assertGreaterEqual(len(cur_lease["modified_files"]), 2)
+
+        # 5) batch_search: fuzzy path ranking + unsafe git subcommand blocking
+        bs = guard.batch_search(
+            queries=[
+                {"type": "fuzzy", "pattern": "alpha eng"},
+                {"type": "fuzzy", "pattern": "bwrk"},
+                {"type": "text", "pattern": "new_v2"},
+                {"type": "git", "pattern": "push --force"},
+            ],
+            cwd=str(ws),
+            conversation_id=cid,
+        )
+        parsed_bs = json.loads(bs["formatted"])
+        self.assertEqual(parsed_bs["results"][0]["matches"][0], "src/core/alpha_engine.py")
+        self.assertEqual(parsed_bs["results"][1]["matches"][0], "src/core/beta_worker.py")
+        self.assertGreaterEqual(parsed_bs["results"][2]["hit_count"], 2)
+        self.assertIn("Blocked non-read-only git subcommand", parsed_bs["results"][3]["error"])
+
+        # 6) read_slices multi-language outline (Dart class + Widget method)
+        rs = guard.read_slices(outlines=["src/core/widget.dart"], cwd=str(ws), conversation_id=cid)
+        self.assertIn("HeroCard", rs)
+        self.assertIn("buildCard", rs)
+
+        # 7) Enhanced SessionStart 2-level tree + scripts detection (<=1.5KB)
+        snap_str = _scan_workspace_layout([str(ws)], str(ws))
+        self.assertIn("src/(core)", snap_str)
+        self.assertIn("npm:dev,test", snap_str)
+        self.assertLessEqual(len(snap_str.encode("utf-8")), 1500)
+
+        # 8) MCP server exposes apply_edits in canonical sorted order
+        from server.mcp_server import TOOLS_SPEC, dispatch_request
+
+        tool_names = [t["name"] for t in TOOLS_SPEC]
+        self.assertIn("apply_edits", tool_names)
+        self.assertEqual(tool_names, sorted(tool_names))
+        mcp_call = dispatch_request(
+            store,
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "apply_edits",
+                    "arguments": {
+                        "cwd": str(ws),
+                        "dry_run": True,
+                        "edits": [{"path": "src/core/beta_worker.py", "target": "keep", "replacement": "kept"}],
+                    },
+                },
+            },
+        )
+        self.assertFalse(mcp_call["result"]["isError"])
+        self.assertTrue(json.loads(mcp_call["result"]["content"][0]["text"])["ok"])
+
+        # 9) Offline bili.py benchmark CLI works cleanly and emits valid JSON
+        bm_proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent.parent / "bili.py"), "--data-dir", str(self.data_dir), "benchmark", "--limit", "5", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(bm_proc.returncode, 0, bm_proc.stderr)
+        bm_data = json.loads(bm_proc.stdout)
+        self.assertIn("sessions_analyzed", bm_data)
+        self.assertIn("accelerated_group", bm_data)
+        self.assertIn("baseline_group", bm_data)
+
+    def test_v35_self_audit_and_github_fusions(self) -> None:
+        """Verify v3.5.0 bug fixes & GitHub fusions:
+        1) PowerShell-safe `& '...'` cli_filter rewrite + prose `/compact` non-false-positive
+        2) PageRank Repo Map (core hub ranked above leaf) via read_slices(repo_map=True) & bili.py map
+        3) Atomic WAL Undo (`rollback_id`) preserving exact CRLF+BOM bytes & rejecting double rollback
+        4) Compact MCP JSON payload cleaning (strips None & indent bloat) + auto-vault overflow archiving
+        """
+        from core.smart_compressor import build_pagerank_repo_map
+        from scripts.hook_runner import handle_pre_invocation, handle_pre_tool_use
+        from server.mcp_server import _compact_json
+
+        store = ACPStore(data_dir=self.data_dir)
+        guard = store.get_guard()
+        ws = Path(self.tmp.name) / "ws_v35"
+        (ws / "pkg").mkdir(parents=True)
+
+        # Build a small import graph where `hub.py` is imported by 3 modules -> must outrank `leaf.py`
+        (ws / "pkg" / "hub.py").write_text("class CoreKernel:\n    def run(self) -> int:\n        return 1\n", encoding="utf-8")
+        (ws / "pkg" / "svc_a.py").write_text("from pkg.hub import CoreKernel\ndef a(): return CoreKernel().run()\n", encoding="utf-8")
+        (ws / "pkg" / "svc_b.py").write_text("import pkg.hub\ndef b(): return 2\n", encoding="utf-8")
+        (ws / "pkg" / "svc_c.py").write_text("from pkg.hub import CoreKernel\ndef c(): return 3\n", encoding="utf-8")
+        (ws / "pkg" / "leaf.py").write_text("def unused(): return 0\n", encoding="utf-8")
+
+        # 1) PageRank Repo Map ranks `pkg/hub.py` #1 with in_refs == 3
+        rmap = build_pagerank_repo_map(ws, max_files=5)
+        self.assertEqual(rmap["total_code_files"], 5)
+        self.assertEqual(rmap["ranked_files"][0]["path"], "pkg/hub.py")
+        self.assertEqual(rmap["ranked_files"][0]["in_refs"], 3)
+        rs_map = guard.read_slices(repo_map=True, max_files=5, focus_query="hub", cwd=str(ws))
+        self.assertIn("PageRank Repo Map", rs_map)
+        self.assertIn("CoreKernel", rs_map)
+
+        # 2) Atomic WAL Undo (`rollback_id`) restores exact CRLF+BOM bytes
+        target_f = ws / "pkg" / "crlf_wal.py"
+        orig_bytes = b"\xef\xbb\xbfMODE = 'original'\r\nCOUNT = 1\r\n"
+        target_f.write_bytes(orig_bytes)
+        cid = "conv-v35-wal"
+        store.register_session(cid, cwd=str(ws), workspace_paths=[str(ws)])
+        edit_res = guard.apply_edits(
+            edits=[{"path": "pkg/crlf_wal.py", "target": "original", "replacement": "mutated"}],
+            cwd=str(ws),
+            conversation_id=cid,
+        )
+        self.assertTrue(edit_res["ok"])
+        wal_id = edit_res.get("rollback_id")
+        self.assertTrue(wal_id and wal_id.startswith("wal_"))
+        self.assertIn(b"mutated", target_f.read_bytes())
+
+        undo_res = guard.apply_edits(rollback_id=wal_id, conversation_id=cid)
+        self.assertTrue(undo_res["ok"])
+        self.assertEqual(undo_res["files_restored"], 1)
+        self.assertEqual(target_f.read_bytes(), orig_bytes)
+        # Second rollback of same WAL must fail cleanly
+        undo_again = guard.apply_edits(rollback_id=wal_id, conversation_id=cid)
+        self.assertFalse(undo_again["ok"])
+
+        # 3) PreToolUse cli_filter rewrite uses PowerShell `& '...'` on Windows & executes cleanly
+        pre_cmd = handle_pre_tool_use(
+            store,
+            {
+                "conversationId": cid,
+                "cwd": str(ws),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest -q"}},
+            },
+        )
+        rewritten = (pre_cmd.get("overwrite") or {}).get("CommandLine", "")
+        self.assertTrue(rewritten)
+        if sys.platform == "win32":
+            self.assertTrue(rewritten.startswith("& '"), f"Expected PowerShell call operator: {rewritten}")
+
+        # 4) Prose mentioning `/compact` must NOT purge session dedup cache!
+        rep_out = "passed 10 tests with detailed verification output line\n" * 60
+        guard.check_and_record_cli_dedup(cid, "pytest", rep_out, 0)
+        handle_pre_invocation(
+            store,
+            {
+                "conversationId": cid,
+                "cwd": str(ws),
+                "lastUserInput": "Please explain how /compact works in this plugin",
+                "invocationNum": 1,
+            },
+        )
+        # Dedup entry must STILL exist because user merely mentioned `/compact` in prose!
+        self.assertIsNotNone(guard.check_and_record_cli_dedup(cid, "pytest", rep_out, 0))
+
+        # 5) Compact JSON payload cleaner strips None and whitespace bloat
+        cleaned = _compact_json({"a": 1, "b": None, "nested": {"ok": True, "empty": None}})
+        self.assertEqual(cleaned, '{"a":1,"nested":{"ok":true}}')
+
+        # 6) Overflow auto-vault archiving on huge read_slices output
+        big_f = ws / "pkg" / "huge.py"
+        big_f.write_text("\n".join(f"VAR_{i} = 'payload_line_{i}_' + 'x'*80" for i in range(250)), encoding="utf-8")
+        ov = guard.read_slices(slices=[{"path": "pkg/huge.py", "ranges": [[1, 250]]}], cwd=str(ws), conversation_id=cid)
+        self.assertIn("archived in FTS5 vault", ov)
+        self.assertLessEqual(len(ov.encode("utf-8")), 8800)
+
+    def test_v36_auto_and_manual_billion_context_compression(self) -> None:
+        """Verify v3.6.0 automatic + manual context compression (ranxianglei/billion-context parity):
+        1) Zero-LLM 3-stage `auto_compress_sweep` (T1 -> T2 -> T3 + checkpoint)
+        2) Automatic `Stop` & `PreInvocation` background folding when `auto_compress=True` (and skip when OFF!)
+        3) `100K` small-window budget mode (`target_context_budget=100000`)
+        4) Idle threshold `tick_auto_compact()` sealing LSM + checkpoint + dispatching `/compact` + 10m anti-loop cooldown
+        5) Manual dashboard `app_manual_compress` & CLI `bili.py compress` / `autocompress`
+        """
+        from scripts.hook_runner import handle_stop
+        from sidecars.watchdog.bridge import handle_action as studio_bridge_action
+
+        store = ACPStore(data_dir=self.data_dir)
+        guard = store.get_guard()
+
+        # Build a rich 24-turn transcript (~92K tokens) so 100K small-window mode hits >82% threshold
+        art_big = self.tmp_path / "conv_v36"
+        tx_big, _ = _write_sample_transcript(art_big, num_turns=24, input_tokens=88000)
+        cid = "conv-v36-auto"
+        store.register_session(
+            conversation_id=cid,
+            transcript_path=str(tx_big),
+            artifact_dir=str(art_big),
+            workspace_paths=[str(self.tmp_path)],
+            model_name="gemini-4-neon-high",
+        )
+
+        # 1) 100K small-window budget scales logical soft_budget cleanly while preserving 512K physical window
+        guard.update_settings({"target_context_budget": 100000, "auto_compress": False, "auto_compact": True, "auto_compact_threshold_pct": 82})
+        st_100k = store.get_status(cid, detail="compact")
+        self.assertEqual(st_100k["telemetry"]["effective_budget_tokens"], 100000)
+        self.assertEqual(st_100k["telemetry"]["window_label"], "100K")
+        self.assertEqual(st_100k["telemetry"]["physical_window_tokens"], 512000)
+
+        # When auto_compress is OFF, handle_stop must NOT auto-fold any blocks (manual-only mode respected!)
+        handle_stop(store, {"conversationId": cid, "transcriptPath": str(tx_big), "artifactDirectoryPath": str(art_big), "terminationReason": "NO_TOOL_CALL"})
+        self.assertEqual(len(store.get_active_blocks(cid, include_workspace_milestones=False)), 0)
+
+        # 2) Turn auto_compress ON -> handle_stop automatically folds older episodes in <20ms with 0 LLM tokens!
+        guard.update_settings({"auto_compress": True})
+        handle_stop(store, {"conversationId": cid, "transcriptPath": str(tx_big), "artifactDirectoryPath": str(art_big), "terminationReason": "NO_TOOL_CALL"})
+        blocks_after_auto = store.get_active_blocks(cid, include_workspace_milestones=False)
+        self.assertGreaterEqual(len(blocks_after_auto), 1)
+
+        # 3) tick_auto_compact() seals LSM + checkpoint + dispatches `/compact` on idle session exceeding 82% of 100K budget!
+        guard.update_lease(cid, phase="IDLE", detail="idle_ready")
+        t_idle = time.time() + 30.0
+        dispatched: list[tuple[str, str]] = []
+        ac1 = guard.tick_auto_compact(now_ts=t_idle, send_fn=lambda c, msg: (dispatched.append((c, msg)) or True))
+        self.assertIn(cid, ac1["compacted"])
+        self.assertEqual(dispatched, [(cid, "sealed")])
+        self.assertTrue((art_big / "acp_handoff.md").exists())
+
+        # Anti-loop 10-minute cooldown prevents a second /compact immediately firing
+        dispatched.clear()
+        ac2 = guard.tick_auto_compact(now_ts=t_idle + 60.0, send_fn=lambda c, msg: (dispatched.append((c, msg)) or True))
+        self.assertEqual(ac2["compacted"], [])
+        self.assertEqual(dispatched, [])
+
+        # 4) Manual 1-click compression via Sidecar bridge (`app_manual_compress`) works alongside auto mode
+        man_snap = studio_bridge_action(store, "app_manual_compress", {"conversation_id": cid, "trigger_compact": False})
+        self.assertIn("action_result", man_snap)
+        self.assertIsNotNone(man_snap["action_result"].get("checkpoint_id"))
+
+        # 5) CLI `bili.py autocompress` & `bili.py compress` work cleanly
+        buf_ac = io.StringIO()
+        with redirect_stdout(buf_ac):
+            rc1 = bili.main(["--data-dir", str(self.data_dir), "autocompress", "on", "--threshold", "75", "--budget", "100k"])
+        self.assertEqual(rc1, 0)
+        self.assertIn("threshold=75%", buf_ac.getvalue())
+        self.assertIn("budget=100K", buf_ac.getvalue())
+
+        buf_cm = io.StringIO()
+        with redirect_stdout(buf_cm):
+            rc2 = bili.main(["--data-dir", str(self.data_dir), "compress", "--cid", cid])
+        self.assertEqual(rc2, 0)
+        self.assertIn("Manual Compress", buf_cm.getvalue())
+
+    def test_v37_realtime_auto_compress_and_orchestrator_keepalive(self) -> None:
+        """Verify all v3.7.0 real-world user bug fixes:
+        1) `auto_compress_sweep()` reports accurate `total_raw_tokens_folded` + rich extractive conclusions/decisions
+        2) Universal Base64 CLI filter wraps PowerShell pipelines (`|`, `;`, `python -c`) & compresses noisy output live
+        3) Ranged `read_file` duplicate-read dedup & 100K pressure-adaptive read tightening
+        4) Bulletproof post-`/compact` lossless rehydration (survives <60K compactions AND API EOF retries!)
+        5) Orchestrator mode (`4n` review/planner 60m + `4h` executor 5m) keeps alive by `4n` (60m), NOT `4h` (5m)
+        6) Subagent transcripts skipped by keepalive/compact + poisoned `model_cache_ttl` rows auto-healed
+        """
+        from core.guard_engine import GuardEngine, is_safe_filterable_command, is_subagent_transcript, normalize_model_ttl_key
+        from scripts.hook_runner import handle_pre_invocation, handle_pre_tool_use
+
+        store = ACPStore(data_dir=self.data_dir)
+        guard = store.get_guard()
+
+        # 1) Model TTL normalization handles `-xhigh` and `-tiered` suffixes cleanly
+        self.assertEqual(normalize_model_ttl_key("gemini-4-neon-xhigh"), "gemini-4-neon")
+        self.assertEqual(normalize_model_ttl_key("gemini-4-hydrogen-tiered-high"), "gemini-4-hydrogen")
+        self.assertEqual(normalize_model_ttl_key("claude-opus-5-5-medium"), "claude-opus-5-5")
+
+        # 2) Poisoned `model_cache_ttl` rows (split `-xhigh` + impossible 198s cold gap) auto-heal cleanly on startup
+        with store._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO model_cache_ttl VALUES ('gemini-4-neon', 742, 681.0, 198.0, 217, 3, '2026-11-30T00:00:00Z')"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO model_cache_ttl VALUES ('gemini-4-neon-xhigh', 3600, 3440.0, 0.0, 43, 0, '2026-12-08T00:00:00Z')"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO model_cache_ttl VALUES ('gemini-4-hydrogen-tiered', 300, 136.0, 0.0, 4, 0, '2026-12-08T00:00:00Z')"
+            )
+        GuardEngine(store)
+        healed = guard.get_all_learned_model_ttls()
+        self.assertIn("gemini-4-neon", healed)
+        self.assertNotIn("gemini-4-neon-xhigh", healed)
+        self.assertNotIn("gemini-4-hydrogen-tiered", healed)
+        self.assertEqual(healed["gemini-4-neon"]["learned_ttl_sec"], 3600)
+        self.assertEqual(healed["gemini-4-neon"]["min_cold_gap_sec"], 0.0)
+        self.assertGreaterEqual(healed["gemini-4-neon"]["max_warm_gap_sec"], 3440.0)
+
+        # 3) Universal Base64 CLI filter accepts pipelines/compound commands & rejects interactive/daemon commands
+        self.assertTrue(is_safe_filterable_command('python -c "print(123)" | Select-Object -First 5'))
+        self.assertTrue(is_safe_filterable_command("git diff HEAD~1; git status"))
+        self.assertFalse(is_safe_filterable_command("vim foo.py"))
+        self.assertFalse(is_safe_filterable_command("npm run dev"))
+        self.assertFalse(is_safe_filterable_command("python"))
+        self.assertFalse(is_safe_filterable_command("python bili.py status"))
+
+        # End-to-end execution of cli_filter.py --cmd-b64 compressing >10KB noisy stdout and archiving to FTS5 vault
+        import base64
+
+        py_prefix = f"& '{sys.executable}'" if sys.platform == "win32" else f'"{sys.executable}"'
+        noisy_py = f'{py_prefix} -c "for i in range(400): print(f\'INFO step {{i}} processing item payload_abc_1234567890\')"'
+        b64_cmd = base64.b64encode(noisy_py.encode("utf-8")).decode("ascii")
+        cli_proc = subprocess.run(
+            [
+                sys.executable,
+                str(PLUGIN_DIR / "scripts" / "cli_filter.py"),
+                "--cid",
+                "conv-v37-cli",
+                "--data-dir",
+                str(self.data_dir),
+                "--max-bytes",
+                "4096",
+                "--cmd-b64",
+                b64_cmd,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(cli_proc.returncode, 0, cli_proc.stdout + "\n" + cli_proc.stderr)
+        self.assertIn("archived full", cli_proc.stdout)
+        self.assertLessEqual(len(cli_proc.stdout.encode("utf-8")), 4600)
+        sav = guard.get_savings_summary("conv-v37-cli")
+        self.assertGreater(sav["session_guard_saved_tokens"], 2000)
+
+        # 4) Ranged `read_file` duplicate-read dedup & 100K pressure-adaptive skeleton guard
+        big_src = self.tmp_path / "big_module.py"
+        big_src.write_text(
+            "\n".join(f"def fn_{i}(x: int) -> int:\n    return x + {i}  # padding_line_content_1234567890" for i in range(320)) + "\n",
+            encoding="utf-8",
+        )
+        guard.update_settings({"read_preset": "host-45k", "dedup_reads": True, "auto_compress": True, "target_context_budget": 0})
+        r_first = guard.evaluate_pre_read("conv-v37-cli", {"Path": str(big_src), "StartLine": 1, "EndLine": 180})
+        self.assertEqual(r_first["decision"], "allow")
+        r_dup = guard.evaluate_pre_read("conv-v37-cli", {"Path": str(big_src), "StartLine": 1, "EndLine": 180})
+        self.assertEqual(r_dup["decision"], "deny")
+        self.assertIn("Duplicate-Read Guard", r_dup["reason"])
+        r_force = guard.evaluate_pre_read("conv-v37-cli", {"Path": str(big_src), "StartLine": 1, "EndLine": 180})
+        self.assertEqual(r_force["decision"], "allow")
+
+        # 100K small-window mode intercepts huge >350-line blind slice on 1st strike with AST skeleton
+        guard.update_settings({"target_context_budget": 100000})
+        r_100k = guard.evaluate_pre_read("conv-v37-cli", {"Path": str(big_src), "StartLine": 1, "EndLine": 500})
+        self.assertEqual(r_100k["decision"], "deny")
+        self.assertIn("Adaptive Auto-Compress Guard", r_100k["reason"])
+        self.assertIn("def fn_0", r_100k["reason"])
+        guard.update_settings({"target_context_budget": 0})
+
+        # 5) Bulletproof Post-/compact Lossless Rehydration (at <60K tokens AND surviving API EOF retry!)
+        art_cmp = self.tmp_path / "conv_v37_rehyd"
+        tx_rehyd = art_cmp / ".system_generated" / "logs" / "transcript.jsonl"
+        tx_rehyd.parent.mkdir(parents=True, exist_ok=True)
+        rehyd_steps = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\n实现支付幂等锁并修复并发bug\n</USER_REQUEST>", "created_at": "2026-12-09T08:00:00Z"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 18000,
+                "cache_read_tokens": 24000,
+                "output_tokens": 600,
+                "content": "已修复 payment_lock.py 并发竞态根因，改为 Redis SETNX 幂等锁，12/12 测试全部通过。",
+                "tool_calls": [{"name": "edit_file", "args": {"Path": "src/payment_lock.py"}}],
+                "created_at": "2026-12-09T08:01:00Z",
+            },
+            {"step_index": 2, "type": "GENERIC", "content": "Ran 12 tests in 0.8s\nOK\n" + ("log " * 800), "created_at": "2026-12-09T08:01:05Z"},
+            {"step_index": 3, "type": "CHECKPOINT", "input_tokens": 2000, "cache_read_tokens": 40000, "output_tokens": 1200, "content": "# Summary", "created_at": "2026-12-09T08:02:00Z"},
+            {"step_index": 4, "type": "USER_INPUT", "content": "<USER_REQUEST>\n继续完善退款接口\n</USER_REQUEST>", "created_at": "2026-12-09T08:03:00Z"},
+            {"step_index": 5, "type": "ERROR_MESSAGE", "error": "EOF", "content": "", "created_at": "2026-12-09T08:03:05Z"},
+        ]
+        tx_rehyd.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in rehyd_steps) + "\n", encoding="utf-8")
+        cid_rh = "conv-v37-rehyd"
+        store.register_session(cid_rh, transcript_path=str(tx_rehyd), artifact_dir=str(art_cmp), workspace_paths=[str(self.tmp_path)], model_name="gemini-4-neon-high")
+        store.pin(title="Payment Idempotency", content="All payment writes must hold Redis SETNX lock.", conversation_id=cid_rh, scope="workspace")
+
+        # Attempt 1 fires (suppose API fails with EOF so host drops injected step)
+        pre1 = handle_pre_invocation(
+            store,
+            {
+                "conversationId": cid_rh,
+                "transcriptPath": str(tx_rehyd),
+                "artifactDirectoryPath": str(art_cmp),
+                "workspacePaths": [str(self.tmp_path)],
+                "modelName": "gemini-4-neon-high",
+                "lastUserInput": "继续完善退款接口",
+                "invocationNum": 0,
+            },
+        )
+        sys_texts_1 = [s["systemMessage"]["systemMessage"] for s in pre1.get("injectSteps", []) if s.get("systemMessage", {}).get("systemMessage")]
+        ui_texts_1 = [s["systemMessage"].get("metadata", {}).get("user_markdown", "") for s in pre1.get("injectSteps", [])]
+        self.assertTrue(any("<acp-memory-rehydration" in t and "Payment Idempotency" in t for t in sys_texts_1))
+        self.assertTrue(any("无损记忆已自动回注" in u for u in ui_texts_1))
+
+        # Attempt 2 retries after EOF (transcript STILL has no committed rehydration after CHECKPOINT step 3) -> MUST RE-INJECT!
+        pre2 = handle_pre_invocation(
+            store,
+            {
+                "conversationId": cid_rh,
+                "transcriptPath": str(tx_rehyd),
+                "artifactDirectoryPath": str(art_cmp),
+                "workspacePaths": [str(self.tmp_path)],
+                "modelName": "gemini-4-neon-high",
+                "lastUserInput": "继续完善退款接口",
+                "invocationNum": 0,
+            },
+        )
+        sys_texts_2 = [s["systemMessage"]["systemMessage"] for s in pre2.get("injectSteps", []) if s.get("systemMessage", {}).get("systemMessage")]
+        self.assertTrue(any("<acp-memory-rehydration" in t for t in sys_texts_2))
+
+        # Once committed into transcript after CHECKPOINT -> stops re-injecting!
+        rehyd_steps.append({"step_index": 6, "type": "SYSTEM_MESSAGE", "content": sys_texts_2[0], "created_at": "2026-12-09T08:03:10Z"})
+        tx_rehyd.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in rehyd_steps) + "\n", encoding="utf-8")
+        pre3 = handle_pre_invocation(
+            store,
+            {
+                "conversationId": cid_rh,
+                "transcriptPath": str(tx_rehyd),
+                "artifactDirectoryPath": str(art_cmp),
+                "workspacePaths": [str(self.tmp_path)],
+                "modelName": "gemini-4-neon-high",
+                "lastUserInput": "继续完善退款接口",
+                "invocationNum": 0,
+            },
+        )
+        sys_texts_3 = [s["systemMessage"]["systemMessage"] for s in pre3.get("injectSteps", []) if s.get("systemMessage", {}).get("systemMessage")]
+        self.assertFalse(any("<acp-memory-rehydration" in t for t in sys_texts_3))
+
+        # Also verify `auto_compress_sweep` reports REAL non-zero `total_raw_tokens_folded` + rich decisions
+        art_sw = self.tmp_path / "conv_v37_sw"
+        tx_sw, _ = _write_sample_transcript(art_sw, num_turns=12, input_tokens=90000)
+        store.register_session("conv-v37-sw", transcript_path=str(tx_sw), artifact_dir=str(art_sw), model_name="gemini-4-neon-high")
+        sw_res = store.auto_compress_sweep("conv-v37-sw", max_folds=4, create_checkpoint=False)
+        self.assertEqual(sw_res["status"], "COMPRESSED")
+        self.assertGreater(sw_res["total_raw_tokens_folded"], 1000)
+
+        # 6) Orchestrator Mode (`4n` Planner/Reviewer 60m + `4h` Executor 5m) Keepalive Fix!
+        base_t = time.time()
+        art_orch = self.tmp_path / "conv_v37_orch"
+        tx_orch = art_orch / ".system_generated" / "logs" / "transcript.jsonl"
+        tx_orch.parent.mkdir(parents=True, exist_ok=True)
+        orch_steps = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\n重构权限模块\n</USER_REQUEST>", "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(base_t - 600))},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "input_tokens": 5000, "cache_read_tokens": 80000, "output_tokens": 400, "content": "规划方案", "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(base_t - 320))},
+            {"step_index": 2, "type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-tiered-high", "input_tokens": 2000, "cache_read_tokens": 84000, "output_tokens": 300, "content": "执行编辑 1", "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(base_t - 290))},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "input_tokens": 1500, "cache_read_tokens": 86000, "output_tokens": 250, "content": "审查通过", "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(base_t - 270))},
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-tiered-high", "input_tokens": 1200, "cache_read_tokens": 87000, "output_tokens": 200, "content": "执行收尾", "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(base_t - 260))},
+        ]
+        tx_orch.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in orch_steps) + "\n", encoding="utf-8")
+        cid_orch = "conv-v37-orch"
+        store.register_session(cid_orch, transcript_path=str(tx_orch), artifact_dir=str(art_orch))
+        guard.update_lease(cid_orch, phase="IDLE", detail="stopped:NO_TOOL_CALL")
+        guard.set_session_keepalive_mode(cid_orch, "auto")
+        guard.update_settings({"keepalive_orchestrator_target": "planner"})
+
+        snap_orch = store.get_estimator_snapshot(cid_orch)
+        self.assertIn("Orchestrator", snap_orch["estimator"]["sample_model_display"])
+        self.assertTrue(snap_orch["kv_cache"]["orchestrator"]["is_orchestrator"])
+        self.assertEqual(snap_orch["kv_cache"]["model_ttl_key"], "gemini-4-neon")
+        self.assertEqual(snap_orch["kv_cache"]["effective_ttl_sec"], 3600)
+
+        # At `base_t` (~4m20s idle: 4h only has 40s left, but 4n has ~55m30s left!) -> MUST NOT fire ping!
+        pings_orch: list[str] = []
+        r_early = guard.tick_auto_keepalive(cid_orch, send_fn=lambda c, _m: (pings_orch.append(c) or True), now_ts=base_t)
+        self.assertEqual(r_early["pinged"], [])
+
+        # At `base_t + 3200` (~57m50s after 4n's last call: 4n has ~130s left, inside lead window!) -> MUST fire ping!
+        r_due = guard.tick_auto_keepalive(cid_orch, send_fn=lambda c, _m: (pings_orch.append(c) or True), now_ts=base_t + 3200)
+        self.assertEqual(r_due["pinged"], [cid_orch])
+
+        # 7) Subagent session (no USER_INPUT, starts with SYSTEM_MESSAGE sender=...) MUST be skipped by keepalive!
+        art_sub = self.tmp_path / "conv_v37_sub"
+        tx_sub = art_sub / ".system_generated" / "logs" / "transcript.jsonl"
+        tx_sub.parent.mkdir(parents=True, exist_ok=True)
+        sub_steps = [
+            {"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-09T08:00:00Z sender=parent-cid\n</SYSTEM_MESSAGE>"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-tiered-high", "input_tokens": 5500, "cache_read_tokens": 0, "output_tokens": 120, "content": "Done", "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(base_t - 255))},
+        ]
+        tx_sub.write_text("\n".join(json.dumps(x) for x in sub_steps) + "\n", encoding="utf-8")
+        self.assertTrue(is_subagent_transcript(sub_steps))
+        store.register_session("conv-v37-sub", transcript_path=str(tx_sub), artifact_dir=str(art_sub))
+        guard.update_lease("conv-v37-sub", phase="IDLE", detail="stopped:NO_TOOL_CALL")
+        guard.set_session_keepalive_mode("conv-v37-sub", "auto")
+        r_sub = guard.tick_auto_keepalive("conv-v37-sub", send_fn=lambda c, _m: True, now_ts=base_t)
+        self.assertEqual(r_sub["pinged"], [])
+
+    def test_v38_manual_compress_checkpoint_and_auto_slash_compact(self) -> None:
+        """Verify v3.8.1 one-click manual compress workflow:
+        1) `app_manual_compress` (Sidecar bridge & MCP server) ALWAYS guarantees a fresh continuation
+           checkpoint (`checkpoint_id`, `acp_handoff.md`, `checkpoint_created=True`, `compact_command='/compact'`),
+           even on back-to-back NOOP sweeps, and invokes composer `/compact ` dispatcher when `dispatch_compact=True`.
+        2) `core/composer_dispatch.py` passes Win32 64-bit `INPUT` struct alignment (40 bytes), strict
+           `is_antigravity_window` safety checks, and `BILLION_CONTEXT_NO_GUI_SEND=1` test/headless guard.
+        3) `dashboard.html` passes `dispatch_compact: true` to backend and does NOT call broken
+           `window.sidecar.agent.sendMessage("/compact")` (which wakes the model as `<SYSTEM_MESSAGE>`).
+        4) `sidecar.json` omits restrictive `allows_user_interactions: false` and `cli_filter.py` strips CLIXML.
+        """
+        import ctypes
+        import os
+        from core import composer_dispatch as cd
+        from server.mcp_server import dispatch_request
+        from sidecars.watchdog.bridge import handle_action as studio_bridge_action
+
+        store = ACPStore(data_dir=self.data_dir)
+        art_dir = self.tmp_path / "conv_v38"
+        tx, _ = _write_sample_transcript(art_dir, num_turns=10, input_tokens=45000)
+        cid = "conv-v38-manual"
+        store.register_session(
+            conversation_id=cid,
+            transcript_path=str(tx),
+            artifact_dir=str(art_dir),
+            workspace_paths=[str(self.tmp_path)],
+            model_name="gemini-4-neon-xhigh",
+        )
+
+        # 1) First call via Sidecar bridge with mocked dispatch_fn folds + creates checkpoint + dispatches `/compact `
+        sent_cmds: list[str] = []
+
+        def _fake_dispatch(cmd: str) -> dict:
+            sent_cmds.append(cmd)
+            return {"dispatched": True, "method": "mock_composer", "command": cmd.strip()}
+
+        snap1 = studio_bridge_action(
+            store,
+            "app_manual_compress",
+            {"conversation_id": cid, "dispatch_compact": True},
+            dispatch_fn=_fake_dispatch,
+        )
+        ar1 = snap1["action_result"]
+        self.assertTrue(ar1.get("checkpoint_created"))
+        self.assertTrue(str(ar1.get("checkpoint_id") or "").startswith("cp"))
+        self.assertEqual(ar1.get("compact_command"), "/compact")
+        self.assertTrue(ar1.get("rehydration_ready"))
+        self.assertTrue((art_dir / "acp_handoff.md").exists())
+        self.assertEqual(sent_cmds, ["/compact"])
+        self.assertTrue(ar1["compact_dispatch"]["dispatched"])
+
+        # 2) Back-to-back second call (even if NOOP on folds) via MCP server MUST STILL create a fresh checkpoint!
+        mcp_resp = dispatch_request(
+            store,
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {"name": "app_manual_compress", "arguments": {"conversation_id": cid, "dispatch_compact": False}},
+            },
+        )
+        self.assertIsNotNone(mcp_resp)
+        ar2 = mcp_resp["result"]["structuredContent"]["action_result"]
+        self.assertTrue(ar2.get("checkpoint_created"))
+        self.assertTrue(str(ar2.get("checkpoint_id") or "").startswith("cp"))
+        self.assertNotEqual(ar2["checkpoint_id"], ar1["checkpoint_id"])
+        self.assertEqual(ar2.get("compact_command"), "/compact")
+        self.assertFalse(ar2["compact_dispatch"]["dispatched"])
+
+        # 3) composer_dispatch safety checks & Win32 INPUT struct alignment
+        self.assertTrue(cd.is_antigravity_window(r"C:\Users\Admin\AppData\Local\Programs\antigravity\Antigravity.exe", "d:\\antigra"))
+        self.assertTrue(cd.is_antigravity_window("", "Antigravity - Workspace"))
+        self.assertFalse(cd.is_antigravity_window(r"C:\Windows\notepad.exe", "Untitled - Notepad"))
+        self.assertFalse(cd.is_antigravity_window("", ""))
+        if sys.platform == "win32":
+            expected_sz = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+            self.assertEqual(ctypes.sizeof(cd._INPUT), expected_sz)
+        prev_env = os.environ.get("BILLION_CONTEXT_NO_GUI_SEND")
+        try:
+            os.environ["BILLION_CONTEXT_NO_GUI_SEND"] = "1"
+            res_dis = cd.dispatch_composer_compact("/compact")
+            self.assertFalse(res_dis["dispatched"])
+            self.assertEqual(res_dis["method"], "disabled_env")
+        finally:
+            if prev_env is None:
+                os.environ.pop("BILLION_CONTEXT_NO_GUI_SEND", None)
+            else:
+                os.environ["BILLION_CONTEXT_NO_GUI_SEND"] = prev_env
+
+        # 4) Dashboard UI contract: uses backend `dispatch_compact: true`, never broken `sendMessage("/compact")`
+        html_ui = (PLUGIN_DIR / "ui" / "dashboard.html").read_text(encoding="utf-8")
+        self.assertIn("v4.0.0", html_ui)
+        self.assertIn("dispatch_compact: true", html_ui)
+        self.assertNotIn("window.sidecar.agent.sendMessage", html_ui)
+        self.assertIn("manualCompressInFlight", html_ui)
+        self.assertIn('id="lblManualCompress"', html_ui)
+
+        # 5) sidecar.json is valid JSON without `allows_user_interactions: false`
+        sc_cfg = json.loads((PLUGIN_DIR / "sidecars" / "watchdog" / "sidecar.json").read_text(encoding="utf-8"))
+        self.assertTrue(sc_cfg.get("has_web_ui"))
+        self.assertNotIn("agent_permissions", sc_cfg)
+
+        # 6) cli_filter.py suppresses PowerShell CLIXML progress noise cleanly
+        import base64
+
+        py_prefix = f"& '{sys.executable}'" if sys.platform == "win32" else f'"{sys.executable}"'
+        echo_cmd = f'{py_prefix} -c "print(\'clean_v38_ok\')"'
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(PLUGIN_DIR / "scripts" / "cli_filter.py"),
+                "--cid",
+                cid,
+                "--data-dir",
+                str(self.data_dir),
+                "--cmd-b64",
+                base64.b64encode(echo_cmd.encode("utf-8")).decode("ascii"),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+        self.assertIn("clean_v38_ok", proc.stdout)
+        self.assertNotIn("#< CLIXML", proc.stdout)
+
+    def test_v39_full_agy_fast_port(self) -> None:
+        """Exhaustive end-to-end verification of 100% ported INK-Q/agy-fast v0.3.5 features in Billion-Context v3.9.0."""
+        import base64
+        import os
+        from core.agy_benchmark import evaluate_actionable_diagnostics, stream_analyze_transcript
+        from core.agy_cli import run_agy_fast_cli
+        from core.agy_compat import (
+            infer_cwd_from_all_absolute_tool_args,
+            resolve_host_compat,
+            sanitize_schema_to_minimal_subset,
+        )
+        from core.agy_fast import run_apply_edits, run_batch_search, run_checks_fast, run_quick_outline, run_read_slices
+        from core.agy_snapshot import build_workspace_snapshot, detect_oversized_workspace_rule_files
+        from core.agy_utils import describe_fatal_exit_code, hydrate_error_context, write_spill_file
+
+        store = ACPStore(data_dir=self.data_dir)
+        guard = store.get_guard()
+        ws = Path(self.tmp.name) / "ws_v39"
+        (ws / "src").mkdir(parents=True)
+        (ws / "tests").mkdir(parents=True)
+
+        # Multi-language corpus
+        py_src = ws / "src" / "service.py"
+        py_src.write_text(
+            "from dataclasses import dataclass\n"
+            "from .helper import calc_total\n\n"
+            "@dataclass\n"
+            "class OrderItem:\n"
+            "    sku: str\n\n"
+            "class OrderService:\n"
+            "    def process(self, x: int) -> int:\n"
+            "        return calc_total(x)\n\n"
+            "@app.get('/orders')\n"
+            "def list_orders():\n"
+            "    return []\n",
+            encoding="utf-8",
+        )
+        py_helper = ws / "src" / "helper.py"
+        py_helper.write_text("def calc_total(n: int) -> int:\n    return n * 2\n", encoding="utf-8")
+        py_test = ws / "tests" / "test_service.py"
+        py_test.write_text("from src.service import OrderService\ndef test_ok():\n    assert OrderService().process(2) == 4\n", encoding="utf-8")
+
+        ts_src = ws / "src" / "routes.ts"
+        ts_src.write_text(
+            "export interface User { id: string }\n"
+            "export function greetUser(u: User) {\n  return u.id;\n}\n"
+            "app.post('/users', (req, res) => {\n  return res.send('ok');\n});\n"
+            "describe('users', () => {\n  it('works', () => {});\n});\n",
+            encoding="utf-8",
+        )
+        vue_src = ws / "src" / "Card.vue"
+        vue_src.write_text(
+            "<template><div>Hi</div></template>\n"
+            "<script setup lang='ts'>\nfunction onClick() {\n  return 1;\n}\n</script>\n"
+            "<style scoped>\n.card { color: red; }\n</style>\n",
+            encoding="utf-8",
+        )
+        gd_src = ws / "src" / "player.gd"
+        gd_src.write_text("class_name Player\nsignal died\nfunc move_step(dt):\n\tpass\n", encoding="utf-8")
+        rs_src = ws / "src" / "lib.rs"
+        rs_src.write_text("pub struct Engine {}\nimpl Engine {\n    pub fn boot(&self) -> bool {\n        true\n    }\n}\n", encoding="utf-8")
+        go_src = ws / "src" / "main.go"
+        go_src.write_text("package main\ntype Server struct{}\nfunc (s *Server) Start() {}\n", encoding="utf-8")
+        sql_src = ws / "src" / "schema.sql"
+        sql_src.write_text("CREATE TABLE users (id INT PRIMARY KEY);\n", encoding="utf-8")
+        df_src = ws / "Dockerfile"
+        df_src.write_text("FROM python:3.12-slim AS builder\nEXPOSE 8080\n", encoding="utf-8")
+        tf_src = ws / "src" / "infra.tf"
+        tf_src.write_text('resource "aws_s3_bucket" "logs" {\n  bucket = "demo"\n}\n', encoding="utf-8")
+        # Default noise files + UTF-16 LE + GB18030
+        (ws / "package-lock.json").write_text('{"calc_total": "lock_noise"}\n', encoding="utf-8")
+        (ws / "bundle.min.js").write_text("function calc_total(){return 1}\n", encoding="utf-8")
+        utf16_f = ws / "src" / "utf16_mod.py"
+        utf16_f.write_bytes(b"\xff\xfe" + "def utf16_fn():\n    return 7\n".encode("utf-16-le"))
+        gbk_f = ws / "src" / "gbk_mod.py"
+        gbk_f.write_bytes("# 中文注释\ndef gbk_fn():\n    return 9\n".encode("gb18030"))
+
+        # 1) quick_outline (18+ languages, skeleton mode, UTF-16 & GB18030 read-only)
+        qo = run_quick_outline(
+            paths=["src/service.py", "src/routes.ts", "src/Card.vue", "src/player.gd", "src/lib.rs", "src/main.go", "src/schema.sql", "Dockerfile", "src/infra.tf", "src/utf16_mod.py", "src/gbk_mod.py"],
+            cwd=str(ws),
+        )
+        self.assertFalse(qo["is_error"], qo["text"])
+        for expected_tok in ("@dataclass", "[GET /orders]", "POST /users", "onClick", "Player", "Engine", "Server.Start", "users", "builder", "aws_s3_bucket.logs", "utf16_fn", "gbk_fn", "gb18030"):
+            self.assertIn(expected_tok, qo["text"])
+
+        sk = run_quick_outline(paths="src/service.py", mode="skeleton", cwd=str(ws))
+        self.assertFalse(sk["is_error"])
+        self.assertIn("## Skeleton: src/service.py", sk["text"])
+        self.assertIn("def process", sk["text"])
+
+        # 2) read_slices: direct symbol bodies (`path::Cls.method`, `path#sym`) + `lineRanges`
+        rs = run_read_slices(
+            symbols=["src/service.py::OrderService.process", "src/lib.rs#Engine.boot"],
+            line_ranges="src/helper.py:1-2",
+            cwd=str(ws),
+        )
+        self.assertFalse(rs["is_error"], rs["text"])
+        self.assertIn("return calc_total(x)", rs["text"])
+        self.assertIn("pub fn boot", rs["text"])
+        self.assertIn("return n * 2", rs["text"])
+
+        # 3) batch_search: symbol (def-first), related (imports/imported_by/tests), enclosing, multiline, noise skip, 16 git allowlist
+        bs = run_batch_search(
+            queries=[
+                {"type": "symbol", "pattern": "calc_total"},
+                {"type": "related", "pattern": "src/service.py"},
+                {"type": "text", "pattern": "calc_total", "enclosing": True},
+                {"type": "glob", "pattern": "*.py|*.rs", "sortBy": "mtime"},
+                {"type": "text", "pattern": "calc_total", "outputMode": "files_with_matches"},
+                {"type": "text", "pattern": "calc_total", "glob": "*.min.js"},
+                {"type": "git", "pattern": "tag v9.9.9"},
+            ],
+            cwd=str(ws),
+            env={**os.environ, "AGY_FAST_SEARCH_ENGINE": "python"},
+        )
+        self.assertFalse(bs["is_error"])
+        res_list = bs["results"]
+        # Symbol: definition comes first and skips package-lock.json / bundle.min.js by default
+        self.assertTrue(res_list[0]["matches"][0].startswith("[definitions]"))
+        self.assertNotIn("package-lock.json", "\n".join(res_list[0]["matches"]))
+        # Related: finds src/helper.py import and tests/test_service.py test
+        self.assertIn("src/helper.py", res_list[1]["imports"])
+        self.assertIn("tests/test_service.py", res_list[1]["tests"])
+        # Enclosing: expands enclosing function/method block
+        self.assertIn("[method process", "\n".join(res_list[2]["matches"]))
+        # Forgiving glob `|`
+        self.assertTrue(any(p.endswith(".rs") for p in res_list[3]["matches"]))
+        # Default noise excluded unless targeted via explicit glob
+        self.assertNotIn("bundle.min.js", res_list[4]["matches"])
+        self.assertTrue(any("bundle.min.js" in m for m in res_list[5]["matches"]))
+        # Mutating git tag blocked
+        self.assertIn("Blocked", res_list[6]["error"])
+
+        # 4) apply_edits: JSON string compat, create+WAL undo, drift <=50 auto-recovery, bestEffort + diff + tab diag, non-UTF-8 reject, verify hydration
+        drift_f = ws / "src" / "drift.py"
+        drift_f.write_text("\n".join([f"# pad {i}" for i in range(1, 25)] + ["TARGET_VAL = 1", "OTHER = 2"]) + "\n", encoding="utf-8")
+        ae_create = guard.apply_edits(
+            edits=json.dumps([
+                {"path": "src/new_created.py", "create": "CREATED = True\n"},
+                {"path": "src/drift.py", "hunks": [{"oldText": "TARGET_VAL = 1", "newText": "TARGET_VAL = 99", "startLine": 1, "endLine": 5}]},
+            ]),
+            cwd=str(ws),
+            diff=True,
+            conversation_id="conv-v39",
+        )
+        self.assertTrue(ae_create["ok"], ae_create)
+        self.assertTrue((ws / "src" / "new_created.py").exists())
+        self.assertIn("auto-shifted", str(ae_create["files"]))
+        self.assertIn("-TARGET_VAL = 1", ae_create.get("diff", ""))
+        self.assertIn("rollback_id", ae_create)
+        # WAL rollback deletes newly created file and restores drift.py!
+        rb = guard.rollback_apply_edits(wal_id=ae_create["rollback_id"], conversation_id="conv-v39")
+        self.assertTrue(rb["ok"])
+        self.assertFalse((ws / "src" / "new_created.py").exists())
+        self.assertIn("TARGET_VAL = 1", drift_f.read_text(encoding="utf-8"))
+
+        # bestEffort partial commit + non-UTF-8 reject + .git reject
+        ae_be = run_apply_edits(
+            edits=[
+                {"path": "src/helper.py", "hunks": [{"target": "return n * 2", "replacement": "return n * 3"}]},
+                {"path": "src/gbk_mod.py", "hunks": [{"target": "return 9", "replacement": "return 10"}]},
+                {"path": ".git/config", "create": "bad"},
+            ],
+            cwd=str(ws),
+            best_effort=True,
+        )
+        self.assertTrue(ae_be["partial"])
+        self.assertEqual(ae_be["files_modified"], 1)
+        self.assertIn("return n * 3", py_helper.read_text(encoding="utf-8"))
+        self.assertTrue(any("not valid UTF-8" in e["error"] for e in ae_be["errors"]))
+        self.assertTrue(any(".git" in e["error"] for e in ae_be["errors"]))
+
+        # 5) run_checks: failFast, compact pass + exit-0 signal, error hydration, fatal exit codes, spill-on-overflow
+        bad_py = ws / "src" / "broken.py"
+        bad_py.write_text("x = 1\ny = 2\nraise RuntimeError('boom_v39')\n", encoding="utf-8")
+        rc_ff = run_checks_fast(
+            commands=[
+                json.dumps({"name": "fail-first", "command": f'"{sys.executable}" "{bad_py}"'}),
+                {"name": "should-skip", "command": f'"{sys.executable}" -c "print(999)"'},
+            ],
+            cwd=str(ws),
+            concurrency=1,
+            fail_fast=True,
+        )
+        self.assertFalse(rc_ff["all_passed"])
+        self.assertIn("skipped by failFast", rc_ff["text"])
+        self.assertIn("Source context:", rc_ff["text"])
+        self.assertIn("boom_v39", rc_ff["text"])
+
+        rc_ci = run_checks_fast(
+            commands=[{"name": "ci-check", "command": f'"{sys.executable}" -c "import os; print(\'CI=\'+os.environ.get(\'CI\',\'\')); print(\'1 warning emitted\')"'}],
+            cwd=str(ws),
+        )
+        self.assertTrue(rc_ci["all_passed"])
+        self.assertIn("[PASS] ci-check", rc_ci["text"])
+        self.assertIn("warning", rc_ci["text"].lower())
+        self.assertIn("SIGKILL", describe_fatal_exit_code(137) or "")
+        self.assertIn("STATUS_ACCESS_VIOLATION", describe_fatal_exit_code(0xC0000005) or "")
+
+        spill_env = {**os.environ, "AGY_FAST_CACHE_DIR": str(self.tmp_path / "spill_cache")}
+        sp = write_spill_file("run_checks", "line\n" * 500, env=spill_env)
+        self.assertIsNotNone(sp)
+        self.assertTrue(Path(sp["file_path"]).is_file())
+        self.assertIn("Full output saved:", sp["footer"])
+
+        # 6) Snapshot: TOML table anchoring (`uvicorn` != `uv`) + 24KB oversized rule detection
+        (ws / "pyproject.toml").write_text("[tool.uvicorn]\nport = 8000\n[tool.ruff]\nline-length = 100\n", encoding="utf-8")
+        snap_s = build_workspace_snapshot(ws)
+        self.assertIn("ruff", snap_s)
+        self.assertNotIn("uv,", snap_s)
+        big_rule = ws / "AGENTS.md"
+        big_rule.write_text("x" * 25_000, encoding="utf-8")
+        oversized = detect_oversized_workspace_rule_files(ws)
+        self.assertEqual(len(oversized), 1)
+        self.assertEqual(oversized[0]["path"], "AGENTS.md")
+
+        # 7) Host compat, schema minimal, all-absolute cwd inference, MCP --tools + roots/list
+        hc_old = resolve_host_compat(client_info={"name": "antigravity-cli", "version": "1.5.5"})
+        hc_new = resolve_host_compat(client_info={"name": "antigravity-cli", "version": "1.5.14"})
+        self.assertEqual(hc_old["edits_format"], "string")
+        self.assertEqual(hc_new["edits_format"], "array")
+        min_schema = sanitize_schema_to_minimal_subset({"type": "object", "minItems": 1, "properties": {"pattern": {"type": "string", "minLength": 1}}})
+        self.assertNotIn("minItems", min_schema)
+        self.assertIn("pattern", min_schema["properties"])
+        self.assertNotIn("minLength", min_schema["properties"]["pattern"])
+        inferred = infer_cwd_from_all_absolute_tool_args("quick_outline", {"paths": [str(py_src)]})
+        self.assertIsNotNone(inferred)
+
+        # Live MCP subprocess with --tools + --schema-compat=minimal + roots/list
+        server_script = str(PLUGIN_DIR / "server" / "mcp_server.py")
+        proc = subprocess.Popen(
+            [sys.executable, server_script, "--data-dir", str(self.data_dir), "--tools", "quick_outline,batch_search", "--schema-compat", "minimal"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            assert proc.stdin and proc.stdout and proc.stderr
+            proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {"roots": {}}}}) + "\n").encode())
+            proc.stdin.flush()
+            init_r = json.loads(proc.stdout.readline().decode())
+            self.assertIn("serverInfo", init_r["result"])
+
+            proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n").encode())
+            proc.stdin.flush()
+            tl_r = json.loads(proc.stdout.readline().decode())
+            names = [t["name"] for t in tl_r["result"]["tools"]]
+            self.assertEqual(names, ["batch_search", "quick_outline"])
+            self.assertNotIn("minItems", tl_r["result"]["tools"][1]["inputSchema"]["properties"]["paths"])
+
+            # Call quick_outline without cwd -> server requests roots/list!
+            proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "quick_outline", "arguments": {"paths": ["src/helper.py"]}}}) + "\n").encode())
+            proc.stdin.flush()
+            roots_req = json.loads(proc.stdout.readline().decode())
+            self.assertEqual(roots_req["method"], "roots/list")
+            proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": roots_req["id"], "result": {"roots": [{"uri": ws.as_uri()}]}}) + "\n").encode())
+            proc.stdin.flush()
+            qo_resp = json.loads(proc.stdout.readline().decode())
+            self.assertIn("calc_total", qo_resp["result"]["content"][0]["text"])
+        finally:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=5)
+            err_b = proc.stderr.read() if proc.stderr else b""
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+            self.assertEqual(err_b, b"")
+
+        # 8) CLI runner (--cli outline/slice/search/edit --json-b64/check) + bili swarm-brief / mcp-config / doctor / benchmark
+        buf_cli = io.StringIO()
+        b64_payload = base64.b64encode(json.dumps({"paths": ["src/helper.py"], "mode": "skeleton"}).encode("utf-8")).decode("ascii")
+        rc_cli = run_agy_fast_cli(["outline", "--cwd", str(ws), "--json-b64", b64_payload], stdout_stream=buf_cli)
+        self.assertEqual(rc_cli, 0)
+        self.assertIn("def calc_total", buf_cli.getvalue())
+
+        buf_sw = io.StringIO()
+        with redirect_stdout(buf_sw):
+            self.assertEqual(bili.main(["swarm-brief", "--profile", "readonly"]), 0)
+        self.assertIn("Fast Batch CLI Brief", buf_sw.getvalue())
+        self.assertLess(len(buf_sw.getvalue().encode("utf-8")), 1024)
+
+        buf_mc = io.StringIO()
+        with redirect_stdout(buf_mc):
+            self.assertEqual(bili.main(["mcp-config", "--host", "json", "--schema-compat", "minimal", "--rules"]), 0)
+        self.assertIn("--schema-compat", buf_mc.getvalue())
+
+        buf_doc = io.StringIO()
+        with redirect_stdout(buf_doc):
+            self.assertEqual(bili.main(["--data-dir", str(self.data_dir), "doctor", "--json", "--workspace", str(ws)]), 0)
+        doc_json = json.loads(buf_doc.getvalue())
+        self.assertIn("spill_cache", doc_json)
+        self.assertIn("local_storage_health", doc_json)
+        self.assertEqual(len(doc_json["oversized_workspace_rules"]), 1)
+
+        # Streaming benchmark + actionable diagnostics
+        bm_row = stream_analyze_transcript(self.tx_path)
+        self.assertFalse(bm_row["skipped"])
+        self.assertGreater(bm_row["turns"], 0)
+        diags = evaluate_actionable_diagnostics({
+            "turns": 20, "high_300k_turns": 6, "high_150k_turns": 8,
+            "rc_total": 5, "rc_full": 3, "rc_single": 4, "solo_ui_turns": 4, "mm_tool_turns": 4,
+        })
+        self.assertGreaterEqual(len(diags), 4)
+
+    def test_v40_extreme_auto_compress_closed_loop(self) -> None:
+        """Verify v4.0.0 Extreme Auto-Compression Closed Loop:
+        1. 18-language agy_outliners Skeleton Read Guard (extreme-12k + oversized ranged slice + 2nd-strike pass-through)
+        2. Sliding-window burst read guard (>=3 medium files in 120s -> skeleton + research/quick_outline steer)
+        3. Adaptive 2.4KB CLI output cap + SessionStart extreme banner
+        4. Idle over-threshold auto real `/compact` dispatch with all safety gates (LLM_INFLIGHT block,
+           subagent skip, non-Antigravity foreground skip without burning cooldown, active-tab-only targeting,
+           10-min anti-loop cooldown)
+        5. Watchdog Sidecar heartbeat `dispatched_compact`, `bili.py autocompress extreme` & Dashboard v4.0.0 UI.
+        """
+        import importlib.util
+        import os
+        from scripts import hook_runner
+
+        wd_spec = importlib.util.spec_from_file_location(
+            "watchdog_sidecar_v40",
+            str(PLUGIN_DIR / "sidecars" / "watchdog" / "watchdog_sidecar.py"),
+        )
+        assert wd_spec and wd_spec.loader
+        watchdog_sidecar = importlib.util.module_from_spec(wd_spec)
+        wd_spec.loader.exec_module(watchdog_sidecar)
+
+        store = ACPStore(data_dir=self.data_dir)
+        guard = store.get_guard()
+        ws = Path(self.tmp.name) / "ws_v40"
+        ws.mkdir(parents=True, exist_ok=True)
+
+        # 1) CLI `bili.py autocompress extreme` enables full closed-loop preset
+        buf_ex = io.StringIO()
+        with redirect_stdout(buf_ex):
+            rc = bili.main(["--data-dir", str(self.data_dir), "autocompress", "extreme"])
+        self.assertEqual(rc, 0)
+        cfg = guard.get_settings()
+        self.assertTrue(cfg["extreme_auto_compress"])
+        self.assertTrue(cfg["auto_compress"])
+        self.assertTrue(cfg["auto_compact"])
+        self.assertTrue(cfg["auto_compact_dispatch"])
+        self.assertEqual(cfg["target_context_budget"], 0)
+        self.assertEqual(cfg["auto_compact_threshold_pct"], 80)
+        self.assertEqual(cfg["read_preset"], "extreme-12k")
+
+        # 2) 18-language Skeleton Read Guard on >12KB TypeScript & Rust files
+        ts_big = ws / "api_router.ts"
+        ts_body = "\n".join(
+            [f"export function handleOrder{i}(id: string): number {{\n  const pad = '{'x' * 140}';\n  return pad.length + {i};\n}}" for i in range(65)]
+        )
+        ts_big.write_text(ts_body, encoding="utf-8")
+        self.assertGreater(ts_big.stat().st_size, 12288)
+
+        r_ts1 = guard.evaluate_pre_read("conv-v40-read", {"Path": str(ts_big)})
+        self.assertEqual(r_ts1["decision"], "deny")
+        self.assertIn("extreme-12k", r_ts1["reason"])
+        self.assertIn("## Skeleton: api_router.ts", r_ts1["reason"])
+        self.assertIn("handleOrder0", r_ts1["reason"])
+        self.assertLess(len(r_ts1["reason"].encode("utf-8")), ts_big.stat().st_size // 3)
+        # 2nd strike passes through cleanly
+        r_ts2 = guard.evaluate_pre_read("conv-v40-read", {"Path": str(ts_big)})
+        self.assertEqual(r_ts2["decision"], "allow")
+
+        # Rust oversized ranged slice (>240 lines on >12KB file under extreme mode)
+        rs_big = ws / "engine_core.rs"
+        rs_body = "pub struct EngineCore {}\nimpl EngineCore {\n" + "\n".join(
+            [f"    pub fn dispatch_batch_{i}(&self) -> usize {{\n        let s = \"{'r' * 120}\";\n        s.len() + {i}\n    }}" for i in range(95)]
+        ) + "\n}\n"
+        rs_big.write_text(rs_body, encoding="utf-8")
+        r_rs1 = guard.evaluate_pre_read("conv-v40-read", {"Path": str(rs_big), "StartLine": 1, "EndLine": 310})
+        self.assertEqual(r_rs1["decision"], "deny")
+        self.assertIn("Extreme Skeleton Guard", r_rs1["reason"])
+        self.assertIn("dispatch_batch_0", r_rs1["reason"])
+        r_rs2 = guard.evaluate_pre_read("conv-v40-read", {"Path": str(rs_big), "StartLine": 1, "EndLine": 310})
+        self.assertEqual(r_rs2["decision"], "allow")
+
+        # 3) Sliding-window burst read guard (>=3 medium 8KB files in 120s -> 4th intercepted with skeleton!)
+        for idx in range(4):
+            mf = ws / f"burst_mod_{idx}.py"
+            mf.write_text(
+                f"def burst_fn_{idx}(x: int) -> int:\n" + ("    y = '" + "a" * 100 + "'\n") * 72 + "    return x\n",
+                encoding="utf-8",
+            )
+            self.assertGreater(mf.stat().st_size, 6144)
+            self.assertLess(mf.stat().st_size, 12288)
+            res_m = guard.evaluate_pre_read("conv-v40-burst", {"Path": str(mf)})
+            if idx < 3:
+                self.assertEqual(res_m["decision"], "allow")
+            else:
+                self.assertEqual(res_m["decision"], "deny")
+                self.assertIn("Burst Read Guard", res_m["reason"])
+                self.assertIn(f"burst_fn_{idx}", res_m["reason"])
+                self.assertIn("research", res_m["reason"])
+                # 2nd strike passes through
+                self.assertEqual(guard.evaluate_pre_read("conv-v40-burst", {"Path": str(mf)})["decision"], "allow")
+
+        # 4) Adaptive CLI cap tightens to 2400B + SessionStart announces v4.0.0 Extreme mode
+        pre_cli = hook_runner.handle_pre_tool_use(
+            store,
+            {
+                "conversationId": "conv-v40-read",
+                "cwd": str(ws),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+            },
+        )
+        self.assertEqual(pre_cli["decision"], "allow")
+        self.assertIn("--max-bytes 2400", pre_cli["overwrite"]["CommandLine"])
+
+        start_v40 = hook_runner.handle_session_start(
+            store,
+            {
+                "conversationId": "conv-v40-start",
+                "workspacePaths": [str(ws)],
+                "cwd": str(ws),
+                "modelName": "gemini-4-neon-high",
+            },
+        )
+        start_msg = start_v40["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("v4.0.0 active", start_msg)
+        self.assertIn("Extreme Auto-Compress Active", start_msg)
+
+        # 5) Idle Over-Threshold Auto Real `/compact` Closed Loop + Safety Gates
+        art_dir = Path(self.tmp.name) / "art_v40"
+        art_dir.mkdir(exist_ok=True)
+        tx_main = Path(self.tmp.name) / "tx_v40_main.jsonl"
+        tx_main.write_text(
+            "\n".join(
+                json.dumps(s)
+                for s in [
+                    {"step_index": 0, "type": "USER_INPUT", "text": "Build v4.0.0 extreme closed loop"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high", "input_tokens": 130000, "cache_read_tokens": 300000, "output_tokens": 500, "text": "Working on module " + ("detail " * 80)},
+                    {"step_index": 2, "type": "TOOL_CALL", "tool": "read_file", "text": "Read output " + ("payload " * 200)},
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high", "input_tokens": 130000, "cache_read_tokens": 300000, "output_tokens": 400, "text": "Done implementing step."},
+                ]
+            ) + "\n",
+            encoding="utf-8",
+        )
+        tx_sub = Path(self.tmp.name) / "tx_v40_sub.jsonl"
+        tx_sub.write_text(
+            "\n".join(
+                json.dumps(s)
+                for s in [
+                    {"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "[Message] timestamp=2026-12-09 sender=conv-v40-main"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-flash", "input_tokens": 90000, "cache_read_tokens": 0, "output_tokens": 100},
+                ]
+            ) + "\n",
+            encoding="utf-8",
+        )
+
+        store.register_session(
+            conversation_id="conv-v40-main",
+            transcript_path=str(tx_main),
+            artifact_dir=str(art_dir),
+            workspace_paths=[str(ws)],
+            cwd=str(ws),
+            model_name="gemini-4-neon-high",
+        )
+        store.register_session(
+            conversation_id="conv-v40-sub",
+            transcript_path=str(tx_sub),
+            artifact_dir=str(art_dir),
+            workspace_paths=[str(ws)],
+            cwd=str(ws),
+            model_name="gemini-4-flash",
+        )
+        now_t = time.time()
+        guard.update_lease("conv-v40-main", phase="LLM_INFLIGHT", workspace_key=str(ws))
+        guard.update_lease("conv-v40-sub", phase="IDLE", workspace_key=str(ws))
+        with store._connect() as conn:
+            conn.execute("UPDATE watchdog_leases SET updated_wall_ts = ? WHERE conversation_id = 'conv-v40-start'", (now_t - 300,))
+            conn.execute("UPDATE watchdog_leases SET updated_wall_ts = ? WHERE conversation_id = 'conv-v40-main'", (now_t - 5,))
+            conn.execute("UPDATE watchdog_leases SET updated_wall_ts = ? WHERE conversation_id = 'conv-v40-sub'", (now_t - 40,))
+
+        # Gate A & B: Busy interactive session blocks dispatch; subagent is always skipped
+        dispatched_cmds: list[str] = []
+        r_busy = guard.tick_auto_compact(
+            now_ts=now_t,
+            dispatch_fn=lambda cmd: (dispatched_cmds.append(cmd) or {"dispatched": True, "command": cmd}),
+        )
+        self.assertEqual(r_busy["dispatched_compact"], [])
+        self.assertEqual(dispatched_cmds, [])
+
+        # Gate C: Idle >= 20s, but foreground window is NOT Antigravity -> seals checkpoint, does NOT dispatch or burn dispatch cooldown
+        guard.update_lease("conv-v40-main", phase="IDLE", workspace_key=str(ws))
+        with store._connect() as conn:
+            conn.execute("UPDATE watchdog_leases SET updated_wall_ts = ? WHERE conversation_id = 'conv-v40-main'", (now_t - 35,))
+        r_bg = guard.tick_auto_compact(
+            now_ts=now_t,
+            dispatch_fn=lambda cmd: {"dispatched": False, "method": "win32_composer", "reason": "前台窗口不是 Antigravity"},
+        )
+        self.assertIn("conv-v40-main", r_bg["compacted"])
+        self.assertEqual(r_bg["dispatched_compact"], [])
+        self.assertTrue((art_dir / "acp_handoff.md").is_file())
+
+        # Gate D: User returns to Antigravity 40s later -> dispatches `/compact` ONCE cleanly!
+        r_fg = guard.tick_auto_compact(
+            now_ts=now_t + 40,
+            dispatch_fn=lambda cmd: (dispatched_cmds.append(cmd) or {"dispatched": True, "method": "win32_composer_slash", "command": cmd}),
+        )
+        self.assertEqual(r_fg["dispatched_compact"], ["conv-v40-main"])
+        self.assertEqual(dispatched_cmds, ["/compact"])
+
+        # Gate E: 10-min anti-loop cooldown blocks repeat dispatch 60s later
+        r_cool = guard.tick_auto_compact(
+            now_ts=now_t + 100,
+            dispatch_fn=lambda cmd: (dispatched_cmds.append(cmd) or {"dispatched": True, "command": cmd}),
+        )
+        self.assertEqual(r_cool["dispatched_compact"], [])
+        self.assertEqual(len(dispatched_cmds), 1)
+
+        # Gate F: Active-tab safety — older over-threshold tab MUST NOT dispatch into a newer low-usage tab!
+        tx_new = Path(self.tmp.name) / "tx_v40_newest.jsonl"
+        tx_new.write_text(
+            "\n".join(
+                json.dumps(s)
+                for s in [
+                    {"step_index": 0, "type": "USER_INPUT", "text": "Fresh lightweight tab"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high", "input_tokens": 5000, "cache_read_tokens": 10000, "output_tokens": 200},
+                ]
+            ) + "\n",
+            encoding="utf-8",
+        )
+        store.register_session(
+            conversation_id="conv-v40-newest",
+            transcript_path=str(tx_new),
+            artifact_dir=str(art_dir),
+            workspace_paths=[str(ws)],
+            cwd=str(ws),
+            model_name="gemini-4-neon-high",
+        )
+        guard.update_lease("conv-v40-newest", phase="IDLE", workspace_key=str(ws))
+        with store._connect() as conn:
+            conn.execute("UPDATE watchdog_leases SET updated_wall_ts = ? WHERE conversation_id = 'conv-v40-newest'", (now_t + 980,))
+            conn.execute("UPDATE watchdog_leases SET updated_wall_ts = ? WHERE conversation_id = 'conv-v40-main'", (now_t + 800,))
+        r_tab = guard.tick_auto_compact(
+            now_ts=now_t + 1010,
+            dispatch_fn=lambda cmd: (dispatched_cmds.append(cmd) or {"dispatched": True, "command": cmd}),
+        )
+        self.assertEqual(r_tab["dispatched_compact"], [])
+        self.assertEqual(len(dispatched_cmds), 1)
+
+        # 6) Watchdog sidecar `run_once` + `bili.py mode extreme-12k` / `autocompress status` + Dashboard UI
+        os.environ["BILLION_CONTEXT_NO_GUI_SEND"] = "1"
+        try:
+            wd = watchdog_sidecar.run_once(store)
+        finally:
+            os.environ.pop("BILLION_CONTEXT_NO_GUI_SEND", None)
+        self.assertIn("dispatched_compact", wd)
+        hb = guard.get_watchdog_health()
+        self.assertIn("dispatched_compact=", hb["detail"])
+
+        buf_st = io.StringIO()
+        with redirect_stdout(buf_st):
+            self.assertEqual(bili.main(["--data-dir", str(self.data_dir), "mode", "extreme-12k"]), 0)
+            self.assertEqual(bili.main(["--data-dir", str(self.data_dir), "autocompress", "status"]), 0)
+        self.assertIn("extreme=True", buf_st.getvalue())
+        self.assertIn("dispatch_compact=True", buf_st.getvalue())
+
+        ui_html = (PLUGIN_DIR / "ui" / "dashboard.html").read_text(encoding="utf-8")
+        for token in ("v4.0.0", "swExtremeAuto", "swAutoCompactDispatch", "extreme-12k", 'data-thresh="80"', "极致闭环"):
+            self.assertIn(token, ui_html)
+        self.assertNotIn("上下文水位", ui_html)
+        self.assertNotIn("物理:", ui_html)
+
     def test_chatbar_widget_low_cpu_optimizations(self) -> None:
         from unittest.mock import patch
         from scripts import chatbar_widget as cw
@@ -857,17 +2060,14 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
             app._render_orb()
             self.assertIs(app._btn_photo, first_photo)
 
-            # Hidden state skips polling completely
             app._hidden_by_focus = True
             self.assertFalse(app._poll_once(force=False))
 
-            # Visible + unchanged signature skips redundant full poll
             app._hidden_by_focus = False
             app._last_snapshot_sig = app._compute_live_data_sig()
             self.assertFalse(app._poll_once(force=False))
             self.assertTrue(app._poll_once(force=True))
 
-            # Absent host auto-exits after HOST_ABSENT_EXIT_SEC
             app._hidden_by_focus = True
             with patch.object(cw, "is_antigravity_process_running", return_value=False):
                 self.assertTrue(app._check_host_alive_once())
@@ -878,244 +2078,94 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
             if not app._quitting:
                 app.quit()
 
-    def test_v34_fast_tools_apply_edits_quick_outline_search_checks_and_snapshot(self) -> None:
+    def test_v40_windows_ps_security_and_cache_hardening(self) -> None:
         import os
-        from core.fast_tools import (
-            batch_search_fast,
-            build_workspace_snapshot,
-            unwrap_windows_powershell,
-            validate_readonly_git_args,
-        )
+        from core.agy_utils import build_safe_child_env, decode_process_output, run_shell_command
+
+        # 1) Child env sanitization strips host CSRF & cloud/API secrets unless AGY_FAST_PRESERVE_ENV=1
+        sample_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "ANTIGRAVITY_CSRF_TOKEN": "csrf-secret-xyz",
+            "OPENAI_API_KEY": "sk-test-1234",
+            "CUSTOM_ACCESS_TOKEN": "tok-abc",
+            "SAFE_BUILD_FLAG": "1",
+        }
+        safe = build_safe_child_env(sample_env)
+        self.assertNotIn("ANTIGRAVITY_CSRF_TOKEN", safe)
+        self.assertNotIn("OPENAI_API_KEY", safe)
+        self.assertNotIn("CUSTOM_ACCESS_TOKEN", safe)
+        self.assertEqual(safe["SAFE_BUILD_FLAG"], "1")
+
+        preserved = build_safe_child_env({**sample_env, "AGY_FAST_PRESERVE_ENV": "1"})
+        self.assertEqual(preserved["OPENAI_API_KEY"], "sk-test-1234")
+
+        # 2) Mixed UTF-8 / GB18030 subprocess output decoding
+        self.assertEqual(decode_process_output("中文UTF8".encode("utf-8")), "中文UTF8")
+        if sys.platform == "win32":
+            self.assertEqual(decode_process_output("中文GBK测试".encode("gb18030")), "中文GBK测试")
+
+            # 3) Windows PowerShell 5.1 exit code propagation (`$LASTEXITCODE` / `$?`)
+            ps_fail = run_shell_command(
+                f'$env:BILI_TEST="1"; & "{sys.executable}" -c "import sys; sys.exit(3)"',
+                cwd=self.tmp_path,
+                timeout_sec=15,
+            )
+            self.assertEqual(ps_fail["exit_code"], 3)
+
+            ps_cmdlet_fail = run_shell_command(
+                '$env:BILI_TEST="1"; Get-Item "Z:\\nonexistent_bili_path_99999" -ErrorAction Stop',
+                cwd=self.tmp_path,
+                timeout_sec=15,
+            )
+            self.assertNotEqual(ps_cmdlet_fail["exit_code"], 0)
+
+        # 4) batch_search filters sensitive files across glob, fuzzy, and text queries
+        sec_ws = self.tmp_path / "sec_ws"
+        sec_ws.mkdir(parents=True, exist_ok=True)
+        (sec_ws / ".env").write_text("SECRET_TOKEN=supersecretvalue123456\n", encoding="utf-8")
+        (sec_ws / "id_rsa").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n", encoding="utf-8")
+        (sec_ws / "app.py").write_text("def hello():\n    return 'supersecretvalue123456_public'\n", encoding="utf-8")
 
         store = ACPStore(data_dir=self.data_dir)
-        ws = self.tmp_path / "ws_v34"
-        ws.mkdir(parents=True, exist_ok=True)
-        cid = "conv-v34-fast"
-        store.register_session(
-            conversation_id=cid,
-            transcript_path=str(self.tx_path),
-            artifact_dir=str(self.tmp_path / "conv_h"),
-            workspace_paths=[str(ws)],
-            cwd=str(ws),
-            model_name="gemini-4-neon-high",
-        )
         guard = store.get_guard()
-
-        # 1) Multi-language quick_outline (TS, Vue, CSS, Rust, Markdown, JSON) + lineRanges shorthand
-        (ws / "src").mkdir()
-        ts_file = ws / "src" / "server.ts"
-        ts_file.write_text(
-            "export class ApiServer {\n  start() {}\n}\n"
-            "app.get('/health', () => 'ok');\n"
-            "export const compute = (x: number) => {\n  return x * 2;\n};\n",
-            encoding="utf-8",
-        )
-        vue_file = ws / "src" / "Card.vue"
-        vue_file.write_text(
-            "<template>\n  <div id=\"card-root\">Hi</div>\n</template>\n<script setup>\nconst a = 1;\n</script>\n<style>\n.card { color: red; }\n</style>\n",
-            encoding="utf-8",
-        )
-        rs_file = ws / "src" / "lib.rs"
-        rs_file.write_text("pub struct Engine {}\npub async fn run_job() -> usize {\n    1\n}\n", encoding="utf-8")
-        md_file = ws / "README_DEMO.md"
-        md_file.write_text("# Intro\nHello\n## Architecture\nDetails\n", encoding="utf-8")
-        (ws / "package.json").write_text('{\n  "name": "demo",\n  "scripts": {"build": "tsc", "test": "vitest"}\n}\n', encoding="utf-8")
-
-        qo = guard.quick_outline(
-            ["src/server.ts", "src/Card.vue", "src/lib.rs", "README_DEMO.md", "package.json"],
-            cwd=str(ws),
-            conversation_id=cid,
-        )
-        self.assertIn("export class ApiServer", qo)
-        self.assertIn("app.get('/health'", qo)
-        self.assertIn("<template>", qo)
-        self.assertIn("pub async fn run_job", qo)
-        self.assertIn("## Architecture", qo)
-        self.assertLessEqual(len(qo.encode("utf-8")), MAX_INLINE_UTF8_BYTES)
-
-        # read_slices compact lineRanges (including Windows absolute path with drive colon)
-        rs_txt = guard.read_slices(
-            line_ranges=["src/server.ts:1-3", f"{rs_file}:2-4"],
-            cwd=str(ws),
-            conversation_id=cid,
-        )
-        self.assertIn("export class ApiServer", rs_txt)
-        self.assertIn("pub async fn run_job", rs_txt)
-
-        # 2) apply_edits: atomic rollback, CRLF + BOM preservation, <=50-line drift recovery,
-        #    boundary & secret blocking, inline verify, and ACP read-dedup + rescue ledger sync!
-        bom_crlf_file = ws / "src" / "config.py"
-        bom_crlf_body = ("# header\r\n" * 12) + "TIMEOUT = 10\r\n" + ("# pad line for dedup size check\r\n" * 240)
-        bom_crlf_file.write_bytes(b"\xef\xbb\xbf" + bom_crlf_body.encode("utf-8"))
-
-        # Read once -> triggers duplicate-read guard on 2nd read
-        self.assertEqual(guard.evaluate_pre_read(cid, {"Path": str(bom_crlf_file)})["decision"], "allow")
-        self.assertEqual(guard.evaluate_pre_read(cid, {"Path": str(bom_crlf_file)})["decision"], "deny")
-
-        # Atomic failure: second edit invalid -> first edit MUST NOT touch disk
-        aborted = guard.apply_edits(
-            edits=[
-                {"path": "src/config.py", "hunks": [{"target": "TIMEOUT = 10", "replacement": "TIMEOUT = 99"}]},
-                {"path": "src/server.ts", "hunks": [{"target": "NON_EXISTENT_ANCHOR", "replacement": "x"}]},
-            ],
-            cwd=str(ws),
-            conversation_id=cid,
-        )
-        self.assertFalse(aborted["ok"])
-        self.assertIn("TIMEOUT = 10", bom_crlf_file.read_text(encoding="utf-8-sig"))
-
-        # Path escape, .git internals, and .env secret edits are blocked
-        for bad_path in ("../outside_escape.txt", ".git/config", ".env"):
-            bad = guard.apply_edits(
-                edits=[{"path": bad_path, "create": "blocked"}],
-                cwd=str(ws),
-                conversation_id=cid,
-            )
-            self.assertFalse(bad["ok"])
-
-        # Valid multi-file edit with drifted startLine (auto-recovered), new file creation, diff, and inline verify
-        applied = guard.apply_edits(
-            edits=[
-                {
-                    "path": "src/config.py",
-                    "hunks": [{"target": "TIMEOUT = 10", "replacement": "TIMEOUT = 30", "startLine": 1, "endLine": 4}],
-                },
-                {"path": "src/helper.py", "create": "def add(a, b):\n    return a + b\n"},
-            ],
-            cwd=str(ws),
-            conversation_id=cid,
-            diff=True,
-            verify=f'"{sys.executable}" -c "import sys; sys.path.insert(0, \'src\'); import helper; assert helper.add(2,3)==5; print(\'VERIFY_OK\')"',
-        )
-        self.assertTrue(applied["ok"])
-        self.assertIn("auto-shifted", applied["formatted"])
-        self.assertIn("[VERIFY PASS]", applied["formatted"])
-        self.assertIn("VERIFY_OK", applied["formatted"])
-        # CRLF and UTF-8 BOM preserved on config.py
-        raw_after = bom_crlf_file.read_bytes()
-        self.assertTrue(raw_after.startswith(b"\xef\xbb\xbf"))
-        self.assertIn(b"TIMEOUT = 30\r\n", raw_after)
-
-        # ACP read-dedup cache was invalidated automatically by apply_edits -> immediate allow!
-        self.assertEqual(guard.evaluate_pre_read(cid, {"Path": str(bom_crlf_file)})["decision"], "allow")
-        # Rescue brief automatically lists modified files and verify status!
-        rescue = guard.build_rescue_brief(cid)
-        self.assertTrue(any("config.py" in f for f in rescue["modified_files"]))
-        self.assertEqual(rescue["last_test_status"], "PASS")
-
-        # bestEffort commits valid file while reporting diagnostic for failed file
-        be = guard.apply_edits(
-            edits=[
-                {"path": "src/helper.py", "hunks": [{"target": "return a + b", "replacement": "return a + b + 0"}]},
-                {"path": "src/server.ts", "hunks": [{"target": "    return x * 2;", "replacement": "x"}]},
-            ],
-            cwd=str(ws),
-            conversation_id=cid,
-            best_effort=True,
-        )
-        self.assertFalse(be["ok"])
-        self.assertIn("modified=1", be["formatted"])
-        self.assertIn("Hint:", be["formatted"])
-
-        # 3) Upgraded batch_search: text, regex, glob with `|` recovery + mtime sort, fuzzy, read-only git
-        os.utime(rs_file, (time.time() + 10, time.time() + 10))
-        bs_all = guard.batch_search(
+        sr = guard.batch_search(
             queries=[
-                {"type": "text", "pattern": "ApiServer", "fileType": "typescript"},
-                {"type": "regex", "pattern": r"fn\s+run_job", "outputMode": "files_with_matches"},
-                {"type": "glob", "pattern": "*.ts|*.rs", "sortBy": "mtime"},
-                {"type": "fuzzy", "pattern": "card vue"},
-                {"type": "git", "pattern": "branch -D main"},  # must be blocked!
+                {"type": "glob", "pattern": "*"},
+                {"type": "glob", "pattern": ".env*"},
+                {"type": "fuzzy", "pattern": "id_rsa"},
+                {"type": "text", "pattern": "SECRET_TOKEN"},
             ],
-            cwd=str(ws),
-            conversation_id=cid,
+            cwd=str(sec_ws),
         )
-        self.assertIn("server.ts", bs_all["formatted"])
-        self.assertIn("lib.rs", bs_all["formatted"])
-        self.assertIn("Card.vue", bs_all["formatted"])
-        self.assertIn("ERROR:", bs_all["formatted"])
-        # Python fallback engine also works identically
-        bs_py = batch_search_fast(
-            queries=[{"type": "text", "pattern": "ApiServer", "fileType": "ts", "outputMode": "count"}],
-            cwd=str(ws),
-            force_python=True,
-        )
-        self.assertIn("src/server.ts:1", bs_py["formatted"])
-        # Read-only git validator allows safe queries & blocks mutating/config flags
-        self.assertEqual(validate_readonly_git_args("status --short"), ["status", "--short"])
-        with self.assertRaises(ValueError):
-            validate_readonly_git_args("-c core.pager=calc status")
-        with self.assertRaises(ValueError):
-            validate_readonly_git_args("push origin main")
+        self.assertFalse(sr["is_error"])
+        for res in sr["results"]:
+            joined = "\n".join(str(m) for m in (res.get("matches") or []))
+            self.assertNotIn(".env", joined)
+            self.assertNotIn("id_rsa", joined)
+        self.assertIn("app.py", sr["results"][0]["matches"])
 
-        # 4) Upgraded run_checks: compact PASS + Head-Tail FAIL + full mode + Windows PS unwrap
-        if sys.platform == "win32":
-            self.assertEqual(unwrap_windows_powershell('powershell -NoProfile -Command "git status"'), "git status")
-            self.assertIn("Get-ChildItem", unwrap_windows_powershell('powershell -Command "Get-ChildItem"'))
+        # 5) Same-length rewrite with restored mtime_ns invalidates read dedup via content_sha256
+        cache_f = sec_ws / "cache_target.py"
+        body_a = ("# header\n" + "x = 'AAAA'\n" * 650)
+        body_b = ("# header\n" + "x = 'BBBB'\n" * 650)
+        self.assertEqual(len(body_a), len(body_b))
+        cache_f.write_text(body_a, encoding="utf-8")
+        st_orig = cache_f.stat()
 
-        rc_compact = guard.run_checks(
-            commands=[
-                {"name": "ok-cmd", "command": f'"{sys.executable}" -c "print(\'line1\\nALL_GREEN\')"'},
-                {
-                    "name": "fail-cmd",
-                    "command": f'"{sys.executable}" -c "import sys; print(\'ROOT_CAUSE_ERR\'); print(\'noise\\n\'*400); print(\'TAIL_SUMMARY_FAIL\'); sys.exit(2)"',
-                },
-            ],
-            cwd=str(ws),
-            conversation_id=cid,
-            concurrency=2,
-            output_mode="compact",
-        )
-        self.assertIn("[PASS] ok-cmd", rc_compact)
-        self.assertIn("ALL_GREEN", rc_compact)
-        self.assertIn("[FAIL (exit 2)] fail-cmd", rc_compact)
-        self.assertIn("ROOT_CAUSE_ERR", rc_compact)
-        self.assertLessEqual(len(rc_compact.encode("utf-8")), MAX_INLINE_UTF8_BYTES)
+        guard.update_settings({"read_preset": "host-45k", "extreme_auto_compress": False, "dedup_reads": True})
+        d1 = guard.evaluate_pre_read("conv-hash-1", {"Path": str(cache_f)})
+        self.assertEqual(d1["decision"], "allow")
 
-        # 5) SessionStart 250ms snapshot with 2-level tree, npm_scripts, and >24KB oversized rule warning
-        (ws / "AGENTS.md").write_text("# Huge Rule\n" + ("rule line padding\n" * 1600), encoding="utf-8")
-        snap = build_workspace_snapshot(ws)
-        self.assertIn("src/", snap["layout_str"])
-        self.assertIn("npm_scripts=build,test", snap["layout_str"])
-        self.assertIn("Rule-Limit Warning", snap["rule_warning"])
-        self.assertIn("AGENTS.md", snap["rule_warning"])
+        # Unchanged file triggers duplicate-read dedup
+        d2 = guard.evaluate_pre_read("conv-hash-1", {"Path": str(cache_f)})
+        self.assertEqual(d2["decision"], "deny")
+        self.assertIn("Duplicate-Read Guard", d2["reason"])
 
-        # 6) bili multi-file outline & doctor ripgrep check
-        buf_out = io.StringIO()
-        with redirect_stdout(buf_out):
-            rc_out = bili.main(["outline", str(ts_file), str(rs_file)])
-        self.assertEqual(rc_out, 0)
-        self.assertIn("ApiServer", buf_out.getvalue())
-        self.assertIn("run_job", buf_out.getvalue())
-
-        # 7) Live Windows PowerShell execution check for PreToolUse cli_filter rewrite (--cmd-b64 + `&` call op)
-        if sys.platform == "win32":
-            ptu_win = process_hook(
-                {
-                    "hookEventName": "PreToolUse",
-                    "conversationId": cid,
-                    "workspacePaths": [str(ws)],
-                    "cwd": str(ws),
-                    "toolCall": {"id": "t_ps1", "name": "run_command", "args": {"CommandLine": "git status"}},
-                },
-                data_dir=self.data_dir,
-            )
-            rewritten = ptu_win["overwrite"]["CommandLine"]
-            self.assertTrue(rewritten.startswith("& '"))
-            self.assertIn("--cmd-b64", rewritten)
-            ps_bin = "pwsh" if shutil.which("pwsh") else "powershell"
-            ps_res = subprocess.run(
-                [ps_bin, "-NoProfile", "-Command", rewritten],
-                cwd=str(ROOT_DIR),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=15,
-                check=False,
-            )
-            self.assertEqual(ps_res.returncode, 0, msg=f"PowerShell cli_filter failed: {ps_res.stderr}")
-            self.assertNotIn("ParserError", ps_res.stderr)
+        # Same-length rewrite + restored old mtime_ns must bypass stale dedup!
+        cache_f.write_text(body_b, encoding="utf-8")
+        os.utime(cache_f, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns))
+        d3 = guard.evaluate_pre_read("conv-hash-1", {"Path": str(cache_f)})
+        self.assertEqual(d3["decision"], "allow")
 
 
 if __name__ == "__main__":

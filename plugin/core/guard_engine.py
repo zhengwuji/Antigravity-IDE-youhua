@@ -39,22 +39,29 @@ from typing import Any
 MAX_INLINE_UTF8_BYTES = 8800  # Antigravity spills >10KB MCP/CLI outputs to temp files
 
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "read_preset": "host-45k",          # host-45k | balanced-16k | fast-32k | strict-8k | off
-    "cli_noise_filter": True,           # Trim noisy test/git/build outputs to <=8.8KB & archive full log
-    "dedup_reads": True,                # Warn/dedup repeated full reads of unchanged files
+    "read_preset": "host-45k",          # host-45k | fast-32k | balanced-16k | extreme-12k | strict-8k | off
+    "cli_noise_filter": True,           # Trim noisy test/git/build/script outputs to <=6KB & archive full log
+    "dedup_reads": True,                # Warn/dedup repeated full or ranged reads of unchanged files
     "diff_read": False,                 # Return unified diff vs saved snapshot when a read file changes (off by default)
     "protect_secrets": True,            # Block .env/private keys & redact API tokens
     "zero_prefix_alerts": True,         # Emit UI-only PreInvocation alerts (systemMessage="") to protect KV-cache
     "model_compress_nudge": True,       # Nudge model on RECOMMEND/URGENT unfolded ACP ranges
-    "keepalive_mode": "off",            # off | auto | 4m | 9m | 15m
+    "keepalive_mode": "off",            # off | auto | 4m | 9m | 15m | 55m
     "keepalive_max_pings": 1,           # Max automatic keepalive pings per idle window (1..10)
-    "auto_launch_widget": True,         # Auto-launch docked chat-bar HUD on SessionStart
+    "keepalive_orchestrator_target": "planner",  # planner (follow 4n/frontier) | shortest (follow shortest TTL)
+    "auto_compress": True,              # Auto real-time tool-gate compression + zero-LLM T1->T2->T3 LSM folding
+    "auto_compact": True,               # Auto seal LSM + checkpoint on idle threshold breach for lossless /compact
+    "auto_compact_dispatch": False,     # Auto-send real `/compact` via Antigravity composer when IDLE & over threshold (foreground-only)
+    "extreme_auto_compress": False,     # Extreme closed-loop mode: adaptive budget (or custom) + 18-lang skeleton guard (12KB + burst) + 2.4KB CLI cap + idle auto /compact
+    "auto_compact_threshold_pct": 82,   # Trigger % for pre-compact seal & alert (75 | 80 | 82 | 88)
+    "target_context_budget": 0,         # 0 = model physical window, or 100000 (100K small-window mode) / 200000 / 512000
 }
 
 READ_PRESET_LIMITS: dict[str, dict[str, int]] = {
     "host-45k": {"code": 46080, "patch": 131072, "noisy": 16384},
     "fast-32k": {"code": 32768, "patch": 98304, "noisy": 12288},
     "balanced-16k": {"code": 16384, "patch": 65536, "noisy": 8192},
+    "extreme-12k": {"code": 12288, "patch": 49152, "noisy": 6144},
     "strict-8k": {"code": 8192, "patch": 32768, "noisy": 4096},
     "off": {"code": 100_000_000, "patch": 100_000_000, "noisy": 100_000_000},
 }
@@ -120,12 +127,60 @@ MODEL_CACHE_PROFILES: list[dict[str, Any]] = [
 
 
 def normalize_model_ttl_key(model_name: str | None) -> str:
-    """Normalize model ID into a family key so reasoning tiers share learned KV-cache TTL."""
+    """Normalize model ID into a family key so effort/tiered variants share learned KV-cache TTL.
+
+    Examples:
+      - `gemini-4-neon-xhigh` -> `gemini-4-neon`
+      - `gemini-4-hydrogen-tiered-high` -> `gemini-4-hydrogen`
+      - `claude-opus-5-5-medium` -> `claude-opus-5-5`
+    """
     m = (model_name or "").strip().lower()
     if not m or m == "auto":
         return "auto"
-    m = re.sub(r"[-_](?:high|medium|low|minimal|thinking|fast)$", "", m)
+    m = re.sub(
+        r"(?:[-_](?:tiered|xhigh|xh|high|medium|med|low|minimal|thinking|fast|max|preview|latest))+$",
+        "",
+        m,
+    )
     return m or "auto"
+
+
+def classify_model_role(model_name: str | None) -> tuple[str, int]:
+    """Classify a model's Orchestrator role (`planner` / `executor` / `general`) and frontier rank."""
+    m = (model_name or "").strip().lower()
+    if not m or m == "auto":
+        return "general", 40
+    if "neon" in m:
+        return "planner", 95
+    if any(k in m for k in ("opus", "sonnet", "claude")):
+        if "haiku" in m:
+            return "executor", 25
+        return "planner", 88
+    if any(k in m for k in ("carbon", "argon", "gpt-5", "codex", "gemini-2.5-pro", "gemini-3-pro")):
+        return "planner", 82
+    if any(k in m for k in ("o1", "o3", "o4")):
+        return "planner", 78
+    if "hydrogen" in m:
+        return "executor", 30
+    if any(k in m for k in ("flash", "lite", "mini", "nano", "haiku")):
+        return "executor", 20
+    return "general", 50
+
+
+def is_subagent_transcript(steps: list[dict[str, Any]]) -> bool:
+    """Return True if transcript belongs to a headless subagent/worker rather than an interactive user chat."""
+    if not steps:
+        return False
+    has_user = any(str(s.get("type") or "") == "USER_INPUT" for s in steps)
+    if has_user:
+        return False
+    # Subagents start with SYSTEM_MESSAGE carrying `[Message] timestamp=... sender=<parent_cid>`
+    for s in steps[:5]:
+        if str(s.get("type") or "") == "SYSTEM_MESSAGE":
+            c = str(s.get("content") or "")
+            if ("[Message] timestamp=" in c and "sender=" in c) or "subagent" in c.lower():
+                return True
+    return False
 
 
 def calibrate_adaptive_ttl(
@@ -136,13 +191,21 @@ def calibrate_adaptive_ttl(
 ) -> tuple[int, str, float, float]:
     """Two-sided per-model empirical TTL calibration (5m / 8m / 15m / 30m / 60m ladder).
 
-    Warm cache hits raise the lower bound; pure idle cold busts tighten the upper bound.
+    Warm cache hits raise the lower bound; pure idle cold busts (>=300s and >max_warm) tighten
+    the upper bound. Contradictory/sub-5m cold misses (from prefix mutations or restarts) are ignored.
     Returns `(effective_ttl_sec, ttl_source, combined_max_warm, combined_min_cold)`.
     """
     prev_warm = float((stored or {}).get("max_warm_gap_sec") or 0.0)
-    prev_cold = float((stored or {}).get("min_cold_gap_sec") or 0.0)
+    prev_cold_raw = float((stored or {}).get("min_cold_gap_sec") or 0.0)
     max_warm = max([prev_warm] + [float(g) for g in observed_warm_gaps]) if (observed_warm_gaps or prev_warm > 0) else 0.0
-    cold_vals = ([prev_cold] if prev_cold > 0 else []) + [float(g) for g in observed_cold_gaps if g >= 120.0]
+
+    # A true KV-cache TTL expiry is NEVER < 300s (5m minimum tier) and NEVER <= observed max_warm!
+    min_valid_cold = max(300.0, max_warm * 1.05) if max_warm > 0 else 300.0
+    cold_vals = [
+        float(g)
+        for g in ([prev_cold_raw] if prev_cold_raw >= min_valid_cold else []) + [float(x) for x in observed_cold_gaps]
+        if g >= min_valid_cold
+    ]
     min_cold = min(cold_vals) if cold_vals else 0.0
 
     eff = max(300, int(base_ttl_sec))
@@ -153,7 +216,7 @@ def calibrate_adaptive_ttl(
         eff = promoted if promoted is not None else min(7200, int(round(max_warm * 1.08)))
         source = "empirical_learned"
 
-    if min_cold > 0 and min_cold < eff * 0.92 and (max_warm == 0.0 or min_cold > max_warm):
+    if min_cold > 0 and min_cold < eff * 0.92 and (max_warm == 0.0 or min_cold > max_warm * 1.05):
         floor_safe = max(300.0, max_warm * 1.05) if max_warm > 0 else 300.0
         tightened = max(floor_safe, min_cold * 0.88)
         snapped = [t for t in TTL_TIERS_SEC if floor_safe <= t <= min_cold * 0.92]
@@ -161,9 +224,11 @@ def calibrate_adaptive_ttl(
         source = "empirical_tightened"
     elif stored and int(stored.get("warm_samples") or 0) + int(stored.get("cold_samples") or 0) > 0:
         stored_ttl = int(stored.get("learned_ttl_sec") or eff)
+        # Never inherit a previously poisoned stored_ttl that contradicts base_ttl without valid cold proof
         if stored_ttl != base_ttl_sec and source == "model_default":
-            eff = max(300, min(7200, stored_ttl))
-            source = "empirical_learned"
+            if stored_ttl > base_ttl_sec or min_cold >= min_valid_cold:
+                eff = max(300, min(7200, stored_ttl))
+                source = "empirical_learned"
 
     return eff, source, max_warm, min_cold
 
@@ -254,15 +319,8 @@ OUTLINE_PATTERNS: list[re.Pattern[str]] = [
 ]
 
 
-from core.fast_tools import (  # noqa: E402
-    apply_edits_fast,
-    batch_search_fast,
-    quick_outline_batch,
-    quick_outline_file,
-    read_slices_fast,
-    run_checks_fast,
-)
 from core.smart_compressor import (  # noqa: E402
+    build_pagerank_repo_map,
     compress_code_skeleton,
     compress_semantic_cli,
     content_sha256,
@@ -272,7 +330,47 @@ from core.smart_compressor import (  # noqa: E402
 
 
 def extract_code_outline(file_path: str | Path, max_lines: int = 65) -> dict[str, Any]:
-    return quick_outline_file(file_path, max_lines=max_lines)
+    return compress_code_skeleton(file_path, max_lines=max_lines)
+
+
+def _build_read_guard_skeleton(file_path: str | Path, max_chars: int = 2400) -> tuple[str, int]:
+    """Build a compact 18-language signatures-only skeleton via `agy_outliners` for Read Guard.
+
+    Falls back gracefully to `extract_code_outline` for diffs, plain-text logs, or symbol-less files.
+    Returns `(preview_text, total_lines)`.
+    """
+    p = Path(file_path)
+    try:
+        from core.agy_outliners import (
+            build_skeleton_section,
+            extract_symbols_from_lines,
+            pack_outline_to_budget,
+            pack_skeleton_to_budget,
+        )
+        from core.agy_utils import read_text_file
+
+        read_res = read_text_file(p)
+        content = str(read_res.get("content") or "") if isinstance(read_res, dict) else str(read_res)
+        if content.startswith("\ufeff"):
+            content = content[1:]
+        lines = content.replace("\r\n", "\n").split("\n")
+        total_lines = len(lines)
+        symbols = extract_symbols_from_lines(p, lines)
+        if symbols:
+            sec = build_skeleton_section(p.name, p, lines, symbols)
+            if sec.get("kind") == "skeleton":
+                packed, _ = pack_skeleton_to_budget(sec["header"], sec["blocks"], max_chars, max_chars)
+                if packed.strip():
+                    return packed, total_lines
+            elif sec.get("kind") == "outline":
+                packed, _ = pack_outline_to_budget(sec["header"], sec["symbols"], max_chars, max_chars)
+                if packed.strip():
+                    return packed, total_lines
+    except Exception:
+        pass
+    info = extract_code_outline(p, max_lines=45)
+    preview = "\n".join(info["outline"][:35]) or "(no top-level symbols detected)"
+    return preview, int(info.get("total_lines") or 0)
 
 
 # ------------------------------------------------------------------
@@ -292,23 +390,45 @@ ERROR_ANCHOR_RE = re.compile(
 )
 
 SAFE_FILTERABLE_CMD_RE = re.compile(
-    r"^\s*(?:pytest|python\s+-m\s+(?:unittest|pytest)|npm\s+(?:test|run\s+test|run\s+build)|"
-    r"pnpm\s+test|yarn\s+test|cargo\s+(?:test|check|build)|go\s+test|"
-    r"git\s+(?:diff|log|status|show)|tsc\b|ruff\b|flake8\b|eslint\b)",
+    r"^\s*(?:@'|@\"|\$)?.*?\b(?:"
+    r"pytest|python3?\s+(?:-[a-zA-Z]|\S+\.py)|node\s+(?:-[a-zA-Z]|\S+\.[mc]?js)|"
+    r"npm\s+(?:test|run\s+(?:test|build|lint|typecheck|check)|ls|list|outdated|audit)|"
+    r"pnpm\s+(?:test|build|lint|ls|list)|yarn\s+(?:test|build|lint|list)|"
+    r"vitest|jest|cargo\s+(?:test|check|build|clippy)|go\s+(?:test|build|vet)|"
+    r"dotnet\s+(?:test|build)|mvn\s+(?:test|compile|package)|gradle\w*\s+(?:test|build|check)|"
+    r"git\s+(?:diff|log|status|show|blame|grep)|"
+    r"tsc\b|ruff\b|flake8\b|eslint\b|mypy\b|pylint\b|make\b|cmake\b|"
+    r"rg\b|grep\b|findstr\b|Select-String\b|Get-ChildItem\b|Get-Content\b|"
+    r"docker\s+(?:logs|ps|inspect|images)|kubectl\s+(?:get|describe|logs)|"
+    r"pip\s+(?:list|freeze|check)|gh\s+(?:pr|issue|run)\s+(?:list|view|diff|checks)"
+    r")",
+    re.I | re.S,
+)
+BLOCKED_CLI_FILTER_RE = re.compile(
+    r"(?:cli_filter\.py|\bbili\.(?:py|cmd)\b|\b(?:vim|nvim|nano|less|more|top|htop|ssh|scp|sftp|telnet|watch|tmux|screen)\b|"
+    r"\btail\s+-f\b|\b(?:npm|pnpm|yarn)\s+(?:start|run\s+dev|dev)\b|\b(?:vite|next\s+dev|uvicorn|gunicorn|flask\s+run|streamlit\s+run)\b|"
+    r"\bhttp\.server\b|\bStart-Process\b|\bRead-Host\b|\bnohup\b|\bPause\b|\bsudo\b|"
+    r"\bdocker\s+(?:exec|run)\s+[^\n]*-[a-z]*i[a-z]*t|\bpython3?\s+-i\b)",
     re.I,
 )
-UNSAFE_SHELL_META_RE = re.compile(r"[|><`$;!%\n\r]|\$\(|\bsudo\b")
 
 
 def is_safe_filterable_command(cmd: str) -> bool:
-    """Only wrap single-command foreground checks free of pipes/redirects/shell metacharacters."""
-    if not cmd or len(cmd) > 420:
+    """Decide whether a foreground command is safe to wrap with Base64-encoded `cli_filter.py`.
+
+    Supports PowerShell pipelines (`|`), compound commands (`;`), `$vars`, quotes, and multi-line
+    scripts via Base64 `-EncodedCommand` execution while strictly skipping interactive, daemon,
+    watcher, and self-recursive commands.
+    """
+    stripped = (cmd or "").strip()
+    if not stripped or len(stripped) > 3200:
         return False
-    if UNSAFE_SHELL_META_RE.search(cmd):
+    if BLOCKED_CLI_FILTER_RE.search(stripped):
         return False
-    if "&&" in cmd:
+    # Skip bare interactive REPL invocations (`python`, `node`) with no script/flag
+    if re.fullmatch(r"(?:python3?|py|node)", stripped, re.I):
         return False
-    return bool(SAFE_FILTERABLE_CMD_RE.match(cmd))
+    return bool(SAFE_FILTERABLE_CMD_RE.search(stripped))
 
 
 def smart_crush_json(raw_text: str, max_bytes: int = MAX_INLINE_UTF8_BYTES) -> tuple[str, bool]:
@@ -373,18 +493,20 @@ def analyze_kv_cache_and_loops(
     model_name: str | None,
     now_ts: float | None = None,
     stored_ttl: dict[str, Any] | None = None,
+    stored_ttl_map: dict[str, dict[str, Any]] | None = None,
+    orchestrator_target: str = "planner",
 ) -> dict[str, Any]:
-    """Compute real KV-Cache warmth, per-model adaptive TTL countdown, 15-turn trend, bust causes, & loop watch."""
+    """Compute real KV-Cache warmth, per-model adaptive TTL countdown, Orchestrator multi-model
+    detection (e.g. Planner 4n + Executor 4h), 15-turn trend, bust causes, & loop watch."""
     now = now_ts if now_ts is not None else time.time()
-    prof = resolve_model_cache_profile(model_name)
-    base_ttl_sec = int(prof["ttl_sec"])
-    target_model_key = normalize_model_ttl_key(model_name)
+    ttl_map: dict[str, dict[str, Any]] = dict(stored_ttl_map or {})
+    req_key = normalize_model_ttl_key(model_name)
+    if stored_ttl and req_key != "auto" and req_key not in ttl_map:
+        ttl_map[req_key] = stored_ttl
 
     turns: list[dict[str, Any]] = []
-    last_model_ts: float | None = None
-    observed_warm_gaps: list[float] = []
-    observed_cold_gaps: list[float] = []
     bust_reasons: list[dict[str, Any]] = []
+    per_model: dict[str, dict[str, Any]] = {}
 
     comp_buckets = {
         "file_reads": 0,
@@ -403,14 +525,22 @@ def analyze_kv_cache_and_loops(
     recent_failures: list[str] = []
     edit_touch_counts: dict[str, int] = {}
 
+    def _mark_boundary_on_all_models() -> None:
+        for st in per_model.values():
+            st["had_boundary_since_last"] = True
+
     for s in steps:
         stype = str(s.get("type") or "")
         content = str(s.get("content") or "")
         est = max(4, int(len(content) / 3.6))
 
         if stype == "CHECKPOINT":
-            # Compaction resets active window composition; its own token count is pre-compact.
+            # Compaction resets active window composition and epoch model counters
             saw_compact = True
+            _mark_boundary_on_all_models()
+            for st in per_model.values():
+                st["turns_in_epoch"] = 0
+                st["max_prompt_in_epoch"] = 0
             comp_buckets = {
                 "file_reads": 0,
                 "terminal": 0,
@@ -420,8 +550,19 @@ def analyze_kv_cache_and_loops(
             }
             continue
 
-        if stype == "USER_INPUT" and "/compact" in content:
-            saw_compact = True
+        if stype == "USER_INPUT":
+            if "/compact" in content:
+                saw_compact = True
+                _mark_boundary_on_all_models()
+            if "<USER_SETTINGS_CHANGE>" in content:
+                _mark_boundary_on_all_models()
+
+        if stype == "SYSTEM_MESSAGE":
+            if any(
+                marker in content
+                for marker in ("server restart", "<acp-session", "<acp-memory-rehydration", "SessionStart")
+            ):
+                _mark_boundary_on_all_models()
 
         tcs = s.get("tool_calls") or []
         if isinstance(tcs, list):
@@ -464,37 +605,66 @@ def analyze_kv_cache_and_loops(
         comp_buckets["model_output"] += max(out_tok, est)
         ts = _parse_iso_epoch(s.get("created_at"))
         cur_model = str(s.get("model") or model_name or "")
+        cur_key = normalize_model_ttl_key(cur_model)
+        cur_prof = resolve_model_cache_profile(cur_model)
+        cur_role, cur_rank = classify_model_role(cur_model)
         hit_ratio = round(cache_tok / max(1, total_in), 4)
 
-        same_model_family = (
-            not prev_model
-            or normalize_model_ttl_key(prev_model) == normalize_model_ttl_key(cur_model)
-        )
-        matches_target_model = (
-            target_model_key == "auto"
-            or normalize_model_ttl_key(cur_model) == target_model_key
-        )
+        mst = per_model.get(cur_key)
+        if mst is None:
+            mst = {
+                "model_key": cur_key,
+                "last_model_raw": cur_model,
+                "profile": cur_prof,
+                "role": cur_role,
+                "rank": cur_rank,
+                "prev_ts": None,
+                "last_ts": None,
+                "prev_prompt_tok": 0,
+                "last_prompt_tok": 0,
+                "last_hit_ratio": 0.0,
+                "turns_total": 0,
+                "turns_in_epoch": 0,
+                "max_prompt_in_epoch": 0,
+                "total_cached": 0,
+                "observed_warm_gaps": [],
+                "observed_cold_gaps": [],
+                "had_boundary_since_last": False,
+            }
+            per_model[cur_key] = mst
 
-        if ts is not None and prev_ts is not None:
-            gap = ts - prev_ts
-            if hit_ratio >= 0.70 and same_model_family and matches_target_model and 10 <= gap <= 7200:
-                observed_warm_gaps.append(gap)
+        mst["last_model_raw"] = cur_model
+        # Measure gap against THIS SAME model family's own previous call (even across Orchestrator handoffs!)
+        same_family_gap = (ts - mst["prev_ts"]) if (ts is not None and mst["prev_ts"] is not None) else None
+        if same_family_gap is not None and hit_ratio >= 0.70 and 10 <= same_family_gap <= 7200:
+            mst["observed_warm_gaps"].append(same_family_gap)
 
-        # Bust attribution if previous prompt had >= 8K tokens and hit ratio plunged < 35%
+        # True cold-expiry observation for THIS model family:
+        # Must be >=300s idle, true cold wipe (<12% hit), and free of restarts/compaction/settings mutations!
+        if (
+            mst["prev_prompt_tok"] >= 8000
+            and hit_ratio < 0.12
+            and not mst["had_boundary_since_last"]
+            and not saw_compact
+            and same_family_gap is not None
+            and 300 <= same_family_gap <= 7200
+        ):
+            mst["observed_cold_gaps"].append(same_family_gap)
+
+        # Bust attribution for UI diagnostics
+        prev_key = normalize_model_ttl_key(prev_model) if prev_model else ""
         if prev_prompt_tok >= 8000 and hit_ratio < 0.35:
             gap_s = (ts - prev_ts) if (ts and prev_ts) else 0
             if saw_compact:
                 cause = "slash_compact"
                 label = "/compact 压缩重置前缀"
                 saw_compact = False
-            elif prev_model and cur_model and prev_model != cur_model:
+            elif prev_key and cur_key and prev_key != cur_key:
                 cause = "model_switch"
                 label = f"模型切换 ({prev_model} → {cur_model})"
-            elif gap_s >= min(base_ttl_sec, 180):
+            elif gap_s >= 300 and hit_ratio < 0.12 and not mst["had_boundary_since_last"]:
                 cause = "ttl_expired"
                 label = f"空闲超过缓存 TTL ({int(gap_s)}s)"
-                if same_model_family and matches_target_model and 120 <= gap_s <= 7200:
-                    observed_cold_gaps.append(gap_s)
             else:
                 cause = "prefix_mutation"
                 label = "工具/系统前缀变动导致重预填"
@@ -504,12 +674,30 @@ def analyze_kv_cache_and_loops(
                     "cause": cause,
                     "label": label,
                     "hit_percent": f"{hit_ratio * 100:.1f}%",
+                    "prev_key": prev_key,
+                    "cur_key": cur_key,
                 }
             )
+        elif saw_compact:
+            saw_compact = False
+
+        mst["prev_prompt_tok"] = total_in
+        mst["last_prompt_tok"] = total_in
+        mst["last_hit_ratio"] = hit_ratio
+        mst["turns_total"] += 1
+        mst["turns_in_epoch"] += 1
+        mst["max_prompt_in_epoch"] = max(mst["max_prompt_in_epoch"], total_in)
+        mst["total_cached"] += cache_tok
+        mst["had_boundary_since_last"] = False
+        if ts is not None:
+            mst["prev_ts"] = ts
+            mst["last_ts"] = ts
 
         turns.append(
             {
                 "step_index": s.get("step_index"),
+                "model": cur_model,
+                "model_key": cur_key,
                 "input_tokens": in_tok,
                 "cache_read_tokens": cache_tok,
                 "total_prompt_tokens": total_in,
@@ -521,42 +709,198 @@ def analyze_kv_cache_and_loops(
         prev_model = cur_model
         if ts is not None:
             prev_ts = ts
-            last_model_ts = ts
 
-    # Two-sided per-model adaptive TTL calibration (5m / 8m / 15m / 30m / 60m + cross-session learning)
-    effective_ttl_sec, ttl_source, combined_max_warm, combined_min_cold = calibrate_adaptive_ttl(
-        base_ttl_sec, observed_warm_gaps, observed_cold_gaps, stored=stored_ttl
-    )
-    cooling_window_sec = max(75, min(240, int(effective_ttl_sec * 0.08)))
-
-    if last_model_ts is not None and prev_prompt_tok >= 2000:
-        elapsed = max(0.0, now - last_model_ts)
-        rem_sec = max(0, int(round(effective_ttl_sec - elapsed)))
-        if rem_sec <= 0:
-            warmth = "COLD"
-        elif rem_sec <= cooling_window_sec:
-            warmth = "COOLING"
-        elif turns and turns[-1]["hit_ratio"] >= 0.75:
-            warmth = "HOT"
+    # Calibrate EVERY observed model family independently so 4n (60m) and 4h (5m) NEVER cross-contaminate!
+    def _eval_model_state(mk: str, mst: dict[str, Any]) -> dict[str, Any]:
+        prof_m = mst["profile"]
+        base_m = int(prof_m["ttl_sec"])
+        st_row = ttl_map.get(mk)
+        eff_ttl, ttl_src, max_w, min_c = calibrate_adaptive_ttl(
+            base_m, mst["observed_warm_gaps"], mst["observed_cold_gaps"], stored=st_row
+        )
+        cool_win = max(75, min(240, int(eff_ttl * 0.08)))
+        if mst["last_ts"] is not None and mst["last_prompt_tok"] >= 2000:
+            el = max(0.0, now - mst["last_ts"])
+            rem = max(0, int(round(eff_ttl - el)))
+            if rem <= 0:
+                wm = "COLD"
+            elif rem <= cool_win:
+                wm = "COOLING"
+            elif mst["last_hit_ratio"] >= 0.75:
+                wm = "HOT"
+            else:
+                wm = "WARM"
         else:
-            warmth = "WARM"
+            rem = 0
+            wm = "COLD"
+        mm_i, ss_i = divmod(rem, 60)
+        e_min = round(eff_ttl / 60.0, 1)
+        return {
+            "model_key": mk,
+            "model_raw": mst["last_model_raw"],
+            "role": mst["role"],
+            "rank": mst["rank"],
+            "profile": prof_m,
+            "base_ttl_sec": base_m,
+            "effective_ttl_sec": eff_ttl,
+            "effective_ttl_label": f"{int(e_min)} 分钟" if e_min.is_integer() else f"{e_min:.1f} 分钟",
+            "ttl_source": ttl_src,
+            "observed_warm_count": len(mst["observed_warm_gaps"]),
+            "observed_cold_count": len(mst["observed_cold_gaps"]),
+            "max_warm_gap_sec": round(max_w, 1),
+            "min_cold_gap_sec": round(min_c, 1),
+            "ttl_remaining_sec": rem,
+            "ttl_display": f"{mm_i:02d}:{ss_i:02d}" if rem > 0 else "已冷却",
+            "warmth": wm,
+            "last_ts": mst["last_ts"],
+            "last_prompt_tok": mst["last_prompt_tok"],
+            "turns_in_epoch": mst["turns_in_epoch"],
+            "turns_total": mst["turns_total"],
+            "max_prompt_in_epoch": mst["max_prompt_in_epoch"],
+            "total_cached": mst["total_cached"],
+        }
+
+    evaluated_models: dict[str, dict[str, Any]] = {
+        mk: _eval_model_state(mk, mst) for mk, mst in per_model.items() if mk != "auto"
+    }
+
+    # Detect Orchestrator / multi-model mode (Planner e.g. 4n + Executor e.g. 4h in the active epoch)
+    epoch_models = [ev for ev in evaluated_models.values() if ev["turns_in_epoch"] > 0]
+    if not epoch_models:
+        epoch_models = list(evaluated_models.values())
+    planners = [ev for ev in epoch_models if ev["role"] == "planner"]
+    executors = [ev for ev in epoch_models if ev["role"] == "executor"]
+    is_orchestrator = bool(
+        (len(epoch_models) >= 2 and planners and executors)
+        or "orchestrator" in (model_name or "").lower()
+    )
+
+    planner_ev: dict[str, Any] | None = None
+    executor_ev: dict[str, Any] | None = None
+    if is_orchestrator and epoch_models:
+        planners_sorted = sorted(
+            planners or epoch_models,
+            key=lambda ev: (ev["rank"], ev["effective_ttl_sec"], ev["max_prompt_in_epoch"]),
+            reverse=True,
+        )
+        planner_ev = planners_sorted[0]
+        others = [ev for ev in epoch_models if ev["model_key"] != planner_ev["model_key"]]
+        if others:
+            executors_sorted = sorted(others, key=lambda ev: (ev["rank"], ev["effective_ttl_sec"]))
+            executor_ev = executors_sorted[0]
+        # Filter out benign Orchestrator planner <-> executor handoff "model_switch" noise from bust_events
+        orch_pair = {planner_ev["model_key"], executor_ev["model_key"]} if executor_ev else {planner_ev["model_key"]}
+        bust_reasons = [
+            b for b in bust_reasons
+            if not (b.get("cause") == "model_switch" and {b.get("prev_key"), b.get("cur_key")} <= orch_pair)
+        ]
+
+    # Select Primary KV-Cache & Auto-Keepalive Target:
+    # In Orchestrator mode (e.g. 4n planner + 4h executor), default to `planner` (4n, 60m)
+    # so keepalive does NOT fire every 4m according to the short-TTL 4h executor!
+    primary_ev: dict[str, Any] | None = None
+    ka_target_mode = orchestrator_target if orchestrator_target in ("planner", "shortest") else "planner"
+    if is_orchestrator and planner_ev is not None:
+        if ka_target_mode == "shortest":
+            live_cands = [ev for ev in epoch_models if ev["warmth"] != "COLD"] or epoch_models
+            primary_ev = min(live_cands, key=lambda ev: (ev["effective_ttl_sec"], ev["ttl_remaining_sec"]))
+        else:
+            primary_ev = planner_ev
+    elif req_key in evaluated_models:
+        primary_ev = evaluated_models[req_key]
+    elif evaluated_models:
+        # Pick the most recent active model in the epoch
+        primary_ev = max(epoch_models, key=lambda ev: (ev["last_ts"] or 0.0, ev["turns_in_epoch"]))
+
+    if primary_ev is not None:
+        prof = primary_ev["profile"]
+        target_model_key = primary_ev["model_key"]
+        base_ttl_sec = primary_ev["base_ttl_sec"]
+        effective_ttl_sec = primary_ev["effective_ttl_sec"]
+        eff_ttl_label = primary_ev["effective_ttl_label"]
+        ttl_source = primary_ev["ttl_source"]
+        observed_warm_cnt = primary_ev["observed_warm_count"]
+        observed_cold_cnt = primary_ev["observed_cold_count"]
+        combined_max_warm = primary_ev["max_warm_gap_sec"]
+        combined_min_cold = primary_ev["min_cold_gap_sec"]
+        rem_sec = primary_ev["ttl_remaining_sec"]
+        ttl_display = primary_ev["ttl_display"]
+        warmth = primary_ev["warmth"]
     else:
+        prof = resolve_model_cache_profile(model_name)
+        target_model_key = req_key
+        base_ttl_sec = int(prof["ttl_sec"])
+        effective_ttl_sec, ttl_source, combined_max_warm, combined_min_cold = calibrate_adaptive_ttl(
+            base_ttl_sec, [], [], stored=ttl_map.get(req_key)
+        )
+        e_min = round(effective_ttl_sec / 60.0, 1)
+        eff_ttl_label = f"{int(e_min)} 分钟" if e_min.is_integer() else f"{e_min:.1f} 分钟"
+        observed_warm_cnt = 0
+        observed_cold_cnt = 0
         rem_sec = 0
+        ttl_display = "已冷却"
         warmth = "COLD"
 
-    mm, ss = divmod(rem_sec, 60)
-    ttl_display = f"{mm:02d}:{ss:02d}" if rem_sec > 0 else "已冷却"
-    eff_min = round(effective_ttl_sec / 60.0, 1)
-    eff_ttl_label = f"{int(eff_min)} 分钟" if eff_min.is_integer() else f"{eff_min:.1f} 分钟"
-
+    # Compute total USD saved summing per-model pricing cleanly
     total_cached_tokens = sum(t["cache_read_tokens"] for t in turns)
-    est_usd_saved = round(
-        (total_cached_tokens / 1_000_000.0) * float(prof["input_price_1m"]) * float(prof["discount"]),
-        4,
-    )
+    if evaluated_models:
+        est_usd_saved = round(
+            sum(
+                (ev["total_cached"] / 1_000_000.0)
+                * float(ev["profile"]["input_price_1m"])
+                * float(ev["profile"]["discount"])
+                for ev in evaluated_models.values()
+            ),
+            4,
+        )
+    else:
+        est_usd_saved = round(
+            (total_cached_tokens / 1_000_000.0) * float(prof["input_price_1m"]) * float(prof["discount"]),
+            4,
+        )
 
     hot_edit_files = [p for p, c in edit_touch_counts.items() if c >= 4]
     loop_detected = len(recent_failures) >= 3 and len(hot_edit_files) >= 1
+
+    # Strip internal keys from bust_events
+    clean_busts = [
+        {k: v for k, v in b.items() if k in ("step_index", "cause", "label", "hit_percent")}
+        for b in bust_reasons[-5:]
+    ]
+
+    per_model_summary = [
+        {
+            "model_key": ev["model_key"],
+            "model_raw": ev["model_raw"],
+            "role": ev["role"],
+            "effective_ttl_sec": ev["effective_ttl_sec"],
+            "effective_ttl_label": ev["effective_ttl_label"],
+            "ttl_source": ev["ttl_source"],
+            "ttl_remaining_sec": ev["ttl_remaining_sec"],
+            "ttl_display": ev["ttl_display"],
+            "warmth": ev["warmth"],
+            "turns_in_epoch": ev["turns_in_epoch"],
+            "observed_warm_count": ev["observed_warm_count"],
+            "observed_cold_count": ev["observed_cold_count"],
+            "max_warm_gap_sec": ev["max_warm_gap_sec"],
+            "min_cold_gap_sec": ev["min_cold_gap_sec"],
+        }
+        for ev in sorted(epoch_models, key=lambda x: (-x["rank"], -x["turns_in_epoch"]))
+    ]
+
+    orchestrator_info = {
+        "is_orchestrator": is_orchestrator,
+        "target_policy": ka_target_mode,
+        "keepalive_model_key": target_model_key,
+        "keepalive_model_raw": primary_ev["model_raw"] if primary_ev else (model_name or "auto"),
+        "planner_model_key": planner_ev["model_key"] if planner_ev else None,
+        "planner_model_raw": planner_ev["model_raw"] if planner_ev else None,
+        "planner_ttl_label": planner_ev["effective_ttl_label"] if planner_ev else None,
+        "executor_model_key": executor_ev["model_key"] if executor_ev else None,
+        "executor_model_raw": executor_ev["model_raw"] if executor_ev else None,
+        "executor_ttl_label": executor_ev["effective_ttl_label"] if executor_ev else None,
+        "per_model_ttls": per_model_summary,
+    }
 
     return {
         "profile_id": prof["id"],
@@ -565,17 +909,18 @@ def analyze_kv_cache_and_loops(
         "effective_ttl_sec": effective_ttl_sec,
         "effective_ttl_label": eff_ttl_label,
         "ttl_source": ttl_source,
-        "observed_warm_count": len(observed_warm_gaps),
-        "observed_cold_count": len(observed_cold_gaps),
+        "observed_warm_count": observed_warm_cnt,
+        "observed_cold_count": observed_cold_cnt,
         "max_warm_gap_sec": round(combined_max_warm, 1),
         "min_cold_gap_sec": round(combined_min_cold, 1),
         "ttl_remaining_sec": rem_sec,
         "ttl_display": ttl_display,
         "warmth": warmth,
+        "orchestrator": orchestrator_info,
         "total_cached_read_tokens": total_cached_tokens,
         "estimated_cache_usd_saved": est_usd_saved,
         "recent_15_turns": turns[-15:],
-        "bust_events": bust_reasons[-5:],
+        "bust_events": clean_busts,
         "composition_tokens": comp_buckets,
         "loop_watch": {
             "oscillation_detected": loop_detected,
@@ -613,6 +958,7 @@ class GuardEngine:
                     size_bytes INTEGER NOT NULL,
                     strike_count INTEGER DEFAULT 1,
                     last_read_at REAL NOT NULL,
+                    content_sha256 TEXT DEFAULT '',
                     PRIMARY KEY (conversation_id, file_path)
                 );
 
@@ -698,8 +1044,35 @@ class GuardEngine:
                     stalled_count INTEGER DEFAULT 0,
                     detail TEXT DEFAULT ''
                 );
+
+                CREATE TABLE IF NOT EXISTS edit_wal (
+                    wal_id TEXT PRIMARY KEY,
+                    conversation_id TEXT DEFAULT '',
+                    workspace_root TEXT NOT NULL,
+                    files_json TEXT NOT NULL,
+                    payload_gzip BLOB NOT NULL,
+                    rolled_back INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
+            # Safe additive column migrations for existing databases
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(watchdog_leases)").fetchall()
+            }
+            if "last_auto_compact_ts" not in existing_cols:
+                conn.execute("ALTER TABLE watchdog_leases ADD COLUMN last_auto_compact_ts REAL DEFAULT 0")
+            if "auto_compact_count" not in existing_cols:
+                conn.execute("ALTER TABLE watchdog_leases ADD COLUMN auto_compact_count INTEGER DEFAULT 0")
+
+            fr_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(file_reads)").fetchall()
+            }
+            if "content_sha256" not in fr_cols:
+                conn.execute("ALTER TABLE file_reads ADD COLUMN content_sha256 TEXT DEFAULT ''")
+
             try:
                 conn.execute(
                     """
@@ -714,6 +1087,93 @@ class GuardEngine:
             except sqlite3.OperationalError:
                 pass
 
+            self._heal_model_cache_ttl_rows(conn)
+
+    @staticmethod
+    def _heal_model_cache_ttl_rows(conn: sqlite3.Connection) -> None:
+        """Normalize legacy/split model keys (e.g. `-xhigh`, `-tiered`) and purge impossible
+        `<300s` or `min_cold <= max_warm` cold-gap poisonings from earlier versions."""
+        try:
+            rows = conn.execute("SELECT * FROM model_cache_ttl").fetchall()
+        except sqlite3.OperationalError:
+            return
+        if not rows:
+            return
+        merged: dict[str, dict[str, Any]] = {}
+        needs_rewrite = False
+        for r in rows:
+            raw_key = str(r["model_key"] or "")
+            norm_key = normalize_model_ttl_key(raw_key)
+            if norm_key == "auto":
+                needs_rewrite = True
+                continue
+            if norm_key != raw_key:
+                needs_rewrite = True
+            cur_warm = float(r["max_warm_gap_sec"] or 0.0)
+            cur_cold = float(r["min_cold_gap_sec"] or 0.0)
+            cur_w_cnt = int(r["warm_samples"] or 0)
+            cur_c_cnt = int(r["cold_samples"] or 0)
+            cur_ttl = int(r["learned_ttl_sec"] or 300)
+            updated_at = str(r["updated_at"] or "")
+            if norm_key not in merged:
+                merged[norm_key] = {
+                    "max_warm": cur_warm,
+                    "min_cold": cur_cold,
+                    "warm_samples": cur_w_cnt,
+                    "cold_samples": cur_c_cnt,
+                    "learned_ttl": cur_ttl,
+                    "updated_at": updated_at,
+                }
+            else:
+                needs_rewrite = True
+                m = merged[norm_key]
+                m["max_warm"] = max(m["max_warm"], cur_warm)
+                cands_c = [x for x in (m["min_cold"], cur_cold) if x >= 300.0]
+                m["min_cold"] = min(cands_c) if cands_c else 0.0
+                m["warm_samples"] += cur_w_cnt
+                m["cold_samples"] += cur_c_cnt
+                m["updated_at"] = max(m["updated_at"], updated_at)
+
+        for norm_key, m in merged.items():
+            base_ttl = int(resolve_model_cache_profile(norm_key)["ttl_sec"])
+            min_valid_cold = max(300.0, m["max_warm"] * 1.05) if m["max_warm"] > 0 else 300.0
+            clean_cold = m["min_cold"] if m["min_cold"] >= min_valid_cold else 0.0
+            if clean_cold != m["min_cold"]:
+                needs_rewrite = True
+            eff_ttl, _, clean_warm, final_cold = calibrate_adaptive_ttl(
+                base_ttl,
+                [m["max_warm"]] if m["max_warm"] > 0 else [],
+                [clean_cold] if clean_cold > 0 else [],
+                stored=None,
+            )
+            if eff_ttl != m["learned_ttl"]:
+                needs_rewrite = True
+            m["learned_ttl"] = eff_ttl
+            m["max_warm"] = clean_warm
+            m["min_cold"] = final_cold
+
+        if not needs_rewrite:
+            return
+        conn.execute("DELETE FROM model_cache_ttl")
+        for norm_key, m in merged.items():
+            conn.execute(
+                """
+                INSERT INTO model_cache_ttl (
+                    model_key, learned_ttl_sec, max_warm_gap_sec, min_cold_gap_sec,
+                    warm_samples, cold_samples, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    norm_key,
+                    m["learned_ttl"],
+                    m["max_warm"],
+                    m["min_cold"],
+                    m["warm_samples"],
+                    m["cold_samples"] if m["min_cold"] > 0 else 0,
+                    m["updated_at"] or datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+                ),
+            )
+
     # ------------------------------------------------------------------
     # Settings Management
     # ------------------------------------------------------------------
@@ -723,15 +1183,16 @@ class GuardEngine:
         with self.store._connect() as conn:
             rows = conn.execute("SELECT key, value_json FROM plugin_settings").fetchall()
         for r in rows:
+            key = str(r["key"])
+            if key.startswith("_"):
+                continue
             try:
-                merged[str(r["key"])] = json.loads(r["value_json"])
+                merged[key] = json.loads(r["value_json"])
             except Exception:
                 pass
         # Env overrides
         if os.environ.get("BILLION_CONTEXT_READ_PRESET"):
             merged["read_preset"] = os.environ["BILLION_CONTEXT_READ_PRESET"]
-        if os.environ.get("BILLION_CONTEXT_NO_WIDGET") == "1":
-            merged["auto_launch_widget"] = False
         return merged
 
     def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
@@ -849,15 +1310,46 @@ class GuardEngine:
         size_b = stat.st_size
         mtime_ns = stat.st_mtime_ns
         has_range = tool_args.get("StartLine") is not None or tool_args.get("EndLine") is not None or tool_args.get("ByteOffset") is not None
+        s_line = int(tool_args.get("StartLine") or 1) if has_range else 1
+        e_line = int(tool_args.get("EndLine") or (s_line + 800)) if has_range else 0
+        line_span = max(0, e_line - s_line + 1) if has_range else 0
+        range_key = f"{norm}#L{s_line}-{e_line}" if has_range else norm
 
-        # Ranged slices under 45 KB always pass immediately
-        if has_range:
-            s_line = int(tool_args.get("StartLine") or 1)
-            e_line = int(tool_args.get("EndLine") or (s_line + 800))
-            if (e_line - s_line) <= 800:
-                return {"decision": "allow"}
+        # Pressure-adaptive tightening & Extreme Auto-Compress 18-lang Skeleton Guard
+        extreme_on = bool(cfg.get("extreme_auto_compress", False))
+        adaptive_tight = extreme_on
+        adaptive_urgent = extreme_on
+        if cfg.get("auto_compress", True) and conversation_id:
+            cfg_budget = int(cfg.get("target_context_budget") or 0)
+            if 32000 <= cfg_budget <= 128000:
+                adaptive_tight = True
+            try:
+                with self.store._connect() as conn_p:
+                    s_row = conn_p.execute(
+                        "SELECT last_input_tokens, last_cache_read_tokens, physical_window FROM sessions WHERE conversation_id = ?",
+                        (conversation_id,),
+                    ).fetchone()
+                if s_row:
+                    cur_tok = int(s_row["last_input_tokens"] or 0) + int(s_row["last_cache_read_tokens"] or 0)
+                    phys_w = max(1, int(s_row["physical_window"] or 512_000))
+                    eff_w = min(phys_w, cfg_budget) if cfg_budget >= 32000 else phys_w
+                    ratio = cur_tok / max(1, eff_w)
+                    if ratio >= 0.85:
+                        adaptive_tight = True
+                        adaptive_urgent = True
+                    elif ratio >= 0.72:
+                        adaptive_tight = True
+            except Exception:
+                pass
 
-        limits = READ_PRESET_LIMITS.get(preset, READ_PRESET_LIMITS["host-45k"])
+        limits = dict(READ_PRESET_LIMITS.get(preset, READ_PRESET_LIMITS["host-45k"]))
+        if adaptive_urgent:
+            limits["code"] = min(limits["code"], 12288)
+            limits["noisy"] = min(limits["noisy"], 6144)
+        elif adaptive_tight:
+            limits["code"] = min(limits["code"], 16384)
+            limits["noisy"] = min(limits["noisy"], 8192)
+
         ext = p.suffix.lower()
         if ext in (".patch", ".diff"):
             limit_b = limits["patch"]
@@ -867,58 +1359,204 @@ class GuardEngine:
             limit_b = limits["code"]
 
         now_ts = time.time()
+        # Content fingerprint defends against same-length rewrites that restore old mtime_ns
+        content_sha256 = ""
+        if size_b <= 2 * 1024 * 1024:
+            try:
+                content_sha256 = hashlib.sha256(p.read_bytes()).hexdigest()[:24]
+            except OSError:
+                content_sha256 = ""
+
+        def _is_unchanged_row(row: Any) -> bool:
+            if not row:
+                return False
+            if int(row["mtime_ns"]) != mtime_ns or int(row["size_bytes"]) != size_b:
+                return False
+            prev_hash = ""
+            try:
+                prev_hash = str(row["content_sha256"] or "")
+            except (KeyError, IndexError):
+                prev_hash = ""
+            if prev_hash and content_sha256 and prev_hash != content_sha256:
+                return False
+            return True
+
         pending_saving: tuple[str, int, str] | None = None
         decision_out: dict[str, Any] = {"decision": "allow"}
 
+        # Ranged slice handling: dedup identical unchanged slices + pressure-adaptive/extreme guard on huge blind slices
+        if has_range:
+            with self.store._connect() as conn:
+                prev_r = conn.execute(
+                    "SELECT mtime_ns, size_bytes, strike_count, last_read_at, content_sha256 FROM file_reads WHERE conversation_id = ? AND file_path = ?",
+                    (conversation_id, range_key),
+                ).fetchone()
+
+                # 1) Under extreme or tight 100K/high-pressure mode, intercept huge blind slices on 1st strike with 18-lang skeleton
+                ranged_size_cap = 12288 if extreme_on else 20480
+                ranged_span_cap = 240 if extreme_on else 350
+                if adaptive_tight and size_b > ranged_size_cap and line_span > ranged_span_cap:
+                    if _is_unchanged_row(prev_r) and int(prev_r["strike_count"]) >= 1:
+                        conn.execute(
+                            "UPDATE file_reads SET strike_count = strike_count + 1, last_read_at = ?, content_sha256 = ? WHERE conversation_id = ? AND file_path = ?",
+                            (now_ts, content_sha256, conversation_id, range_key),
+                        )
+                        return {"decision": "allow"}
+                    conn.execute(
+                        """
+                        INSERT INTO file_reads (conversation_id, file_path, mtime_ns, size_bytes, strike_count, last_read_at, content_sha256)
+                        VALUES (?, ?, ?, ?, 1, ?, ?)
+                        ON CONFLICT(conversation_id, file_path) DO UPDATE SET
+                            mtime_ns = excluded.mtime_ns, size_bytes = excluded.size_bytes, strike_count = 1,
+                            last_read_at = excluded.last_read_at, content_sha256 = excluded.content_sha256
+                        """,
+                        (conversation_id, range_key, mtime_ns, size_b, now_ts, content_sha256),
+                    )
+                    outline_preview, total_lines = _build_read_guard_skeleton(p, max_chars=2400)
+                    est_slice_b = min(size_b, line_span * 48)
+                    saved_b = max(0, est_slice_b - len(outline_preview.encode("utf-8")))
+                    pending_saving = ("read_outline_guard", saved_b, range_key)
+                    mode_tag = "Extreme Skeleton Guard" if extreme_on else "Adaptive Auto-Compress Guard"
+                    decision_out = {
+                        "decision": "deny",
+                        "reason": (
+                            f"[Billion-Context {mode_tag}] Extreme/high-pressure budget active: "
+                            f"`{p.name}` slice L{s_line}-L{e_line} ({line_span}/{total_lines} lines) is oversized. "
+                            f"Pick a tighter range or call `read_slices(symbols=...)` using this 18-language skeleton "
+                            f"(or re-call once to force):\n{outline_preview}"
+                        ),
+                    }
+                # 2) Deduplicate identical unchanged large ranged reads (>=120 lines or >=6KB file) within 10 min
+                elif (
+                    cfg.get("dedup_reads", True)
+                    and line_span >= 120
+                    and size_b >= 6144
+                    and _is_unchanged_row(prev_r)
+                    and (now_ts - float(prev_r["last_read_at"])) < 600
+                    and int(prev_r["strike_count"]) == 1
+                ):
+                    conn.execute(
+                        "UPDATE file_reads SET strike_count = 2, last_read_at = ?, content_sha256 = ? WHERE conversation_id = ? AND file_path = ?",
+                        (now_ts, content_sha256, conversation_id, range_key),
+                    )
+                    est_slice_b = min(size_b, line_span * 48)
+                    pending_saving = ("duplicate_read_dedup", est_slice_b, range_key)
+                    decision_out = {
+                        "decision": "deny",
+                        "reason": (
+                            f"[Billion-Context Duplicate-Read Guard] `{p.name}` lines {s_line}..{e_line} have NOT changed on disk "
+                            "since your earlier read in this session. Reuse the lines already in context (or retry once to force re-read)."
+                        ),
+                    }
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO file_reads (conversation_id, file_path, mtime_ns, size_bytes, strike_count, last_read_at, content_sha256)
+                        VALUES (?, ?, ?, ?, 1, ?, ?)
+                        ON CONFLICT(conversation_id, file_path) DO UPDATE SET
+                            mtime_ns = excluded.mtime_ns, size_bytes = excluded.size_bytes, strike_count = 1,
+                            last_read_at = excluded.last_read_at, content_sha256 = excluded.content_sha256
+                        """,
+                        (conversation_id, range_key, mtime_ns, size_b, now_ts, content_sha256),
+                    )
+            if pending_saving is not None:
+                self.record_saving(conversation_id, *pending_saving)
+            return decision_out
+
         with self.store._connect() as conn:
             prev = conn.execute(
-                "SELECT mtime_ns, size_bytes, strike_count, last_read_at FROM file_reads WHERE conversation_id = ? AND file_path = ?",
+                "SELECT mtime_ns, size_bytes, strike_count, last_read_at, content_sha256 FROM file_reads WHERE conversation_id = ? AND file_path = ?",
                 (conversation_id, norm),
             ).fetchone()
 
-            # Oversized unranged blind read -> 1st strike returns compact symbol outline! 2nd strike passes through!
+            # Sliding-window burst read check (prevents rapid multi-file reads from flooding context)
+            burst_hit = False
+            burst_cnt = 0
+            burst_bytes = 0
+            if not has_range and (extreme_on or adaptive_tight) and size_b >= 6144 and ext not in (".patch", ".diff"):
+                if not (_is_unchanged_row(prev) and int(prev["strike_count"]) >= 1):
+                    brow = conn.execute(
+                        """
+                        SELECT COUNT(DISTINCT file_path) AS cnt, COALESCE(SUM(size_bytes), 0) AS total_b
+                        FROM file_reads
+                        WHERE conversation_id = ? AND last_read_at >= ? AND size_bytes >= 6144 AND file_path != ?
+                        """,
+                        (conversation_id, now_ts - 120.0, norm),
+                    ).fetchone()
+                    if brow:
+                        burst_cnt = int(brow["cnt"] or 0)
+                        burst_bytes = int(brow["total_b"] or 0)
+                        if extreme_on and (burst_cnt >= 3 or burst_bytes >= 32768):
+                            burst_hit = True
+                        elif (not extreme_on) and size_b >= 8192 and burst_cnt >= 4 and burst_bytes >= 49152:
+                            burst_hit = True
+
+            # Oversized unranged blind read -> 1st strike returns 18-language compact skeleton! 2nd strike passes through!
             if not has_range and size_b > limit_b:
-                if prev and int(prev["mtime_ns"]) == mtime_ns and int(prev["strike_count"]) >= 1:
+                if _is_unchanged_row(prev) and int(prev["strike_count"]) >= 1:
                     conn.execute(
-                        "UPDATE file_reads SET strike_count = strike_count + 1, last_read_at = ? WHERE conversation_id = ? AND file_path = ?",
-                        (now_ts, conversation_id, norm),
+                        "UPDATE file_reads SET strike_count = strike_count + 1, last_read_at = ?, content_sha256 = ? WHERE conversation_id = ? AND file_path = ?",
+                        (now_ts, content_sha256, conversation_id, norm),
                     )
                     return {"decision": "allow"}
 
                 conn.execute(
                     """
-                    INSERT INTO file_reads (conversation_id, file_path, mtime_ns, size_bytes, strike_count, last_read_at)
-                    VALUES (?, ?, ?, ?, 1, ?)
+                    INSERT INTO file_reads (conversation_id, file_path, mtime_ns, size_bytes, strike_count, last_read_at, content_sha256)
+                    VALUES (?, ?, ?, ?, 1, ?, ?)
                     ON CONFLICT(conversation_id, file_path) DO UPDATE SET
-                        mtime_ns = excluded.mtime_ns, size_bytes = excluded.size_bytes, strike_count = 1, last_read_at = excluded.last_read_at
+                        mtime_ns = excluded.mtime_ns, size_bytes = excluded.size_bytes, strike_count = 1,
+                        last_read_at = excluded.last_read_at, content_sha256 = excluded.content_sha256
                     """,
-                    (conversation_id, norm, mtime_ns, size_b, now_ts),
+                    (conversation_id, norm, mtime_ns, size_b, now_ts, content_sha256),
                 )
-                outline_info = extract_code_outline(p, max_lines=45)
-                outline_preview = "\n".join(outline_info["outline"][:35]) or "(no top-level symbols detected)"
+                outline_preview, total_lines = _build_read_guard_skeleton(p, max_chars=2400)
                 saved_b = max(0, size_b - len(outline_preview.encode("utf-8")))
                 pending_saving = ("read_outline_guard", saved_b, norm)
+                guard_lbl = "extreme-12k" if extreme_on else preset
                 decision_out = {
                     "decision": "deny",
                     "reason": (
-                        f"[Billion-Context Read Quota Guard ({preset})] `{p.name}` is {size_b:,} bytes "
-                        f"({outline_info['total_lines']} lines, above {limit_b:,}B limit). "
-                        f"Read targeted `StartLine`..`EndLine` slices using this outline (or call `read_slices`), "
-                        f"or re-call `read_file` once more if full read is strictly required:\n{outline_preview}"
+                        f"[Billion-Context Read Quota Guard ({guard_lbl})] `{p.name}` is {size_b:,} bytes "
+                        f"({total_lines} lines, above {limit_b:,}B limit). "
+                        f"Read targeted `StartLine`..`EndLine` slices or call `read_slices(symbols=...)` / `quick_outline(mode='skeleton')` "
+                        f"using this 18-language skeleton, or re-call `read_file` once more if full read is strictly required:\n{outline_preview}"
+                    ),
+                }
+            elif burst_hit:
+                conn.execute(
+                    """
+                    INSERT INTO file_reads (conversation_id, file_path, mtime_ns, size_bytes, strike_count, last_read_at, content_sha256)
+                    VALUES (?, ?, ?, ?, 2, ?, ?)
+                    ON CONFLICT(conversation_id, file_path) DO UPDATE SET
+                        mtime_ns = excluded.mtime_ns, size_bytes = excluded.size_bytes, strike_count = 2,
+                        last_read_at = excluded.last_read_at, content_sha256 = excluded.content_sha256
+                    """,
+                    (conversation_id, norm, mtime_ns, size_b, now_ts, content_sha256),
+                )
+                outline_preview, total_lines = _build_read_guard_skeleton(p, max_chars=2200)
+                saved_b = max(0, size_b - len(outline_preview.encode("utf-8")))
+                pending_saving = ("read_burst_skeleton_guard", saved_b, norm)
+                decision_out = {
+                    "decision": "deny",
+                    "reason": (
+                        f"[Billion-Context Burst Read Guard] Rapid burst of {burst_cnt} medium/large files ({burst_bytes:,}B in 120s) detected. "
+                        f"Returning 18-language skeleton for `{p.name}` ({size_b:,}B, {total_lines} lines) — "
+                        f"prefer `quick_outline(mode='skeleton')`, `read_slices(symbols=...)`, or delegate multi-file scans to a `research` subagent "
+                        f"(or re-call `read_file` once more to force full read):\n{outline_preview}"
                     ),
                 }
             elif (
                 cfg.get("dedup_reads", True)
                 and not has_range
                 and size_b >= 6144
-                and prev
-                and int(prev["mtime_ns"]) == mtime_ns
+                and _is_unchanged_row(prev)
                 and (now_ts - float(prev["last_read_at"])) < 600
                 and int(prev["strike_count"]) == 1
             ):
                 conn.execute(
-                    "UPDATE file_reads SET strike_count = 2, last_read_at = ? WHERE conversation_id = ? AND file_path = ?",
-                    (now_ts, conversation_id, norm),
+                    "UPDATE file_reads SET strike_count = 2, last_read_at = ?, content_sha256 = ? WHERE conversation_id = ? AND file_path = ?",
+                    (now_ts, content_sha256, conversation_id, norm),
                 )
                 pending_saving = ("duplicate_read_dedup", size_b, norm)
                 decision_out = {
@@ -933,14 +1571,14 @@ class GuardEngine:
                 cfg.get("diff_read", False)
                 and not has_range
                 and size_b <= 131072
-                and (not prev or int(prev["mtime_ns"]) != mtime_ns)
+                and (not _is_unchanged_row(prev))
             ):
                 snap_row = conn.execute(
                     "SELECT mtime_ns, content_gzip FROM file_snapshots WHERE conversation_id = ? AND file_path = ?",
                     (conversation_id, norm),
                 ).fetchone()
                 diff_handled = False
-                if snap_row and int(snap_row["mtime_ns"]) != mtime_ns:
+                if snap_row:
                     try:
                         old_text = gzip.decompress(bytes(snap_row["content_gzip"])).decode("utf-8", errors="replace")
                         new_text = p.read_text(encoding="utf-8", errors="replace")
@@ -969,12 +1607,13 @@ class GuardEngine:
                                 )
                                 conn.execute(
                                     """
-                                    INSERT INTO file_reads (conversation_id, file_path, mtime_ns, size_bytes, strike_count, last_read_at)
-                                    VALUES (?, ?, ?, ?, 2, ?)
+                                    INSERT INTO file_reads (conversation_id, file_path, mtime_ns, size_bytes, strike_count, last_read_at, content_sha256)
+                                    VALUES (?, ?, ?, ?, 2, ?, ?)
                                     ON CONFLICT(conversation_id, file_path) DO UPDATE SET
-                                        mtime_ns = excluded.mtime_ns, size_bytes = excluded.size_bytes, strike_count = 2, last_read_at = excluded.last_read_at
+                                        mtime_ns = excluded.mtime_ns, size_bytes = excluded.size_bytes, strike_count = 2,
+                                        last_read_at = excluded.last_read_at, content_sha256 = excluded.content_sha256
                                     """,
-                                    (conversation_id, norm, mtime_ns, size_b, now_ts),
+                                    (conversation_id, norm, mtime_ns, size_b, now_ts, content_sha256),
                                 )
                                 saved_b = max(0, size_b - len(diff_body.encode("utf-8")))
                                 pending_saving = ("diff_read_guard", saved_b, norm)
@@ -992,12 +1631,13 @@ class GuardEngine:
                 if not diff_handled:
                     conn.execute(
                         """
-                        INSERT INTO file_reads (conversation_id, file_path, mtime_ns, size_bytes, strike_count, last_read_at)
-                        VALUES (?, ?, ?, ?, 1, ?)
+                        INSERT INTO file_reads (conversation_id, file_path, mtime_ns, size_bytes, strike_count, last_read_at, content_sha256)
+                        VALUES (?, ?, ?, ?, 1, ?, ?)
                         ON CONFLICT(conversation_id, file_path) DO UPDATE SET
-                            mtime_ns = excluded.mtime_ns, size_bytes = excluded.size_bytes, strike_count = 1, last_read_at = excluded.last_read_at
+                            mtime_ns = excluded.mtime_ns, size_bytes = excluded.size_bytes, strike_count = 1,
+                            last_read_at = excluded.last_read_at, content_sha256 = excluded.content_sha256
                         """,
-                        (conversation_id, norm, mtime_ns, size_b, now_ts),
+                        (conversation_id, norm, mtime_ns, size_b, now_ts, content_sha256),
                     )
                     if size_b <= 131072:
                         try:
@@ -1016,12 +1656,13 @@ class GuardEngine:
             else:
                 conn.execute(
                     """
-                    INSERT INTO file_reads (conversation_id, file_path, mtime_ns, size_bytes, strike_count, last_read_at)
-                    VALUES (?, ?, ?, ?, 1, ?)
+                    INSERT INTO file_reads (conversation_id, file_path, mtime_ns, size_bytes, strike_count, last_read_at, content_sha256)
+                    VALUES (?, ?, ?, ?, 1, ?, ?)
                     ON CONFLICT(conversation_id, file_path) DO UPDATE SET
-                        mtime_ns = excluded.mtime_ns, size_bytes = excluded.size_bytes, strike_count = 1, last_read_at = excluded.last_read_at
+                        mtime_ns = excluded.mtime_ns, size_bytes = excluded.size_bytes, strike_count = 1,
+                        last_read_at = excluded.last_read_at, content_sha256 = excluded.content_sha256
                     """,
-                    (conversation_id, norm, mtime_ns, size_b, now_ts),
+                    (conversation_id, norm, mtime_ns, size_b, now_ts, content_sha256),
                 )
                 if size_b <= 131072:
                     try:
@@ -1048,8 +1689,8 @@ class GuardEngine:
         norm = str(file_path).replace("\\", "/")
         with self.store._connect() as conn:
             conn.execute(
-                "DELETE FROM file_reads WHERE conversation_id = ? AND file_path = ?",
-                (conversation_id, norm),
+                "DELETE FROM file_reads WHERE conversation_id = ? AND (file_path = ? OR file_path LIKE ?)",
+                (conversation_id, norm, norm + "#L%"),
             )
 
     def check_and_record_cli_dedup(
@@ -1193,28 +1834,76 @@ class GuardEngine:
             ).fetchone()
         return dict(row) if row else None
 
+    def get_all_learned_model_ttls(self) -> dict[str, dict[str, Any]]:
+        with self.store._connect() as conn:
+            rows = conn.execute("SELECT * FROM model_cache_ttl").fetchall()
+        return {str(r["model_key"]): dict(r) for r in rows}
+
     def analyze_session_kv_cache(
         self,
         steps: list[dict[str, Any]],
         model_name: str | None,
         now_ts: float | None = None,
+        orchestrator_target: str | None = None,
     ) -> dict[str, Any]:
-        """Run per-model adaptive KV-cache analysis and persist newly observed warm/cold TTL bounds."""
+        """Run per-model adaptive KV-cache analysis (Orchestrator-aware) and persist newly
+        observed warm/cold TTL bounds independently per model family."""
+        cfg = self.get_settings()
+        target_policy = orchestrator_target or str(cfg.get("keepalive_orchestrator_target") or "planner")
+        ttl_map = self.get_all_learned_model_ttls()
         mkey = normalize_model_ttl_key(model_name)
-        stored = self.get_learned_model_ttl(model_name)
-        kv = analyze_kv_cache_and_loops(steps, model_name, now_ts=now_ts, stored_ttl=stored)
-        if mkey != "auto" and (kv.get("observed_warm_count", 0) > 0 or kv.get("observed_cold_count", 0) > 0):
-            new_warm = float(kv.get("max_warm_gap_sec") or 0.0)
-            new_cold = float(kv.get("min_cold_gap_sec") or 0.0)
-            new_ttl = int(kv.get("effective_ttl_sec") or 300)
-            prev_ttl = int(stored["learned_ttl_sec"]) if stored else 0
-            prev_warm = float(stored["max_warm_gap_sec"]) if stored else 0.0
-            prev_cold = float(stored["min_cold_gap_sec"]) if stored else 0.0
-            if not stored or new_ttl != prev_ttl or new_warm > prev_warm + 5.0 or (new_cold > 0 and (prev_cold == 0 or new_cold < prev_cold - 5.0)):
-                now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-                w_cnt = max(int(stored["warm_samples"]) if stored else 0, int(kv.get("observed_warm_count") or 0))
-                c_cnt = max(int(stored["cold_samples"]) if stored else 0, int(kv.get("observed_cold_count") or 0))
-                with self.store._connect() as conn:
+        stored = ttl_map.get(mkey)
+        kv = analyze_kv_cache_and_loops(
+            steps,
+            model_name,
+            now_ts=now_ts,
+            stored_ttl=stored,
+            stored_ttl_map=ttl_map,
+            orchestrator_target=target_policy,
+        )
+
+        # Persist learned TTL bounds independently for EVERY model family observed in this transcript
+        per_model_list = (kv.get("orchestrator") or {}).get("per_model_ttls") or []
+        to_persist: list[dict[str, Any]] = []
+        if per_model_list:
+            to_persist = per_model_list
+        elif mkey != "auto":
+            to_persist = [
+                {
+                    "model_key": mkey,
+                    "effective_ttl_sec": kv.get("effective_ttl_sec"),
+                    "max_warm_gap_sec": kv.get("max_warm_gap_sec"),
+                    "min_cold_gap_sec": kv.get("min_cold_gap_sec"),
+                    "observed_warm_count": kv.get("observed_warm_count"),
+                    "observed_cold_count": kv.get("observed_cold_count"),
+                }
+            ]
+
+        now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        with self.store._connect() as conn:
+            for item in to_persist:
+                mk = str(item.get("model_key") or "")
+                if not mk or mk == "auto":
+                    continue
+                obs_w = int(item.get("observed_warm_count") or 0)
+                obs_c = int(item.get("observed_cold_count") or 0)
+                if obs_w <= 0 and obs_c <= 0:
+                    continue
+                prev = ttl_map.get(mk)
+                new_warm = float(item.get("max_warm_gap_sec") or 0.0)
+                new_cold = float(item.get("min_cold_gap_sec") or 0.0)
+                new_ttl = int(item.get("effective_ttl_sec") or 300)
+                prev_ttl = int(prev["learned_ttl_sec"]) if prev else 0
+                prev_warm = float(prev["max_warm_gap_sec"]) if prev else 0.0
+                prev_cold = float(prev["min_cold_gap_sec"]) if prev else 0.0
+                if (
+                    not prev
+                    or new_ttl != prev_ttl
+                    or new_warm > prev_warm + 5.0
+                    or (new_cold > 0 and (prev_cold == 0 or new_cold < prev_cold - 5.0))
+                ):
+                    w_cnt = max(int(prev["warm_samples"]) if prev else 0, obs_w)
+                    c_cnt = max(int(prev["cold_samples"]) if prev else 0, obs_c) if new_cold > 0 else 0
                     conn.execute(
                         """
                         INSERT INTO model_cache_ttl (
@@ -1229,7 +1918,7 @@ class GuardEngine:
                             cold_samples = excluded.cold_samples,
                             updated_at = excluded.updated_at
                         """,
-                        (mkey, new_ttl, new_warm, new_cold, w_cnt, c_cnt, now_iso),
+                        (mk, new_ttl, new_warm, new_cold, w_cnt, c_cnt, now_iso),
                     )
         return kv
 
@@ -1297,12 +1986,24 @@ class GuardEngine:
             )
         return items
 
-    def tick_auto_keepalive(self, conversation_id: str | None = None, send_fn: Any = None) -> dict[str, Any]:
-        """Evaluate idle sessions and fire a lightweight `OK` keepalive ping shortly before cache expiry."""
+    def tick_auto_keepalive(
+        self,
+        conversation_id: str | None = None,
+        send_fn: Any = None,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate idle interactive sessions and fire a lightweight `OK` keepalive ping shortly
+        before cache expiry.
+
+        Orchestrator-aware: in multi-model sessions (e.g. Planner 4n 60m + Executor 4h 5m), follows
+        `keepalive_orchestrator_target` (default `planner` -> 4n 60m) instead of firing every 4m on 4h.
+        Strictly skips headless subagent transcripts (no `USER_INPUT` steps).
+        """
         cfg = self.get_settings()
         global_mode = str(cfg.get("keepalive_mode") or "off")
         max_pings = max(1, min(10, int(cfg.get("keepalive_max_pings") or 1)))
-        now = time.time()
+        orch_target = str(cfg.get("keepalive_orchestrator_target") or "planner")
+        now = float(now_ts if now_ts is not None else time.time())
 
         sessions = self.list_watchdog_sessions(now_ts=now)
         pinged: list[str] = []
@@ -1318,12 +2019,31 @@ class GuardEngine:
             if ws_sess["keepalive_count"] >= max_pings:
                 continue
 
+            # Anti-double-ping 120s cooldown
+            with self.store._connect() as conn:
+                lrow = conn.execute(
+                    "SELECT last_keepalive_ts FROM watchdog_leases WHERE conversation_id = ?",
+                    (cid,),
+                ).fetchone()
+            last_ka_ts = float(lrow["last_keepalive_ts"] or 0.0) if lrow else 0.0
+            if last_ka_ts > 0 and (now - last_ka_ts) < 120.0:
+                continue
+
             # Determine trigger interval from transcript KV state
             sess_row = self.store.resolve_session(cid)
-            if not sess_row or (sess_row.get("parent_conversation_id") and "subagent" in str(ws_sess.get("detail", ""))):
+            if not sess_row:
                 continue
             steps = self.store.read_transcript_steps(sess_row.get("transcript_path"), prefer_full=False)
-            kv = self.analyze_session_kv_cache(steps, sess_row.get("model_name"), now_ts=now)
+            # Never ping finished/headless subagent sessions (zero USER_INPUT steps)!
+            if is_subagent_transcript(steps):
+                continue
+
+            kv = self.analyze_session_kv_cache(
+                steps,
+                sess_row.get("model_name"),
+                now_ts=now,
+                orchestrator_target=orch_target,
+            )
             eff_tokens = max(
                 [int(ws_sess["tokens_used"])]
                 + [int(t["total_prompt_tokens"]) for t in kv.get("recent_15_turns", [])]
@@ -1357,6 +2077,210 @@ class GuardEngine:
                     )
                 pinged.append(cid)
         return {"evaluated": len(sessions), "pinged": pinged}
+
+    def tick_auto_compact(
+        self,
+        now_ts: float | None = None,
+        send_fn: Any = None,
+        dispatch_fn: Any = None,
+    ) -> dict[str, Any]:
+        """Automatic background LSM folding, pre-compact checkpoint sealing, & optional idle real `/compact` dispatch.
+
+        For every interactive IDLE session (skipping subagents and never interrupting active LLM/tool runs):
+          1. If `auto_compress` is enabled and unfolded episodes exist, runs zero-LLM T1->T2->T3 sweep.
+          2. If `auto_compact` (or `auto_compact_dispatch` / `extreme_auto_compress`) is enabled and active prompt
+             tokens exceed `auto_compact_threshold_pct` of the effective budget and cooldown (>= 600s) has elapsed,
+             seals all LSM blocks (including prior epochs) + guarantees a fresh 7-section `acp_handoff.md` checkpoint.
+          3. If `auto_compact_dispatch` or `extreme_auto_compress` is enabled, strictly verifies:
+             - ZERO interactive sessions are currently `LLM_INFLIGHT` or `TOOL_RUNNING` (never interrupts active work)
+             - Target is the SINGLE most recently active interactive non-subagent tab (`20s <= age_sec <= 900s`)
+             - Per-session 600s anti-loop dispatch cooldown has elapsed
+             - Foreground OS window is Antigravity (enforced inside `dispatch_composer_compact`)
+             Then dispatches real `/compact` via Antigravity's composer so the physical context window actually shrinks
+             and `PreInvocation` automatically rehydrates the lossless LSM memory + Pins on the next turn!
+        """
+        now = float(now_ts if now_ts is not None else time.time())
+        cfg = self.get_settings()
+        auto_compress_on = bool(cfg.get("auto_compress", True))
+        auto_compact_on = bool(cfg.get("auto_compact", True))
+        dispatch_compact_on = bool(cfg.get("auto_compact_dispatch", False) or cfg.get("extreme_auto_compress", False))
+        if not auto_compress_on and not auto_compact_on and not dispatch_compact_on:
+            return {"evaluated": 0, "folded": [], "compacted": [], "dispatched_compact": []}
+
+        thresh_pct = max(55, min(95, int(cfg.get("auto_compact_threshold_pct") or 82)))
+        cfg_budget = int(cfg.get("target_context_budget") or 0)
+        sessions = self.list_watchdog_sessions(now_ts=now)
+        folded: list[str] = []
+        compacted: list[str] = []
+        dispatched_compact: list[str] = []
+
+        # Pre-pass: identify interactive non-subagent sessions, active busy state, and single newest tab
+        any_interactive_busy = False
+        most_recent_interactive_cid: str | None = None
+        interactive_cids: set[str] = set()
+        for ws_sess in sessions:
+            cid = ws_sess["conversation_id"]
+            sess_row = self.store.resolve_session(cid)
+            if not sess_row:
+                continue
+            steps = self.store.read_transcript_steps(sess_row.get("transcript_path"), prefer_full=False)
+            if is_subagent_transcript(steps):
+                continue
+            interactive_cids.add(cid)
+            if most_recent_interactive_cid is None:
+                most_recent_interactive_cid = cid
+            if ws_sess.get("raw_phase") in ("LLM_INFLIGHT", "TOOL_RUNNING") and int(ws_sess.get("age_sec") or 0) < 180:
+                any_interactive_busy = True
+
+        # Load persisted auto-dispatch cooldown map `{cid: last_dispatch_ts}`
+        dispatch_state: dict[str, float] = {}
+        try:
+            with self.store._connect() as conn:
+                drow = conn.execute(
+                    "SELECT value_json FROM plugin_settings WHERE key = '_auto_dispatch_state'"
+                ).fetchone()
+            if drow and drow["value_json"]:
+                raw_ds = json.loads(drow["value_json"])
+                if isinstance(raw_ds, dict):
+                    dispatch_state = {str(k): float(v) for k, v in raw_ds.items() if isinstance(v, (int, float))}
+        except Exception:
+            dispatch_state = {}
+
+        for ws_sess in sessions:
+            cid = ws_sess["conversation_id"]
+            if cid not in interactive_cids:
+                continue
+            if ws_sess["phase"] != "IDLE" or ws_sess["age_sec"] < 15:
+                continue
+
+            status = self.store.get_status(cid, detail="compact")
+            if status.get("status") == "NO_SESSION":
+                continue
+            tel = status.get("telemetry", {})
+            lsm = status.get("lsm_memory", {})
+            phys_tokens = int(tel.get("physical_prompt_tokens") or 0)
+            phys_win = max(1, int(tel.get("physical_window_tokens") or 512_000))
+            eff_cap = min(phys_win, cfg_budget) if cfg_budget >= 32000 else phys_win
+            occ_pct = (phys_tokens / max(1, eff_cap)) * 100.0
+            unfolded_tok = int(lsm.get("unfolded_compressible_tokens") or 0)
+
+            # 1) Background zero-LLM T1->T2->T3 folding when unfolded episodes accumulate
+            if auto_compress_on and unfolded_tok >= 4000:
+                try:
+                    sw = self.store.auto_compress_sweep(
+                        cid,
+                        max_folds=4,
+                        create_checkpoint=False,
+                        include_prior_epochs=True,
+                        reason="watchdog_auto_fold",
+                    )
+                    if sw.get("status") == "COMPRESSED":
+                        folded.append(cid)
+                except Exception:
+                    pass
+
+            # 2) Threshold-based silent pre-compact LSM & handoff checkpoint sealing (10-min anti-loop cooldown)
+            if (not auto_compact_on and not dispatch_compact_on) or phys_tokens < 16000 or occ_pct < float(thresh_pct):
+                continue
+
+            with self.store._connect() as conn:
+                lease_row = conn.execute(
+                    "SELECT last_auto_compact_ts FROM watchdog_leases WHERE conversation_id = ?",
+                    (cid,),
+                ).fetchone()
+            last_compact_ts = float(lease_row["last_auto_compact_ts"] or 0.0) if lease_row else 0.0
+            sealed_now = False
+            if (now - last_compact_ts) >= 600.0:
+                try:
+                    sw_seal = self.store.auto_compress_sweep(
+                        cid,
+                        max_folds=6,
+                        create_checkpoint=True,
+                        include_prior_epochs=True,
+                        reason="auto_compact_pre_seal",
+                    )
+                    if not sw_seal.get("checkpoint_id"):
+                        self.store.create_checkpoint(cid, reason="auto_compact_pre_seal", write_artifact=True)
+                    if callable(send_fn):
+                        send_fn(cid, "sealed")
+                    with self.store._connect() as conn:
+                        conn.execute(
+                            "UPDATE watchdog_leases SET last_auto_compact_ts = ?, auto_compact_count = auto_compact_count + 1 WHERE conversation_id = ?",
+                            (now, cid),
+                        )
+                    self.record_saving(cid, "auto_compact_seal", max(2000, int(unfolded_tok * 3)), f"auto pre-compact seal at {occ_pct:.1f}%")
+                    compacted.append(cid)
+                    sealed_now = True
+                except Exception:
+                    pass
+
+            # 3) Closed-loop idle over-threshold real `/compact` dispatch (strict active-tab + foreground safety gates)
+            last_dispatch_ts = float(dispatch_state.get(cid, 0.0))
+            if (
+                dispatch_compact_on
+                and not dispatched_compact
+                and not any_interactive_busy
+                and cid == most_recent_interactive_cid
+                and 20 <= int(ws_sess["age_sec"]) <= 900
+                and (now - last_dispatch_ts) >= 600.0
+            ):
+                try:
+                    if not sealed_now and not self.store.get_latest_checkpoint(conversation_id=cid):
+                        self.store.create_checkpoint(cid, reason="auto_compact_dispatch", write_artifact=True)
+                    if callable(dispatch_fn):
+                        dres = dispatch_fn("/compact")
+                    else:
+                        from core.composer_dispatch import dispatch_composer_compact
+
+                        dres = dispatch_composer_compact("/compact")
+                    if isinstance(dres, dict) and dres.get("dispatched"):
+                        dispatch_state[cid] = now
+                        # Keep only the 20 most recent entries to bound state size
+                        trimmed_ds = dict(sorted(dispatch_state.items(), key=lambda kv: kv[1], reverse=True)[:20])
+                        iso_now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+                        with self.store._connect() as conn:
+                            conn.execute(
+                                """
+                                INSERT INTO plugin_settings (key, value_json, updated_at)
+                                VALUES ('_auto_dispatch_state', ?, ?)
+                                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                                """,
+                                (json.dumps(trimmed_ds, ensure_ascii=False), iso_now),
+                            )
+                        self.record_saving(
+                            cid,
+                            "auto_compact_dispatch",
+                            max(4000, int(phys_tokens * 2)),
+                            f"auto real /compact dispatched at {occ_pct:.1f}%",
+                        )
+                        dispatched_compact.append(cid)
+                except Exception:
+                    pass
+
+        return {
+            "evaluated": len(sessions),
+            "folded": folded,
+            "compacted": compacted,
+            "dispatched_compact": dispatched_compact,
+        }
+
+    @classmethod
+    def _send_agentapi_message(cls, conversation_id: str, text: str) -> bool:
+        cmd_prefix = cls.resolve_agentapi_executable()
+        if not cmd_prefix:
+            return False
+        try:
+            creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            res = subprocess.run(
+                [*cmd_prefix, "send-message", conversation_id, text],
+                capture_output=True,
+                timeout=8,
+                check=False,
+                creationflags=creationflags,
+            )
+            return res.returncode == 0
+        except Exception:
+            return False
 
     @staticmethod
     def resolve_agentapi_executable() -> list[str] | None:
@@ -1439,6 +2363,7 @@ class GuardEngine:
             "watchdog_active": sidecar_active,
             "last_beat_age_sec": last_beat_age,
             "worker_id": str(row["worker_id"]) if row else None,
+            "detail": str(row["detail"] or "") if row else "",
         }
 
     def audit_prefix_and_skills(self, workspace_dir: str | None = None) -> dict[str, Any]:
@@ -1603,90 +2528,341 @@ class GuardEngine:
         }
 
     # ------------------------------------------------------------------
-    # Fast Batch Suite (`batch_search`, `quick_outline`, `read_slices`, `apply_edits`, `run_checks`)
+    # Fast Batch Suite (`batch_search`, `read_slices`, `run_checks`, `apply_edits`)
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _fuzzy_score_path(query: str, rel_path: str) -> float:
+        """Score a relative file path against a fuzzy query (higher is better; 0 = no match)."""
+        q = query.strip().lower()
+        if not q:
+            return 0.0
+        p = rel_path.lower()
+        name = Path(rel_path).name.lower()
+
+        # Token-based multi-word fuzzy match (e.g. "smart comp" -> "smart_compressor.py")
+        tokens = [tok for tok in re.split(r"[\s/\\_\-.]+", q) if tok]
+        if len(tokens) > 1:
+            if all(tok in p for tok in tokens):
+                name_hits = sum(1 for tok in tokens if tok in name)
+                return 80.0 + name_hits * 12.0 - len(p) * 0.08
+            return 0.0
+
+        # Direct substring match gets highest priority
+        if q == name:
+            return 150.0
+        if q in name:
+            bonus = 20.0 if name.startswith(q) else 0.0
+            return 115.0 + bonus - len(name) * 0.15
+        if q in p:
+            return 85.0 - len(p) * 0.08
+
+        # Ordered character subsequence match with boundary & consecutive run bonuses
+        qi = 0
+        score = 0.0
+        consec = 0
+        target = name if len(q) <= len(name) else p
+        for idx, ch in enumerate(target):
+            if qi < len(q) and ch == q[qi]:
+                qi += 1
+                consec += 1
+                boundary = idx == 0 or target[idx - 1] in "/\\_-. "
+                score += 6.0 + consec * 2.5 + (8.0 if boundary else 0.0)
+            else:
+                consec = 0
+        if qi == len(q):
+            return max(1.0, score - len(target) * 0.08)
+
+        # Fallback: subsequence against full relative path
+        if target is name:
+            qi = 0
+            score = 0.0
+            consec = 0
+            for idx, ch in enumerate(p):
+                if qi < len(q) and ch == q[qi]:
+                    qi += 1
+                    consec += 1
+                    boundary = idx == 0 or p[idx - 1] in "/\\_-. "
+                    score += 4.5 + consec * 2.0 + (6.0 if boundary else 0.0)
+                else:
+                    consec = 0
+            if qi == len(q):
+                return max(1.0, score - len(p) * 0.10)
+        return 0.0
+
+    @staticmethod
+    def _run_readonly_git_query(pattern: str, root: Path, max_hits: int) -> dict[str, Any]:
+        """Execute a strictly read-only git subcommand (`status`, `log`, `diff`, `branch`, `show`)."""
+        import shlex
+
+        allowed_sub = {"status", "log", "diff", "branch", "show", "rev-parse"}
+        blocked_flags = {"--exec", "--upload-pack", "--receive-pack", "-c", "--output", "--ext-diff"}
+        raw = pattern.strip()
+        if raw.lower().startswith("git "):
+            raw = raw[4:].strip()
+        try:
+            tokens = shlex.split(raw) if raw else ["status", "-sb"]
+        except ValueError as exc:
+            return {"pattern": pattern, "type": "git", "error": f"Invalid git query syntax: {exc}"}
+        if not tokens:
+            tokens = ["status", "-sb"]
+        sub = tokens[0].lower()
+        if sub not in allowed_sub:
+            return {
+                "pattern": pattern,
+                "type": "git",
+                "error": f"Blocked non-read-only git subcommand `{sub}` (allowed: {', '.join(sorted(allowed_sub))}).",
+            }
+        if any(tok in blocked_flags or tok.startswith(("--output=", "--exec=")) for tok in tokens[1:]):
+            return {"pattern": pattern, "type": "git", "error": "Blocked unsafe git flag."}
+
+        git_exe = shutil.which("git")
+        if not git_exe:
+            return {"pattern": pattern, "type": "git", "error": "git binary not found in PATH."}
+        try:
+            creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            proc = subprocess.run(
+                [git_exe, "-c", "core.hooksPath=_disabled_", *tokens],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=6,
+                check=False,
+                creationflags=creationflags,
+            )
+            combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+            compressed, _ = compress_semantic_cli(f"git {' '.join(tokens)}", combined, proc.returncode, max_bytes=2600)
+            lines = [ln for ln in redact_secrets(compressed).splitlines() if ln.strip()][: max(10, max_hits)]
+            return {"pattern": pattern, "type": "git", "exit_code": proc.returncode, "matches": lines}
+        except subprocess.TimeoutExpired:
+            return {"pattern": pattern, "type": "git", "error": "git query timed out (6s)."}
+        except Exception as exc:
+            return {"pattern": pattern, "type": "git", "error": str(exc)}
 
     def batch_search(
         self,
-        queries: list[dict[str, Any]],
+        queries: Any,
         cwd: str | None = None,
         conversation_id: str | None = None,
-        max_chars: int = MAX_INLINE_UTF8_BYTES,
+        max_chars: int = 8_500,
     ) -> dict[str, Any]:
-        """Run up to 20 concurrent text/regex/glob/fuzzy/read-only-git queries (rg-first, <=8.8KB)."""
-        res = batch_search_fast(
+        """Run up to 20 concurrent text/regex/symbol/related/glob/fuzzy/git queries (agy-fast v0.3.5 + FTS5 vault)."""
+        from core.agy_fast import run_batch_search
+
+        protect_secrets = bool(self.get_settings().get("protect_secrets", True))
+        out = run_batch_search(
             queries=queries,
             cwd=cwd,
             max_chars=max_chars,
-            redact_fn=redact_secrets,
+            redactor=redact_secrets,
+            secret_checker=(is_sensitive_file if protect_secrets else None),
         )
-        capped = res["formatted"]
-        scanned = int(res.get("scanned_bytes") or 0)
-        if conversation_id and scanned > len(capped.encode("utf-8")):
-            self.record_saving(conversation_id, "batch_search", min(scanned, 65536), f"{res['query_count']} queries")
-        return {"formatted": capped, "query_count": res["query_count"]}
+        if out.get("is_error"):
+            return {"formatted": out["text"], "text": out["text"], "query_count": 0, "is_error": True}
 
-    def quick_outline(
-        self,
-        paths: list[str],
-        cwd: str | None = None,
-        conversation_id: str | None = None,
-        max_chars: int = MAX_INLINE_UTF8_BYTES,
-    ) -> str:
-        """Extract multi-language symbol/section outlines for up to 40 files in one turn (<=8.8KB)."""
-        protect = bool(self.get_settings().get("protect_secrets", True))
-        capped, saved = quick_outline_batch(
-            paths=paths,
-            cwd=cwd,
-            max_chars=max_chars,
-            protect_secrets=protect,
-            is_sensitive_fn=is_sensitive_file,
-            redact_fn=redact_secrets,
-        )
-        if conversation_id and saved > 0:
-            self.record_saving(conversation_id, "quick_outline", saved, f"{len(paths or [])} files")
-        return capped
+        capped = out["formatted"]
+        if out.get("truncated"):
+            try:
+                v_res = self.ctx_index(
+                    text=out.get("raw_json") or capped,
+                    label=f"batch_search:{out['query_count']}q",
+                    conversation_id=conversation_id,
+                )
+                v_note = f" [vault:`{v_res['source_id']}`]"
+                if len((capped + v_note).encode("utf-8")) <= MAX_INLINE_UTF8_BYTES:
+                    capped += v_note
+            except Exception:
+                pass
+        raw_scanned = int(out.get("raw_scanned_bytes") or 0)
+        if conversation_id and raw_scanned > len(capped.encode("utf-8")):
+            self.record_saving(conversation_id, "batch_search", min(raw_scanned, 65536), f"{out['query_count']} queries")
+        return {
+            "formatted": capped,
+            "text": out["text"],
+            "results": out["results"],
+            "query_count": out["query_count"],
+            "spill": out.get("spill"),
+            "is_error": False,
+        }
 
-    def read_slices(
+    @staticmethod
+    def _diagnose_target_mismatch(content: str, target: str) -> str:
+        """Give actionable indentation / whitespace mismatch diagnostics when a hunk target is not found."""
+        t_lines = [ln for ln in target.splitlines() if ln.strip()]
+        if not t_lines:
+            return "target is empty or whitespace-only"
+        first_stripped = t_lines[0].strip()
+        c_lines = content.splitlines()
+        near_hits: list[int] = []
+        for idx, cl in enumerate(c_lines, 1):
+            if cl.strip() == first_stripped:
+                near_hits.append(idx)
+                if len(near_hits) >= 3:
+                    break
+        if near_hits:
+            ln0 = c_lines[near_hits[0] - 1]
+            t0 = t_lines[0]
+            file_uses_tabs = ln0.startswith("\t")
+            target_uses_tabs = t0.startswith("\t")
+            if file_uses_tabs != target_uses_tabs:
+                kind = "tab-vs-space indentation mismatch"
+            else:
+                kind = "leading whitespace or trailing-context mismatch"
+            return f"exact target not found; likely {kind} near line {near_hits[0]} (stripped first line matched at lines {near_hits})"
+        return "exact target not found in file"
+
+    def _record_edit_wal(
         self,
-        outlines: list[str] | None = None,
-        slices: list[dict[str, Any]] | None = None,
-        line_ranges: list[str] | None = None,
-        cwd: str | None = None,
-        conversation_id: str | None = None,
-        max_chars: int = MAX_INLINE_UTF8_BYTES,
+        conversation_id: str,
+        workspace_root: str,
+        planned_writes: list[dict[str, Any]],
     ) -> str:
-        """Batch-extract multi-language outlines and/or 1-based line slices in one turn (<=8.8KB)."""
-        protect = bool(self.get_settings().get("protect_secrets", True))
-        capped, saved = read_slices_fast(
-            outlines=outlines,
-            slices=slices,
-            line_ranges=line_ranges,
-            cwd=cwd,
-            max_chars=max_chars,
-            protect_secrets=protect,
-            is_sensitive_fn=is_sensitive_file,
-            redact_fn=redact_secrets,
-        )
-        if conversation_id and saved > 0:
-            self.record_saving(conversation_id, "read_slices", saved, "batched outlines/slices")
-        return capped
+        """Persist exact pre-edit bytes in local SQLite WAL so any apply_edits batch can be undone atomically."""
+        import base64
+
+        now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        wal_id = f"wal_{int(time.time() * 1000) % 10_000_000:07d}_{os.getpid() % 1000:03d}"
+        entries = [
+            {
+                "path": str(item["path"]).replace("\\", "/"),
+                "rel": item["rel"],
+                "existed": bool(item.get("existed", True)),
+                "orig_mode": int(item["orig_mode"]),
+                "orig_b64": base64.b64encode(item["orig_bytes"]).decode("ascii"),
+            }
+            for item in planned_writes
+        ]
+        payload_gz = gzip.compress(json.dumps(entries, separators=(",", ":")).encode("utf-8"))
+        files_meta = json.dumps([item["rel"] for item in planned_writes], ensure_ascii=False)
+        with self.store._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO edit_wal (wal_id, conversation_id, workspace_root, files_json, payload_gzip, rolled_back, created_at)
+                VALUES (?, ?, ?, ?, ?, 0, ?)
+                """,
+                (wal_id, conversation_id or "", workspace_root, files_meta, payload_gz, now_iso),
+            )
+            # Retain latest 25 WAL checkpoints to keep SQLite compact
+            conn.execute(
+                """
+                DELETE FROM edit_wal WHERE wal_id NOT IN (
+                    SELECT wal_id FROM edit_wal ORDER BY created_at DESC LIMIT 25
+                )
+                """
+            )
+        return wal_id
+
+    def rollback_apply_edits(
+        self,
+        wal_id: str | None = None,
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically restore all files from a prior apply_edits WAL snapshot (agy-hyper WAL undo)."""
+        import base64
+
+        with self.store._connect() as conn:
+            if wal_id:
+                row = conn.execute("SELECT * FROM edit_wal WHERE wal_id = ?", (wal_id.strip(),)).fetchone()
+            elif conversation_id:
+                row = conn.execute(
+                    "SELECT * FROM edit_wal WHERE conversation_id = ? AND rolled_back = 0 ORDER BY created_at DESC LIMIT 1",
+                    (conversation_id,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM edit_wal WHERE rolled_back = 0 ORDER BY created_at DESC LIMIT 1"
+                ).fetchone()
+
+        if not row:
+            return {"ok": False, "error": f"No active WAL entry found{f' for `{wal_id}`' if wal_id else ''}."}
+        if int(row["rolled_back"] or 0):
+            return {"ok": False, "error": f"WAL `{row['wal_id']}` was already rolled back."}
+
+        entries = json.loads(gzip.decompress(bytes(row["payload_gzip"])).decode("utf-8"))
+        restored: list[str] = []
+        for ent in entries:
+            fp = Path(ent["path"])
+            if not ent.get("existed", True):
+                if fp.exists():
+                    try:
+                        fp.unlink()
+                    except OSError:
+                        pass
+            else:
+                orig_bytes = base64.b64decode(ent["orig_b64"].encode("ascii"))
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = fp.with_name(f".{fp.name}.bili_undo_{os.getpid()}")
+                try:
+                    tmp_path.write_bytes(orig_bytes)
+                    try:
+                        os.chmod(tmp_path, int(ent.get("orig_mode", 0o644)))
+                    except Exception:
+                        pass
+                    os.replace(str(tmp_path), str(fp))
+                finally:
+                    if tmp_path.exists():
+                        try:
+                            tmp_path.unlink()
+                        except Exception:
+                            pass
+            cid_eff = conversation_id or str(row["conversation_id"] or "")
+            if cid_eff:
+                self.invalidate_file_read(cid_eff, ent["path"])
+            restored.append(ent.get("rel") or fp.name)
+
+        with self.store._connect() as conn:
+            conn.execute("UPDATE edit_wal SET rolled_back = 1 WHERE wal_id = ?", (row["wal_id"],))
+
+        return {
+            "ok": True,
+            "wal_id": str(row["wal_id"]),
+            "files_restored": len(restored),
+            "files": restored,
+        }
 
     def apply_edits(
         self,
-        edits: list[dict[str, Any]] | str,
+        edits: Any = None,
         cwd: str | None = None,
-        conversation_id: str | None = None,
         dry_run: bool = False,
         best_effort: bool = False,
         diff: bool = False,
-        verify: str | dict[str, Any] | None = None,
-        verify_timeout_sec: int = 45,
+        verify: str | None = None,
+        verify_timeout_sec: int = 60,
         max_verify_chars: int = 4000,
+        conversation_id: str | None = None,
+        rollback_id: str | None = None,
     ) -> dict[str, Any]:
-        """Atomically (or best-effort) apply up to 50 file edits + optional inline verify, synced with ACP caches."""
-        protect = bool(self.get_settings().get("protect_secrets", True))
-        res = apply_edits_fast(
+        """Full agy-fast v0.3.5 apply_edits fused with Billion-Context WAL rollback, Secret Guard & Watchdog."""
+        if rollback_id:
+            return self.rollback_apply_edits(wal_id=rollback_id, conversation_id=conversation_id)
+
+        from core.agy_fast import run_apply_edits
+
+        cfg = self.get_settings()
+        protect_secrets = bool(cfg.get("protect_secrets", True))
+
+        def _commit_wal(ws_root: str, planned: list[dict[str, Any]]) -> str:
+            return self._record_edit_wal(conversation_id or "", ws_root, planned)
+
+        def _on_written(fp: Path) -> None:
+            if conversation_id:
+                norm_abs = str(fp).replace("\\", "/")
+                self.invalidate_file_read(conversation_id, norm_abs)
+                self.update_lease(conversation_id, phase="LLM_INFLIGHT", detail="apply_edits", modified_file=norm_abs)
+
+        def _on_verify(passed: bool, rc: int) -> None:
+            if conversation_id:
+                self.update_lease(
+                    conversation_id,
+                    phase="LLM_INFLIGHT",
+                    detail="apply_edits:verify",
+                    last_test_status="PASS" if passed else f"FAIL (exit {rc})",
+                )
+
+        res = run_apply_edits(
             edits=edits,
             cwd=cwd,
             dry_run=dry_run,
@@ -1695,65 +2871,145 @@ class GuardEngine:
             verify=verify,
             verify_timeout_sec=verify_timeout_sec,
             max_verify_chars=max_verify_chars,
-            protect_secrets=protect,
-            is_sensitive_fn=is_sensitive_file,
-            redact_fn=redact_secrets,
+            secret_checker=(is_sensitive_file if protect_secrets else None),
+            binary_checker=is_binary_media_file,
+            on_commit_wal=_commit_wal,
+            on_file_written=_on_written,
+            on_verify_done=_on_verify,
         )
-        # Keep Billion-Context read dedup cache & crash rescue ledger 100% synchronized!
-        if conversation_id and not dry_run:
-            mod_files = res.get("modified_files") or []
-            for mf in mod_files:
-                self.invalidate_file_read(conversation_id, mf)
-                self.update_lease(
-                    conversation_id,
-                    phase="LLM_INFLIGHT",
-                    detail="done:apply_edits",
-                    modified_file=mf,
-                )
-            if res.get("verify_status"):
-                self.update_lease(
-                    conversation_id,
-                    phase="LLM_INFLIGHT",
-                    detail="done:apply_edits(verify)",
-                    last_test_status=str(res["verify_status"]),
-                )
-            if len(mod_files) >= 2:
-                # Batching N file edits saves N-1 round-trip turns of overhead
-                self.record_saving(conversation_id, "apply_edits", (len(mod_files) - 1) * 1800, f"{len(mod_files)} files")
+        mod_cnt = int(res.get("files_modified") or 0)
+        if conversation_id and not dry_run and mod_cnt >= 2:
+            self.record_saving(
+                conversation_id,
+                "apply_edits",
+                (mod_cnt - 1) * 2400,
+                f"{mod_cnt} files atomic batch",
+            )
         return res
+
+    def quick_outline(
+        self,
+        paths: Any,
+        mode: str = "outline",
+        cwd: str | None = None,
+        max_chars: int = 8_500,
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Dedicated agy-fast quick_outline tool (18+ languages, outline or skeleton mode, <=40 files)."""
+        from core.agy_fast import run_quick_outline
+
+        protect_secrets = bool(self.get_settings().get("protect_secrets", True))
+        res = run_quick_outline(
+            paths=paths,
+            mode=mode,
+            cwd=cwd,
+            max_chars=max_chars,
+            secret_checker=(is_sensitive_file if protect_secrets else None),
+            redactor=redact_secrets,
+        )
+        if not res.get("is_error") and conversation_id:
+            raw_b = int(res.get("raw_bytes") or 0)
+            ret_b = len(res["text"].encode("utf-8"))
+            if raw_b > ret_b:
+                self.record_saving(conversation_id, "quick_outline", raw_b - ret_b, f"mode={mode}")
+        return res
+
+    def read_slices(
+        self,
+        outlines: Any = None,
+        slices: Any = None,
+        cwd: str | None = None,
+        conversation_id: str | None = None,
+        repo_map: bool = False,
+        max_files: int = 15,
+        focus_query: str = "",
+        symbols: Any = None,
+        line_ranges: Any = None,
+        max_chars: int = 8_500,
+    ) -> str:
+        """Full agy-fast read_slices (outlines, direct symbols, slices, lineRanges) + PageRank repo_map."""
+        from core.agy_fast import run_read_slices
+
+        base = Path(cwd or os.getcwd()).resolve()
+        protect_secrets = bool(self.get_settings().get("protect_secrets", True))
+        rmap_text: str | None = None
+        rmap_raw = 0
+        if repo_map:
+            rmap = build_pagerank_repo_map(base, max_files=max_files, focus_query=focus_query, max_bytes=MAX_INLINE_UTF8_BYTES)
+            rmap_raw = int(rmap.get("raw_bytes_represented") or 0)
+            rmap_text = rmap["formatted"]
+
+        res = run_read_slices(
+            outlines=outlines,
+            symbols=symbols,
+            slices=slices,
+            line_ranges=line_ranges,
+            cwd=str(base),
+            max_chars=max_chars,
+            outline_mode="outline",
+            uppercase_outline_header=True,
+            repo_map_text=rmap_text,
+            secret_checker=(is_sensitive_file if protect_secrets else None),
+            redactor=redact_secrets,
+        )
+        text = res["text"]
+        if res.get("truncated") and res.get("untruncated"):
+            try:
+                v_res = self.ctx_index(
+                    text=res["untruncated"],
+                    label="read_slices:overflow",
+                    conversation_id=conversation_id,
+                )
+                v_note = f"\n... [Truncated; full output archived in FTS5 vault `{v_res['source_id']}` — query via search_context(scope='vault')]"
+                if len((text + v_note).encode("utf-8")) <= MAX_INLINE_UTF8_BYTES:
+                    text += v_note
+                else:
+                    text = truncate_utf8_safe(text, max_bytes=MAX_INLINE_UTF8_BYTES, suffix=v_note)
+            except Exception:
+                pass
+        raw_total = int(res.get("raw_bytes") or 0) + rmap_raw
+        ret_bytes = len(text.encode("utf-8"))
+        if conversation_id and raw_total > ret_bytes:
+            self.record_saving(conversation_id, "read_slices", raw_total - ret_bytes, "batched outlines/symbols/slices/repo_map")
+        return text
 
     def run_checks(
         self,
-        commands: list[dict[str, Any] | str],
+        commands: Any,
         cwd: str | None = None,
         conversation_id: str | None = None,
         concurrency: int = 4,
-        timeout_sec: int = 30,
+        timeout_sec: int = 60,
         output_mode: str = "compact",
-        max_chars: int = MAX_INLINE_UTF8_BYTES,
+        fail_fast: bool = False,
+        max_chars: int = 8_000,
     ) -> str:
-        """Run up to 12 short verification commands concurrently with Head-Tail folding & 150s call budget."""
+        """Full agy-fast v0.3.5 concurrent run_checks (<=12 cmds, failFast, CI=1, error hydration, spill)."""
+        from core.agy_fast import run_checks_fast
+
         res = run_checks_fast(
             commands=commands,
             cwd=cwd,
             concurrency=concurrency,
             timeout_sec=timeout_sec,
             output_mode=output_mode,
+            fail_fast=fail_fast,
             max_chars=max_chars,
-            redact_fn=redact_secrets,
+            redactor=redact_secrets,
         )
-        if conversation_id:
-            failing = int(res.get("failing") or 0)
-            total = int(res.get("total") or 0)
+        if not res.get("is_error") and conversation_id:
+            all_pass = bool(res.get("all_passed", False))
+            failed_n = int(res.get("failed_count") or 0)
+            total_n = int(res.get("total_count") or 0)
             self.update_lease(
                 conversation_id,
                 phase="LLM_INFLIGHT",
-                last_test_status="PASS" if failing == 0 else f"FAIL ({failing}/{total})",
+                last_test_status="PASS" if all_pass else f"FAIL ({failed_n}/{total_n})",
             )
             saved = int(res.get("saved_bytes") or 0)
             if saved > 0:
-                self.record_saving(conversation_id, "run_checks", saved, f"{total} checks")
-        return res["formatted"]
+                self.record_saving(conversation_id, "run_checks", saved, f"{total_n} checks")
+        return res["text"]
 
     # ------------------------------------------------------------------
     # Heading-Aware FTS5 Vault (`ctx_index`, `ctx_search`, `ctx_execute`, `ctx_purge`)

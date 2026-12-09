@@ -64,12 +64,23 @@ let watchdogBusy = false;
 function tickWatchdog() {
   if (watchdogBusy) return;
   watchdogBusy = true;
+  let settled = false;
   const child = spawn(PYTHON_EXE, [WATCHDOG_PY, '--once'], {
     stdio: 'ignore',
     windowsHide: true,
   });
-  child.on('error', () => { watchdogBusy = false; });
-  child.on('close', () => { watchdogBusy = false; });
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    watchdogBusy = false;
+  };
+  const timer = setTimeout(() => {
+    try { child.kill(); } catch (_) {}
+    finish();
+  }, 15000);
+  child.on('error', finish);
+  child.on('close', finish);
 }
 
 const app = new SidecarApp();

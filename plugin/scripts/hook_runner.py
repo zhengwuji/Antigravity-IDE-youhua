@@ -19,9 +19,9 @@ from __future__ import annotations
 import base64
 import json
 import os
-import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +30,6 @@ if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from core.acp_store import ACPStore, default_data_dir, estimate_tokens, normalize_workspace_key  # noqa: E402
-from core.fast_tools import build_workspace_snapshot  # noqa: E402
 from core.guard_engine import analyze_kv_cache_and_loops, is_safe_filterable_command  # noqa: E402
 
 
@@ -48,38 +47,55 @@ def _make_ui_only_step(markdown_text: str) -> dict[str, Any]:
     }
 
 
-def _scan_workspace_layout(ws_paths: list[str], cwd: str | None) -> dict[str, str]:
+def _detect_workspace_scripts(root: Path) -> list[str]:
+    """Detect common build/test/lint entrypoints in <5ms (pure stdlib)."""
+    detected: list[str] = []
+    pkg_json = root / "package.json"
+    if pkg_json.is_file():
+        try:
+            data = json.loads(pkg_json.read_text(encoding="utf-8", errors="ignore"))
+            scripts = data.get("scripts")
+            if isinstance(scripts, dict) and scripts:
+                keys = [k for k in ("dev", "build", "test", "lint", "typecheck", "check") if k in scripts]
+                if not keys:
+                    keys = list(scripts.keys())[:5]
+                detected.append("npm:" + ",".join(keys[:6]))
+        except Exception:
+            pass
+    if (root / "pyproject.toml").is_file() or (root / "pytest.ini").is_file():
+        detected.append("python:pytest")
+    elif (root / "tests").is_dir():
+        detected.append("python:unittest")
+    if (root / "Cargo.toml").is_file():
+        detected.append("cargo:check,test")
+    if (root / "go.mod").is_file():
+        detected.append("go:test")
+    if (root / "Makefile").is_file():
+        try:
+            mk = (root / "Makefile").read_text(encoding="utf-8", errors="ignore")[:4096]
+            targets = []
+            for ln in mk.splitlines():
+                if ":" in ln and not ln.startswith(("\t", " ", "#", ".")):
+                    t = ln.split(":", 1)[0].strip()
+                    if t and t.replace("-", "").replace("_", "").isalnum() and t not in targets:
+                        targets.append(t)
+                        if len(targets) >= 5:
+                            break
+            if targets:
+                detected.append("make:" + ",".join(targets))
+        except Exception:
+            pass
+    return detected
+
+
+def _scan_workspace_layout(ws_paths: list[str], cwd: str | None) -> str:
+    """Fast (<50ms, <=1.5KB) agy-fast v0.3.5 2-level workspace snapshot: tree, manifests, scripts, Env, & git."""
+    from core.agy_snapshot import build_workspace_snapshot
+
     target = ws_paths[0] if ws_paths else (cwd or "")
-    return build_workspace_snapshot(target, timeout_ms=250, max_bytes=1200)
-
-
-def _ensure_chatbar_widget_running(store: ACPStore, settings: dict[str, Any]) -> None:
-    if not settings.get("auto_launch_widget", True):
-        return
-    if os.environ.get("BILLION_CONTEXT_NO_WIDGET") == "1":
-        return
-    try:
-        if store.data_dir.resolve() != default_data_dir().resolve():
-            return
-        widget_script = PLUGIN_ROOT / "scripts" / "chatbar_widget.py"
-        if not widget_script.exists():
-            return
-        py_exe = Path(sys.executable)
-        pyw_exe = py_exe.with_name("pythonw.exe")
-        runner = str(pyw_exe if pyw_exe.exists() else py_exe)
-        creationflags = 0
-        if sys.platform == "win32":
-            creationflags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
-        subprocess.Popen(
-            [runner, str(widget_script), "--singleton"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-            creationflags=creationflags,
-        )
-    except Exception:
-        pass
+    if not target:
+        return ""
+    return build_workspace_snapshot(target, max_bytes=1400)
 
 
 def handle_session_start(store: ACPStore, payload: dict[str, Any]) -> dict[str, Any]:
@@ -90,8 +106,6 @@ def handle_session_start(store: ACPStore, payload: dict[str, Any]) -> dict[str, 
         return {}
 
     guard = store.get_guard()
-    settings = guard.get_settings()
-    _ensure_chatbar_widget_running(store, settings)
 
     sess = store.register_session(
         conversation_id=cid,
@@ -105,6 +119,13 @@ def handle_session_start(store: ACPStore, payload: dict[str, Any]) -> dict[str, 
     ws_key = normalize_workspace_key(ws_paths, cwd)
     guard.update_lease(cid, phase="IDLE", workspace_key=ws_key, reset_keepalive_count=True)
 
+    from core.agy_compat import format_session_start_compat_notice, resolve_host_compat, resolve_session_workspace_dir
+    from core.agy_snapshot import detect_oversized_workspace_rule_files, format_rule_limit_notice
+
+    resolved_ws = resolve_session_workspace_dir(payload, PLUGIN_ROOT)
+    eff_ws_paths = ws_paths or ([str(resolved_ws)] if resolved_ws else [])
+    eff_cwd = str(resolved_ws) if resolved_ws else cwd
+
     pins = store.list_pins(conversation_id=cid, workspace_key=ws_key)
     milestones = [
         b for b in store.get_active_blocks(cid, include_workspace_milestones=True)
@@ -112,20 +133,36 @@ def handle_session_start(store: ACPStore, payload: dict[str, Any]) -> dict[str, 
     ]
     latest_cp = store.get_latest_checkpoint(workspace_key=ws_key) if ws_key else None
     ws_ledger = store.get_workspace_ledger(ws_key, cid)
-    snap_info = _scan_workspace_layout(ws_paths, cwd)
-    layout_str = snap_info.get("layout_str") or ""
-    rule_warn = snap_info.get("rule_warning") or ""
+    layout_str = _scan_workspace_layout(eff_ws_paths, eff_cwd)
+    oversized_rules = detect_oversized_workspace_rule_files(resolved_ws) if resolved_ws else []
+    rule_notice = format_rule_limit_notice(oversized_rules)
+    compat = resolve_host_compat(
+        transcript_path=payload.get("transcriptPath"),
+        artifact_dir=payload.get("artifactDirectoryPath"),
+        model_name=payload.get("modelName"),
+    )
+    compat_notice = format_session_start_compat_notice(compat)
 
+    settings = guard.get_settings()
     lines = [
         f"<acp-session conversation_id=\"{cid}\" parent=\"{sess.get('parent_conversation_id') or 'root'}\">",
-        "Billion-Context v3.0 active (ACP Memory + KV-Cache Guard + Fast Batch + Atomic Edits + Crash Rescue). "
-        "Core tools: `acp_status`, `compress`, `decompress`, `search_context`, `batch_search`, `quick_outline`, "
-        "`read_slices`, `apply_edits`, `run_checks`, `ctx_index`, `ctx_execute`, `ctx_rescue`, `context_estimator_ui`.",
+        "Billion-Context v4.0.0 active (Extreme Auto-Compression Closed Loop: 18-Lang Skeleton Read Guard + Burst Cap + Idle Foreground Auto-/compact + One-Click Manual Checkpoint & /compact + Full agy-fast v0.3.5 Acceleration + Zero-LLM LSM T1/T2/T3 + Orchestrator-Aware KV-Cache Guard + Atomic WAL apply_edits + Crash Rescue). "
+        "Core tools: `acp_status`, `compress`, `decompress`, `search_context`, `batch_search`, `quick_outline`, `read_slices`, "
+        "`apply_edits`, `run_checks`, `ctx_index`, `ctx_execute`, `ctx_rescue`, `context_estimator_ui`.",
     ]
+    if settings.get("extreme_auto_compress", False):
+        bud_val = int(settings.get("target_context_budget") or 0)
+        bud_str = f"{bud_val // 1000}K budget" if bud_val >= 32000 else "adaptive budget"
+        lines.append(
+            f"Extreme Auto-Compress Active ({bud_str}, 12KB+burst 18-lang skeleton guard, 2.4KB CLI cap, idle foreground auto-/compact): "
+            "prefer `quick_outline(mode='skeleton')`, `read_slices(symbols=...)`, and delegate multi-file scans to a `research` subagent."
+        )
     if layout_str:
-        lines.append(f"Workspace Snapshot: {layout_str}")
-    if rule_warn:
-        lines.append(rule_warn)
+        lines.append(f"Workspace Layout: {layout_str}")
+    if rule_notice:
+        lines.append(rule_notice)
+    if compat_notice:
+        lines.append(compat_notice)
     if ws_ledger["workspace_sessions_count"] > 1 or ws_ledger["workspace_cumulative_tokens"] > 0:
         lines.append(
             f"Workspace Continuity Ledger: {ws_ledger['workspace_sessions_count']} session(s), "
@@ -152,6 +189,61 @@ def handle_session_start(store: ACPStore, payload: dict[str, Any]) -> dict[str, 
     return {"injectSteps": [_make_system_step("\n".join(lines))]}
 
 
+def _ps_quote(val: str) -> str:
+    """Single-quote a string safely for Windows PowerShell (no $ interpolation or space splitting)."""
+    return "'" + str(val).replace("'", "''") + "'"
+
+
+def _build_cli_filter_command(
+    py_exe: str,
+    filter_script: Path,
+    cid: str,
+    data_dir: Path,
+    cmd_line: str,
+    max_bytes: int = 6144,
+) -> str:
+    """Build a shell-safe Base64 `cli_filter.py` invocation (PowerShell `& '...'` on Windows, `shlex.quote` on POSIX)."""
+    cmd_b64 = base64.b64encode(cmd_line.encode("utf-8")).decode("ascii")
+    if sys.platform == "win32":
+        return (
+            f"& {_ps_quote(py_exe)} {_ps_quote(str(filter_script))} "
+            f"--cid {_ps_quote(cid)} --data-dir {_ps_quote(str(data_dir))} "
+            f"--max-bytes {int(max_bytes)} --cmd-b64 {_ps_quote(cmd_b64)}"
+        )
+    import shlex
+
+    return (
+        f"{shlex.quote(py_exe)} {shlex.quote(str(filter_script))} "
+        f"--cid {shlex.quote(cid)} --data-dir {shlex.quote(str(data_dir))} "
+        f"--max-bytes {int(max_bytes)} --cmd-b64 {shlex.quote(cmd_b64)}"
+    )
+
+
+def _compute_adaptive_cli_max_bytes(store: ACPStore, cid: str, settings: dict[str, Any]) -> int:
+    """Tighten CLI output inline ceiling: 2.4KB in extreme mode, 3.6KB under 100K/high-pressure, 6KB normal."""
+    if settings.get("extreme_auto_compress", False):
+        return 2400
+    cfg_budget = int(settings.get("target_context_budget") or 0)
+    if 32000 <= cfg_budget <= 128000:
+        return 3600
+    if cid:
+        try:
+            with store._connect() as conn:
+                row = conn.execute(
+                    "SELECT last_input_tokens, last_cache_read_tokens, physical_window FROM sessions WHERE conversation_id = ?",
+                    (cid,),
+                ).fetchone()
+            if row:
+                cur_tok = int(row["last_input_tokens"] or 0) + int(row["last_cache_read_tokens"] or 0)
+                phys_w = max(1, int(row["physical_window"] or 512_000))
+                eff_w = min(phys_w, cfg_budget) if cfg_budget >= 32000 else phys_w
+                if cur_tok / max(1, eff_w) >= 0.72:
+                    return 3600
+        except Exception:
+            pass
+    return 6144
+
+
 def handle_pre_tool_use(store: ACPStore, payload: dict[str, Any]) -> dict[str, Any]:
     cid = payload.get("conversationId") or ""
     tc = payload.get("toolCall") or {}
@@ -175,23 +267,10 @@ def handle_pre_tool_use(store: ACPStore, payload: dict[str, Any]) -> dict[str, A
         if settings.get("cli_noise_filter", True) and not is_daemon and is_safe_filterable_command(cmd_line):
             filter_script = PLUGIN_ROOT / "scripts" / "cli_filter.py"
             if filter_script.exists():
-                py = sys.executable
-                cmd_b64 = base64.b64encode(cmd_line.encode("utf-8")).decode("ascii")
-                if sys.platform == "win32":
-                    def _ps_sq(val: str) -> str:
-                        return "'" + val.replace("'", "''") + "'"
-
-                    rewritten = (
-                        f"& {_ps_sq(py)} {_ps_sq(str(filter_script))} "
-                        f"--cid {_ps_sq(cid)} --data-dir {_ps_sq(str(store.data_dir))} "
-                        f"--cmd-b64 {_ps_sq(cmd_b64)}"
-                    )
-                else:
-                    rewritten = (
-                        f"{shlex.quote(py)} {shlex.quote(str(filter_script))} "
-                        f"--cid {shlex.quote(cid)} --data-dir {shlex.quote(str(store.data_dir))} "
-                        f"--cmd-b64 {shlex.quote(cmd_b64)}"
-                    )
+                max_b = _compute_adaptive_cli_max_bytes(store, cid, settings)
+                rewritten = _build_cli_filter_command(
+                    sys.executable, filter_script, cid, store.data_dir, cmd_line, max_bytes=max_b
+                )
                 return {
                     "decision": "allow",
                     "overwrite": {"CommandLine": rewritten},
@@ -227,26 +306,6 @@ def handle_post_tool_use(store: ACPStore, payload: dict[str, Any]) -> dict[str, 
         mod_file = str(targs.get("Path") or targs.get("TargetFile") or "") or None
         if mod_file:
             guard.invalidate_file_read(cid, mod_file)
-    elif isinstance(targs, dict) and (
-        tool_name.endswith("apply_edits")
-        or (tool_name == "call_mcp_tool" and str(targs.get("ToolName") or "") == "apply_edits")
-    ):
-        inner_args = targs.get("Arguments") if tool_name == "call_mcp_tool" else targs
-        if isinstance(inner_args, dict) and not inner_args.get("dryRun"):
-            edits_raw = inner_args.get("edits")
-            if isinstance(edits_raw, str):
-                try:
-                    edits_raw = json.loads(edits_raw)
-                except Exception:
-                    edits_raw = []
-            if isinstance(edits_raw, list):
-                base_cwd = Path(str(inner_args.get("cwd") or payload.get("cwd") or "."))
-                for item in edits_raw:
-                    if isinstance(item, dict) and item.get("path"):
-                        ep = Path(str(item["path"]))
-                        full_p = str(ep if ep.is_absolute() else (base_cwd / ep))
-                        guard.invalidate_file_read(cid, full_p)
-                        mod_file = full_p
 
     if tool_name == "run_command" and isinstance(targs, dict):
         cmd_s = str(targs.get("CommandLine") or "")
@@ -310,33 +369,147 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
         reset_keepalive_count=has_new_user_input,
     )
 
-    is_manual_compact = "/compact" in str(payload.get("lastUserInput") or "")
+    raw_user_in = str(payload.get("lastUserInput") or "").strip()
+    inv_num = int(payload["invocationNum"]) if payload.get("invocationNum") is not None else 0
+    is_manual_compact = bool(inv_num == 0 and (raw_user_in == "/compact" or raw_user_in.startswith("/compact ")))
     if is_manual_compact:
         guard.ctx_purge(scope="session", conversation_id=cid)
 
+    tx_path = payload.get("transcriptPath")
+    stats = store.parse_transcript_stats(tx_path) if tx_path else None
     status = store.get_status(conversation_id=cid, detail="compact")
     tel = status.get("telemetry", {})
     lsm = status.get("lsm_memory", {})
     level = tel.get("pressure_level", "OK")
     unfolded_tokens = int(lsm.get("unfolded_compressible_tokens") or 0)
-    phys_compact = bool(tel.get("physical_compact_needed", False))
+    phys_tokens = int(tel.get("physical_prompt_tokens") or 0)
+    phys_win = max(1, int(tel.get("physical_window_tokens") or 512_000))
+    cfg_budget = int(settings.get("target_context_budget") or 0)
+    active_cap = min(phys_win, cfg_budget) if cfg_budget >= 32000 else phys_win
+    occ_pct = (phys_tokens / max(1, active_cap)) * 100.0
+    thresh_pct = max(55, min(95, int(settings.get("auto_compact_threshold_pct") or 82)))
+    phys_compact = bool(tel.get("physical_compact_needed", False) or (phys_tokens >= 16000 and occ_pct >= float(thresh_pct)))
 
     injected: list[dict[str, Any]] = []
 
-    # Post-compaction automatic LSM Memory & Pins rehydration (preserves lossless continuity across /compact)
+    # Bulletproof Post-Compaction Lossless LSM Memory & Pins Rehydration:
+    # Triggers on `/compact`, ANY uncommitted `CHECKPOINT` in transcript.jsonl (survives API EOF retries
+    # and works at <60K in 100K small-window mode!), or >=35% physical drop.
     rehydration_xml = store.check_and_record_compaction_rehydration(
         cid,
-        int(tel.get("physical_prompt_tokens") or 0),
+        phys_tokens,
         force_compact=is_manual_compact,
+        stats=stats,
     )
     if rehydration_xml:
         guard.ctx_purge(scope="session", conversation_id=cid)
         injected.append(_make_system_step(rehydration_xml))
+        if inv_num == 0 and settings.get("zero_prefix_alerts", True):
+            st_after = store.get_status(conversation_id=cid, detail="compact")
+            lsm_after = st_after.get("lsm_memory", {})
+            cmp_n = int(st_after.get("telemetry", {}).get("compaction_count") or 1)
+            cov_tok = int(lsm_after.get("raw_tokens_folded") or 0)
+            injected.append(
+                _make_ui_only_step(
+                    f"> ♻️ **Billion-Context 无损记忆已自动回注**（第 {cmp_n} 次压缩）：已恢复 "
+                    f"**{lsm_after.get('pins_count', 0)} 条工作区 Pins**、**{lsm_after.get('active_blocks', 0)} 块 LSM 分层记忆**"
+                    + (f"（覆盖约 `{cov_tok:,}` 历史 Token）" if cov_tok > 0 else "")
+                    + "与修改账本；模型现可随时通过 `decompress` / `search_context` 精确还原压缩前原文。"
+                )
+            )
 
-    # Check Loop Watch via UI-only zero-prefix-pollution alert
-    if settings.get("zero_prefix_alerts", True) and int(payload.get("invocationNum") or 1) == 1:
-        raw_steps = store.read_transcript_steps(payload.get("transcriptPath"), prefer_full=False)
-        kv = analyze_kv_cache_and_loops(raw_steps, payload.get("modelName"))
+    # Automatic zero-LLM 3-tier LSM folding (runs proactively when unfolded >= 8K on turn start, or on pressure!)
+    if (
+        settings.get("auto_compress", True)
+        and not is_manual_compact
+        and (
+            (inv_num == 0 and unfolded_tokens >= 8000)
+            or (unfolded_tokens >= 6000 and (level in ("SOFT", "RECOMMEND", "URGENT") or phys_compact))
+        )
+    ):
+        try:
+            sw = store.auto_compress_sweep(
+                cid,
+                max_folds=4,
+                create_checkpoint=phys_compact,
+                include_prior_epochs=True,
+                reason="auto_pre_invocation",
+            )
+            if sw.get("status") == "COMPRESSED":
+                status = store.get_status(conversation_id=cid, detail="compact")
+                tel = status.get("telemetry", {})
+                lsm = status.get("lsm_memory", {})
+                level = tel.get("pressure_level", "OK")
+                unfolded_tokens = int(lsm.get("unfolded_compressible_tokens") or 0)
+                parts = []
+                if sw["folded_t1_count"]:
+                    parts.append(f"折叠 {sw['folded_t1_count']} 块 T1")
+                if sw["distilled_t2_count"]:
+                    parts.append(f"蒸馏 {sw['distilled_t2_count']} 块 T2")
+                if sw["condensed_t3_count"]:
+                    parts.append(f"浓缩 {sw['condensed_t3_count']} 块 T3")
+                folded_tok_cnt = int(sw.get("total_raw_tokens_folded") or 0)
+                tok_note = f"（归档 `{folded_tok_cnt:,}` Token，0 消耗）" if folded_tok_cnt > 0 else "（0 Token 消耗）"
+                if parts:
+                    injected.append(
+                        _make_ui_only_step(
+                            f"> ⚡ **Billion-Context 自动压缩**：已零耗完成 {' · '.join(parts)}{tok_note}，随时可用 `decompress` 无损还原。"
+                        )
+                    )
+        except Exception:
+            pass
+
+    # Threshold Pre-Compact Auto-Seal notice (zero-prefix-pollution UI card when crossing 75%/82%/88% of target budget)
+    if (
+        inv_num == 0
+        and not is_manual_compact
+        and settings.get("auto_compact", True)
+        and settings.get("zero_prefix_alerts", True)
+        and phys_tokens >= 16000
+        and occ_pct >= float(thresh_pct)
+    ):
+        try:
+            now_wall = time.time()
+            with store._connect() as conn:
+                lrow = conn.execute(
+                    "SELECT last_auto_compact_ts FROM watchdog_leases WHERE conversation_id = ?",
+                    (cid,),
+                ).fetchone()
+            last_seal_ts = float(lrow["last_auto_compact_ts"] or 0.0) if lrow else 0.0
+            if (now_wall - last_seal_ts) >= 600.0:
+                store.auto_compress_sweep(
+                    cid,
+                    max_folds=6,
+                    create_checkpoint=True,
+                    include_prior_epochs=True,
+                    reason="auto_threshold_pre_seal",
+                )
+                with store._connect() as conn:
+                    conn.execute(
+                        "UPDATE watchdog_leases SET last_auto_compact_ts = ?, auto_compact_count = auto_compact_count + 1 WHERE conversation_id = ?",
+                        (now_wall, cid),
+                    )
+                cap_lbl = f"{int(round(active_cap / 1000))}K"
+                gs = guard.get_savings_summary(cid).get("session_guard_saved_tokens", 0)
+                auto_dispatch_note = (
+                    "。已开启空闲自动清窗：对话空闲 20 秒且 Antigravity 在前台时将自动发送 `/compact` 并无损回注。"
+                    if (settings.get("auto_compact_dispatch", False) or settings.get("extreme_auto_compress", False))
+                    else "。发送 `/compact` 即可立刻释放物理窗口并自动无损回注。"
+                )
+                injected.append(
+                    _make_ui_only_step(
+                        f"> 🗜️ **Billion-Context 阈值封存就绪（`{occ_pct:.1f}%` / `{cap_lbl}`）**：已自动零耗归档全部 LSM 记忆块并更新 `acp_handoff.md`"
+                        + (f"（本会话源头护栏已实省 `{gs:,}` Token）" if gs > 0 else "")
+                        + auto_dispatch_note
+                    )
+                )
+        except Exception:
+            pass
+
+    # Check Loop Watch via UI-only zero-prefix-pollution alert (strictly on turn start `inv_num == 0`)
+    if settings.get("zero_prefix_alerts", True) and inv_num == 0:
+        raw_steps = store.read_transcript_steps(tx_path, prefer_full=False)
+        kv = guard.analyze_session_kv_cache(raw_steps, payload.get("modelName"))
         lw = kv.get("loop_watch", {})
         if lw.get("oscillation_detected"):
             files_str = ", ".join(Path(f).name for f in lw.get("repeated_edit_files", []))
@@ -431,17 +604,33 @@ def handle_stop(store: ACPStore, payload: dict[str, Any]) -> dict[str, Any]:
 
     status = store.get_status(conversation_id=cid, detail="compact")
     tel = status.get("telemetry", {})
+    lsm = status.get("lsm_memory", {})
     level = tel.get("pressure_level", "OK")
     phys_compact = bool(tel.get("physical_compact_needed", False))
-    if (level in ("RECOMMEND", "URGENT") or phys_compact) and not payload.get("continuationActive"):
-        try:
-            store.create_checkpoint(
-                conversation_id=cid,
-                reason=f"auto_stop_{level.lower()}",
-                write_artifact=True,
-            )
-        except Exception:
-            pass
+    settings = guard.get_settings()
+
+    if not payload.get("continuationActive"):
+        # Automatic zero-LLM T1->T2->T3 LSM sweep on idle turn completion (0 Token, <20ms)
+        if settings.get("auto_compress", True) and int(lsm.get("unfolded_compressible_tokens") or 0) >= 4000:
+            try:
+                store.auto_compress_sweep(
+                    conversation_id=cid,
+                    max_folds=4,
+                    create_checkpoint=(level in ("RECOMMEND", "URGENT") or phys_compact),
+                    include_prior_epochs=True,
+                    reason=f"auto_stop_{level.lower()}",
+                )
+            except Exception:
+                pass
+        elif level in ("RECOMMEND", "URGENT") or phys_compact:
+            try:
+                store.create_checkpoint(
+                    conversation_id=cid,
+                    reason=f"auto_stop_{level.lower()}",
+                    write_artifact=True,
+                )
+            except Exception:
+                pass
     return {"decision": "allow"}
 
 

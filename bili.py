@@ -18,7 +18,6 @@ if str(PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR))
 
 from core.acp_store import ACPStore, default_data_dir  # noqa: E402
-from core.fast_tools import get_ripgrep_bin, quick_outline_batch  # noqa: E402
 from core.guard_engine import extract_code_outline  # noqa: E402
 import install as installer  # noqa: E402
 
@@ -100,9 +99,37 @@ def cmd_status(store: ACPStore, args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_doctor(store: ACPStore) -> int:
+def cmd_doctor(store: ACPStore, as_json: bool = True, workspace: str | None = None) -> int:
+    import shutil
+    from core.acp_store import default_app_data_dir
+    from core.agy_compat import read_agy_config, resolve_host_compat
+    from core.agy_snapshot import detect_oversized_workspace_rule_files
+    from core.agy_utils import get_spill_stats
+
     installed_dir = installer.TARGET_DIR
     ui_html = PLUGIN_DIR / "ui" / "dashboard.html"
+    ws_dir = Path(workspace or os.getcwd())
+    local_rules = sorted(
+        p.name for p in (installed_dir / "rules").glob("*.local.md")
+    ) if (installed_dir / "rules").is_dir() else []
+
+    # Bounded read-only local storage health scan across brain/
+    brain_dir = default_app_data_dir() / "brain"
+    brain_sessions = 0
+    brain_bytes = 0
+    if brain_dir.is_dir():
+        try:
+            for idx, entry in enumerate(brain_dir.iterdir()):
+                if idx >= 400:
+                    break
+                if entry.is_dir():
+                    brain_sessions += 1
+                    tx = entry / ".system_generated" / "logs" / "transcript.jsonl"
+                    if tx.is_file():
+                        brain_bytes += tx.stat().st_size
+        except OSError:
+            pass
+
     checks = {
         "version": PLUGIN_VERSION,
         "plugin_source_dir": str(PLUGIN_DIR),
@@ -111,9 +138,20 @@ def cmd_doctor(store: ACPStore) -> int:
         "data_dir": str(store.data_dir),
         "db_exists": store.db_path.exists(),
         "fts5_enabled": store._fts_available,
-        "ripgrep_available": get_ripgrep_bin() is not None,
-        "ripgrep_path": get_ripgrep_bin(),
         "ui_bundle_exists": ui_html.exists(),
+        "rg_available": bool(shutil.which("rg")),
+        "rg_path": shutil.which("rg"),
+        "spill_cache": get_spill_stats(),
+        "agy_fast_config": read_agy_config(),
+        "host_compat": resolve_host_compat(),
+        "local_rule_overrides": local_rules,
+        "oversized_workspace_rules": detect_oversized_workspace_rule_files(ws_dir),
+        "local_storage_health": {
+            "brain_dir": str(brain_dir),
+            "sessions_scanned": brain_sessions,
+            "transcript_bytes": brain_bytes,
+            "transcript_mb": round(brain_bytes / (1024 * 1024), 2),
+        },
         "watchdog_health": store.get_guard().get_watchdog_health(),
         "settings": store.get_guard().get_settings(),
     }
@@ -155,16 +193,68 @@ def cmd_pack() -> int:
             if p.is_file() and not any(part in skip for part in p.parts) and not p.name.endswith(".pyc"):
                 zf.write(p, Path("billion-context") / p.relative_to(PLUGIN_DIR))
 
+    source_roots = ("plugin", "tests", "bili.py", "bili.cmd", "install.py", "README.md", "CHANGELOG.md", "DESIGN.md", "LICENSE")
     with zipfile.ZipFile(src_zip, "w", zipfile.ZIP_DEFLATED) as zf:
-        for p in sorted(ROOT_DIR.rglob("*")):
-            if p.is_file() and not any(part in skip for part in p.parts) and not p.name.endswith(".pyc"):
-                zf.write(p, Path(f"billion-context-studio-v{ver}") / p.relative_to(ROOT_DIR))
+        for name in source_roots:
+            entry = ROOT_DIR / name
+            if not entry.exists():
+                continue
+            if entry.is_file():
+                zf.write(entry, Path(f"billion-context-studio-v{ver}") / entry.relative_to(ROOT_DIR))
+            elif entry.is_dir():
+                for p in sorted(entry.rglob("*")):
+                    if p.is_file() and not any(part in skip for part in p.parts) and not p.name.endswith(".pyc"):
+                        zf.write(p, Path(f"billion-context-studio-v{ver}") / p.relative_to(ROOT_DIR))
 
     sums = [f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}" for f in (plug_zip, src_zip)]
     (dist / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
     print(f"[bili] Packaged v{ver}:")
     print(f"  Plugin : {plug_zip} ({plug_zip.stat().st_size:,} bytes)")
     print(f"  Source : {src_zip} ({src_zip.stat().st_size:,} bytes)")
+    return 0
+
+
+def cmd_benchmark(store: ACPStore, args: argparse.Namespace) -> int:
+    """Streaming offline benchmark across local Antigravity transcripts (agy-fast v0.3.5 engine)."""
+    from core.agy_benchmark import (
+        aggregate_sessions,
+        format_benchmark_markdown,
+        run_benchmark_analysis,
+        stream_analyze_transcript,
+    )
+
+    if getattr(args, "before", None) and getattr(args, "after", None):
+        b_row = stream_analyze_transcript(Path(args.before))
+        a_row = stream_analyze_transcript(Path(args.after))
+        b_agg = aggregate_sessions([] if b_row.get("skipped") else [b_row])
+        a_agg = aggregate_sessions([] if a_row.get("skipped") else [a_row])
+        cmp_obj = {"before": b_agg, "after": a_agg}
+        if args.json:
+            print(json.dumps(cmp_obj, indent=2, ensure_ascii=False))
+        else:
+            print(f"=== Benchmark Compare (Before vs After) ===")
+            print(f"  Before : turns={b_agg['turns']} | ops={b_agg['logical_ops']} | turns/10-ops={b_agg['turns_per_10_ops']} | eq/op={b_agg['weighted_eq_per_op']:,} | cache={b_agg['avg_cache_hit_pct']}%")
+            print(f"  After  : turns={a_agg['turns']} | ops={a_agg['logical_ops']} | turns/10-ops={a_agg['turns_per_10_ops']} | eq/op={a_agg['weighted_eq_per_op']:,} | cache={a_agg['avg_cache_hit_pct']}%")
+        return 0
+
+    limit = max(1, min(200, int(getattr(args, "recent", None) or args.limit or 25)))
+    report = run_benchmark_analysis(
+        store,
+        limit=limit,
+        since=getattr(args, "since", None),
+        until=getattr(args, "until", None),
+        days=getattr(args, "days", None),
+        split_usage=bool(getattr(args, "split_usage", False)),
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+    print(format_benchmark_markdown(report, PLUGIN_VERSION))
+    if getattr(args, "surfaces", False):
+        print("Surface Split (Desktop vs CLI vs IDE):")
+        for surf, m in report["by_surface"].items():
+            if m["sessions"] > 0:
+                print(f"  - {surf:<8}: sessions={m['sessions']} | turns/10-ops={m['turns_per_10_ops']} | cache={m['avg_cache_hit_pct']}% | tps={m['effective_tps']}")
     return 0
 
 
@@ -196,26 +286,84 @@ def build_parser() -> argparse.ArgumentParser:
     sp_re.add_argument("--cid", default=None)
 
     sp_mo = sub.add_parser("mode", help="Set Read Quota Guard preset")
-    sp_mo.add_argument("preset", choices=["host-45k", "fast-32k", "balanced-16k", "strict-8k", "off"])
+    sp_mo.add_argument("preset", choices=["host-45k", "fast-32k", "balanced-16k", "extreme-12k", "strict-8k", "off"])
 
-    sp_ka = sub.add_parser("keepalive", help="Set global KV-Cache Auto-Keepalive schedule")
+    sp_ka = sub.add_parser("keepalive", help="Set global KV-Cache Auto-Keepalive schedule & Orchestrator policy")
     sp_ka.add_argument("schedule", choices=["off", "auto", "4m", "9m", "15m", "55m"])
+    sp_ka.add_argument("--orchestrator-target", choices=["planner", "shortest"], default=None)
 
-    sp_ou = sub.add_parser("outline", help="Print compact multi-language symbol outline for one or more files")
-    sp_ou.add_argument("files", nargs="+")
+    sp_ou = sub.add_parser("outline", help="Print 18-language symbol outline or skeleton of a file")
+    sp_ou.add_argument("file")
+    sp_ou.add_argument("--skeleton", action="store_true", help="Output signatures-only skeleton")
+
+    sp_map = sub.add_parser("map", help="Generate PageRank dependency-ranked Repo Map of a workspace")
+    sp_map.add_argument("--dir", default=".", help="Workspace root directory")
+    sp_map.add_argument("--max-files", type=int, default=15)
+    sp_map.add_argument("--focus", default="", help="Optional keyword focus boost")
+
+    sp_un = sub.add_parser("undo", help="Atomically rollback a prior apply_edits WAL batch")
+    sp_un.add_argument("wal_id", nargs="?", default=None, help="Optional wal_id (defaults to latest active WAL)")
+    sp_un.add_argument("--cid", default=None)
 
     sp_cp = sub.add_parser("checkpoint", help="Create or view continuation checkpoint")
     sp_cp.add_argument("--cid", default=None)
     sp_cp.add_argument("--latest", action="store_true")
     sp_cp.add_argument("--goal", default="")
 
+    sp_cm = sub.add_parser("compress", help="Manual 1-click full zero-LLM T1->T2->T3 LSM sweep + lossless pre-compact checkpoint")
+    sp_cm.add_argument("--cid", default=None)
+
+    sp_ac = sub.add_parser("autocompress", help="Configure automatic context compression, extreme closed-loop mode & 100K budget")
+    sp_ac.add_argument("state", choices=["on", "off", "extreme", "status"])
+    sp_ac.add_argument("--compact-auto", choices=["on", "off"], default=None)
+    sp_ac.add_argument("--dispatch-compact", choices=["on", "off"], default=None)
+    sp_ac.add_argument("--threshold", type=int, choices=[75, 80, 82, 88], default=None)
+    sp_ac.add_argument("--budget", choices=["auto", "100k", "200k", "512k"], default=None)
+
     sub.add_parser("install", help="Install/sync billion-context into ~/.gemini/config/plugins/")
     sub.add_parser("uninstall", help="Uninstall billion-context from ~/.gemini/config/plugins/")
     sub.add_parser("pack", help="Build versioned plugin & source release zips in dist/")
-    sub.add_parser("doctor", help="Run health & settings diagnostics")
+    sp_doc = sub.add_parser("doctor", help="Run health, rg, spill cache, 24KB rule-cap & storage diagnostics")
+    sp_doc.add_argument("--json", action="store_true")
+    sp_doc.add_argument("--workspace", default=None)
+
     sp_au = sub.add_parser("audit", help="Audit Turn-0 MCP prefix budget & Skills frontmatter tax")
     sp_au.add_argument("--workspace", default=None)
     sp_au.add_argument("--json", action="store_true")
+
+    sp_bm = sub.add_parser("benchmark", help="Streaming offline benchmark of local transcripts (analyze/compare/surfaces)")
+    sp_bm.add_argument("--limit", type=int, default=25)
+    sp_bm.add_argument("--recent", type=int, default=None)
+    sp_bm.add_argument("--since", default=None, help="ISO timestamp or relative window (e.g. 7d, 24h)")
+    sp_bm.add_argument("--until", default=None)
+    sp_bm.add_argument("--days", type=float, default=None)
+    sp_bm.add_argument("--split-usage", action="store_true")
+    sp_bm.add_argument("--before", default=None, help="Before transcript.jsonl path for compare")
+    sp_bm.add_argument("--after", default=None, help="After transcript.jsonl path for compare")
+    sp_bm.add_argument("--surfaces", action="store_true", help="Show Desktop vs CLI vs IDE surface split")
+    sp_bm.add_argument("--json", action="store_true")
+
+    sp_cli = sub.add_parser("cli", help="Direct agy-fast CLI runner (search|outline|slice|edit|check)")
+    sp_cli.add_argument("cli_args", nargs=argparse.REMAINDER)
+
+    sp_sw = sub.add_parser("swarm-brief", help="Print <1KB Swarm/Subagent --cli cheat sheet")
+    sp_sw.add_argument("--tools", default=None)
+    sp_sw.add_argument("--profile", choices=["full", "readonly", "minimal"], default="full")
+    sp_sw.add_argument("--target", default="worker")
+
+    sp_mc = sub.add_parser("mcp-config", help="Generate portable MCP config JSON & optional routing rules")
+    sp_mc.add_argument("--host", choices=["mcp-only", "json", "generic", "antigravity"], default="json")
+    sp_mc.add_argument("--tools", default=None)
+    sp_mc.add_argument("--schema-compat", choices=["standard", "minimal"], default="standard")
+    sp_mc.add_argument("--rules", action="store_true")
+
+    sp_cfg = sub.add_parser("config", help="Persist agy-fast engine preferences (spill, profile, edits-format, search-engine)")
+    sp_cfg.add_argument("--spill", choices=["on", "off"], default=None)
+    sp_cfg.add_argument("--profile", choices=["full", "readonly", "minimal"], default=None)
+    sp_cfg.add_argument("--edits-format", choices=["auto", "array", "string"], default=None)
+    sp_cfg.add_argument("--search-engine", choices=["auto", "rg", "python"], default=None)
+    sp_cfg.add_argument("--reset", action="store_true")
+
     sub.add_parser("widget", help="Launch the DWM anti-aliased chat-bar HUD")
     return p
 
@@ -239,20 +387,67 @@ def main(argv: list[str] | None = None) -> int:
         installer.uninstall()
         return 0
     if args.cmd == "widget":
-        py_exe = Path(sys.executable)
-        pyw_exe = py_exe.with_name("pythonw.exe")
-        runner = str(pyw_exe if pyw_exe.exists() else py_exe)
+        runner = sys.executable
+        if sys.platform == "win32":
+            pyw = Path(sys.executable).with_name("pythonw.exe")
+            if pyw.exists():
+                runner = str(pyw)
         subprocess.Popen([runner, str(PLUGIN_DIR / "scripts" / "chatbar_widget.py"), "--singleton"])
         print("[bili] Launched DWM anti-aliased chat-bar HUD.")
         return 0
     if args.cmd == "outline":
-        if len(args.files) == 1:
-            info = extract_code_outline(args.files[0], max_lines=80)
-            print(f"=== {info['path']} ({info.get('total_lines', 0)} lines, {info.get('mode', 'outline')}) ===")
-            print("\n".join(info["outline"]))
-        else:
-            out_txt, _ = quick_outline_batch(args.files)
-            print(out_txt)
+        from core.agy_fast import run_quick_outline
+
+        res = run_quick_outline(paths=[args.file], mode="skeleton" if args.skeleton else "outline")
+        print(res["text"])
+        return 1 if res.get("is_error") else 0
+    if args.cmd == "cli":
+        from core.agy_cli import run_agy_fast_cli
+
+        return run_agy_fast_cli(list(args.cli_args or []))
+    if args.cmd == "swarm-brief":
+        from core.agy_cli import format_swarm_brief
+
+        print(format_swarm_brief(plugin_root=PLUGIN_DIR, tools=args.tools, profile=args.profile, target=args.target))
+        return 0
+    if args.cmd == "mcp-config":
+        from core.agy_cli import format_mcp_config
+
+        print(
+            format_mcp_config(
+                plugin_root=PLUGIN_DIR,
+                data_dir=Path(args.data_dir or default_data_dir()),
+                host=args.host,
+                tools=args.tools,
+                schema_compat=args.schema_compat,
+                include_rules=args.rules,
+            )
+        )
+        return 0
+    if args.cmd == "config":
+        from core.agy_compat import read_agy_config, reset_agy_config, write_agy_config
+
+        if args.reset:
+            reset_agy_config()
+            print("[bili] Reset agy-fast engine config to defaults.")
+            return 0
+        upd: dict = {}
+        if args.spill is not None:
+            upd["spill"] = args.spill == "on"
+        if args.profile is not None:
+            upd["profile"] = args.profile
+        if args.edits_format is not None:
+            upd["editsFormat"] = args.edits_format
+        if args.search_engine is not None:
+            upd["searchEngine"] = args.search_engine
+        cur = write_agy_config(upd) if upd else read_agy_config()
+        print(json.dumps(cur, indent=2, ensure_ascii=False))
+        return 0
+    if args.cmd == "map":
+        from core.smart_compressor import build_pagerank_repo_map
+
+        rmap = build_pagerank_repo_map(args.dir, max_files=args.max_files, focus_query=args.focus)
+        print(rmap["formatted"])
         return 0
 
     store = ACPStore(data_dir=args.data_dir or default_data_dir())
@@ -261,18 +456,33 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "status":
         return cmd_status(store, args)
     if args.cmd == "doctor":
-        return cmd_doctor(store)
+        return cmd_doctor(store, as_json=bool(getattr(args, "json", True)), workspace=getattr(args, "workspace", None))
     if args.cmd == "pack":
         return cmd_pack()
     if args.cmd == "audit":
         return cmd_audit(store, args)
+    if args.cmd == "benchmark":
+        return cmd_benchmark(store, args)
+    if args.cmd == "undo":
+        res = guard.rollback_apply_edits(wal_id=args.wal_id, conversation_id=args.cid)
+        if res.get("ok"):
+            print(f"[bili] Rolled back {res['wal_id']}: restored {res['files_restored']} file(s): {', '.join(res['files'])}")
+            return 0
+        print(f"[bili] Undo failed: {res.get('error')}")
+        return 1
     if args.cmd == "mode":
         updated = guard.update_settings({"read_preset": args.preset})
         print(f"[bili] Read Quota Guard preset -> {updated['read_preset']}")
         return 0
     if args.cmd == "keepalive":
-        updated = guard.update_settings({"keepalive_mode": args.schedule})
-        print(f"[bili] Global Auto-Keepalive -> {updated['keepalive_mode']}")
+        updates = {"keepalive_mode": args.schedule}
+        if args.orchestrator_target is not None:
+            updates["keepalive_orchestrator_target"] = args.orchestrator_target
+        updated = guard.update_settings(updates)
+        print(
+            f"[bili] Global Auto-Keepalive -> {updated['keepalive_mode']} "
+            f"(orchestrator_target={updated.get('keepalive_orchestrator_target', 'planner')})"
+        )
         return 0
     if args.cmd == "rescue":
         rb = guard.build_rescue_brief(conversation_id=args.cid)
@@ -311,6 +521,71 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         cp = store.create_checkpoint(conversation_id=args.cid, current_goal=args.goal, reason="bili_cli")
         print(f"[bili] Created checkpoint {cp['checkpoint_id']} -> {cp.get('artifact_path')}")
+        return 0
+    if args.cmd == "compress":
+        res = store.auto_compress_sweep(
+            conversation_id=args.cid,
+            max_folds=8,
+            create_checkpoint=True,
+            include_prior_epochs=True,
+            reason="bili_manual_compress",
+        )
+        print(
+            f"[bili] Manual Compress ({res['status']}): T1={res['folded_t1_count']} | "
+            f"T2={res['distilled_t2_count']} | T3={res['condensed_t3_count']} | "
+            f"folded={res['total_raw_tokens_folded']:,} tok | checkpoint={res.get('checkpoint_id') or '-'} | "
+            "ready for lossless /compact rehydration"
+        )
+        return 0
+    if args.cmd == "autocompress":
+        if args.state == "status":
+            cfg = guard.get_settings()
+            bud = cfg.get("target_context_budget") or 0
+            print(
+                f"[bili] extreme={cfg.get('extreme_auto_compress', False)} | "
+                f"auto_compress={cfg.get('auto_compress', True)} | auto_compact={cfg.get('auto_compact', True)} | "
+                f"dispatch_compact={cfg.get('auto_compact_dispatch', False)} | read_preset={cfg.get('read_preset', 'host-45k')} | "
+                f"threshold={cfg.get('auto_compact_threshold_pct', 82)}% | budget={'auto' if not bud else str(bud // 1000) + 'K'}"
+            )
+            return 0
+        if args.state == "extreme":
+            updates: dict = {
+                "extreme_auto_compress": True,
+                "auto_compress": True,
+                "auto_compact": True,
+                "auto_compact_dispatch": True,
+                "target_context_budget": 0,
+                "auto_compact_threshold_pct": 80,
+                "read_preset": "extreme-12k",
+            }
+        elif args.state == "off":
+            updates = {
+                "extreme_auto_compress": False,
+                "auto_compress": False,
+                "auto_compact_dispatch": False,
+            }
+        else:
+            updates = {
+                "extreme_auto_compress": False,
+                "auto_compress": True,
+            }
+        if args.compact_auto is not None:
+            updates["auto_compact"] = args.compact_auto == "on"
+        if args.dispatch_compact is not None:
+            updates["auto_compact_dispatch"] = args.dispatch_compact == "on"
+        if args.threshold is not None:
+            updates["auto_compact_threshold_pct"] = args.threshold
+        if args.budget is not None:
+            bmap = {"auto": 0, "100k": 100000, "200k": 200000, "512k": 512000}
+            updates["target_context_budget"] = bmap[args.budget]
+        updated = guard.update_settings(updates)
+        bud = updated.get("target_context_budget") or 0
+        print(
+            f"[bili] Auto-Compress updated -> extreme={updated['extreme_auto_compress']} | "
+            f"auto_compress={updated['auto_compress']} | auto_compact={updated['auto_compact']} | "
+            f"dispatch_compact={updated['auto_compact_dispatch']} | read_preset={updated['read_preset']} | "
+            f"threshold={updated['auto_compact_threshold_pct']}% | budget={'auto' if not bud else str(bud // 1000) + 'K'}"
+        )
         return 0
     return 0
 

@@ -71,11 +71,14 @@ _STRUCTURAL_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"^\s*class\s+([A-Za-z_]\w*)(?:\([^)]*\))?:"),
     re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\("),
     re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\([^)]*\)\s*=>"),
-    re.compile(r"^\s*(?:export\s+)?(?:abstract\s+)?(?:class|interface|type|enum)\s+([A-Za-z_$][\w$]*)"),
+    re.compile(r"^\s*(?:export\s+)?(?:abstract\s+)?(?:class|interface|type|enum|mixin|extension)\s+([A-Za-z_$][\w$]*)"),
     re.compile(r"^\s*(?:pub(?:\([^)]+\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\s*[<(]"),
-    re.compile(r"^\s*(?:pub(?:\([^)]+\))?\s+)?(?:struct|enum|trait|impl)\s+([A-Za-z_][\w<>]*)"),
+    re.compile(r"^\s*(?:pub(?:\([^)]+\))?\s+)?(?:struct|enum|trait|impl|mod)\s+([A-Za-z_][\w<>]*)"),
     re.compile(r"^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)\s*\("),
-    re.compile(r"^\s*(?:public|private|protected|static|final|abstract)\s+.*(?:class|interface|enum|\([^)]*\)\s*\{?)"),
+    re.compile(r"^\s*(?:public|private|protected|internal|static|final|abstract|override|virtual|suspend|inline)\s+.*(?:class|interface|enum|struct|record|fun\s+\w+|\([^)]*\)\s*(?:\{|=>))"),
+    re.compile(r"^\s*(?:fun|func|sub|proc|module)\s+([A-Za-z_]\w*)"),
+    re.compile(r"^\s*(?:Future|Stream|Widget|void|int|double|bool|String|dynamic)\s*(?:<[^>]+>)?\s+([A-Za-z_]\w*)\s*\("),
+    re.compile(r"^\s*\[[A-Za-z0-9_.\-]+\]\s*$"),
     re.compile(r"^\s*#{1,4}\s+.+$"),
     re.compile(r"^(?:diff --git|---\s+a/|\+\+\+\s+b/|@@\s+-\d+)"),
 ]
@@ -612,6 +615,29 @@ def compress_semantic_cli(
 # 4. Zero-LLM Extractive Auto-Fold + 3-Level Guaranteed Convergence
 # ------------------------------------------------------------------
 
+_DECISION_LINE_RE = re.compile(
+    r"(?:修复|改为|升级|决定|根因|新增|移除|替换|配置|禁用|启用|通过|全部通过|"
+    r"\bfixed\b|\broot cause\b|\bdecided\b|\breplaced\b|\badded\b|\bremoved\b|"
+    r"\bpassed\b|\bfailed\b|\bOK\b|\bv\d+\.\d+(?:\.\d+)?\b)",
+    re.I,
+)
+_EDIT_TOOL_NAMES: frozenset[str] = frozenset(
+    {"edit_file", "write_file", "apply_edits", "replace_file_content", "multi_replace_file_content", "write_to_file"}
+)
+_BOILERPLATE_START_RE = re.compile(
+    r"^(?:好的|收到|明白|让我|先看|我来|下面|接下来|Let me|I'll|I will|Sure|Okay|Now let)",
+    re.I,
+)
+
+
+def _short_rel_path(raw_path: str) -> str:
+    norm = raw_path.replace("\\", "/").strip()
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) >= 2:
+        return "/".join(parts[-2:])
+    return parts[-1] if parts else norm
+
+
 def build_extractive_episode_fold(
     raw_steps: list[dict[str, Any]],
     harvested: dict[str, list[str]],
@@ -620,72 +646,140 @@ def build_extractive_episode_fold(
 ) -> dict[str, Any]:
     """Zero-LLM deterministic episode folding with Observation Masking & 3-level convergence.
 
-    Produces a high-signal structured T1 summary (intents, files touched, tool actions,
-    masked observation stats, errors) guaranteed to be strictly smaller than `raw_tokens`.
+    Produces a high-signal structured T1 summary (intents, edited vs read files, final turn
+    conclusions, real extracted decisions/fixes/verdicts, masked observation stats, unresolved
+    errors) guaranteed to be strictly smaller than `raw_tokens`.
     """
     user_goals: list[str] = []
-    assistant_outcomes: list[str] = []
+    # Keep the LAST substantive assistant message per user turn (actual conclusions, not filler)
+    turn_conclusions: list[str] = []
+    cur_turn_conclusion = ""
+    edited_files: list[str] = []
+    read_files: list[str] = []
+    extracted_decisions: list[str] = []
+    test_verdicts: list[str] = []
+    unresolved_errors: list[str] = []
     masked_obs_count = 0
     masked_obs_chars = 0
     tool_counts: dict[str, int] = {}
 
+    def _push_unique(dst: list[str], val: str, cap: int) -> None:
+        v = val.strip()
+        if v and v not in dst and len(dst) < cap:
+            dst.append(v)
+
     for s in raw_steps:
         stype = str(s.get("type") or "")
         content = str(s.get("content") or "").strip()
+
         if stype == "USER_INPUT" and content:
+            if cur_turn_conclusion:
+                _push_unique(turn_conclusions, cur_turn_conclusion, 4)
+                cur_turn_conclusion = ""
             m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, flags=re.DOTALL)
             body = m.group(1) if m else content
             body = re.sub(r"<[^>]+>", " ", body)
             body = re.sub(r"\s+", " ", body).strip()
-            if body and body not in user_goals and len(user_goals) < 4:
-                user_goals.append(body[:140])
+            if body and not body.startswith("/compact"):
+                _push_unique(user_goals, body[:160], 4)
+
         elif stype == "PLANNER_RESPONSE":
             for tc in s.get("tool_calls") or []:
-                if isinstance(tc, dict):
-                    tn = str(tc.get("name") or "?")
-                    tool_counts[tn] = tool_counts.get(tn, 0) + 1
+                if not isinstance(tc, dict):
+                    continue
+                tn = str(tc.get("name") or "?")
+                tool_counts[tn] = tool_counts.get(tn, 0) + 1
+                args = tc.get("args") or {}
+                if isinstance(args, dict):
+                    if tn in _EDIT_TOOL_NAMES:
+                        p_val = str(args.get("Path") or args.get("TargetFile") or "").strip()
+                        if p_val:
+                            _push_unique(edited_files, _short_rel_path(p_val), 12)
+                        for ed in args.get("edits") or []:
+                            if isinstance(ed, dict) and ed.get("path"):
+                                _push_unique(edited_files, _short_rel_path(str(ed["path"])), 12)
+                    elif tn in ("read_file", "view_file"):
+                        p_val = str(args.get("Path") or args.get("TargetFile") or "").strip()
+                        if p_val:
+                            _push_unique(read_files, _short_rel_path(p_val), 10)
+
             if content:
-                first_line = next((ln.strip() for ln in content.splitlines() if ln.strip()), "")
-                if first_line and len(assistant_outcomes) < 4:
-                    assistant_outcomes.append(first_line[:140])
+                clean_lines = [
+                    re.sub(r"\s+", " ", ln).strip(" -*•#>`")
+                    for ln in content.splitlines()
+                    if ln.strip() and not ln.strip().startswith(("```", "---", "|"))
+                ]
+                substantive = [ln for ln in clean_lines if len(ln) >= 12 and not _BOILERPLATE_START_RE.match(ln)]
+                if substantive:
+                    cur_turn_conclusion = " ; ".join(substantive[:2])[:220]
+                elif clean_lines:
+                    cur_turn_conclusion = clean_lines[0][:180]
+                for ln in substantive:
+                    if _DECISION_LINE_RE.search(ln):
+                        _push_unique(extracted_decisions, ln[:150], 6)
+
         elif stype == "GENERIC" and content:
             masked_obs_count += 1
             masked_obs_chars += len(content)
+            # Harvest test pass/fail tallies and exit errors from tool output before masking
+            for ln in content.splitlines()[:80] + content.splitlines()[-25:]:
+                ls = ln.strip()
+                if re.search(r"(?:Ran \d+ tests? in|OK$|\d+ passed|\d+ failed|Command exited with code [1-9])", ls):
+                    _push_unique(test_verdicts, ls[:110], 4)
+                    if "OK" in ls or "passed" in ls.lower():
+                        unresolved_errors.clear()
+                elif ERROR_ANCHOR_RE.search(ls) and len(unresolved_errors) < 3:
+                    _push_unique(unresolved_errors, ls[:120], 3)
+
+    if cur_turn_conclusion:
+        _push_unique(turn_conclusions, cur_turn_conclusion, 4)
 
     entities = harvested.get("entities") or []
-    files = [e for e in entities if not e.startswith(("cmd:", "mcp:", "subagent:"))][:14]
+    all_files = [e for e in entities if not e.startswith(("cmd:", "mcp:", "subagent:"))]
+    if not edited_files and not read_files:
+        read_files = [_short_rel_path(f) for f in all_files[:10]]
     cmds = [e[4:] for e in entities if e.startswith("cmd:")][:6]
     errors = (harvested.get("errors") or [])[:4]
+    for er in errors:
+        _push_unique(unresolved_errors, er[:120], 4)
 
-    title_seed = user_goals[0][:56] if user_goals else (assistant_outcomes[0][:56] if assistant_outcomes else f"Episode {range_ref}")
+    title_seed = user_goals[0][:56] if user_goals else (turn_conclusions[0][:56] if turn_conclusions else f"Episode {range_ref}")
     title = f"Auto-Fold ({range_ref}): {title_seed}"
 
-    # 3-level escalation budget (LCM guaranteed convergence: target <= 12% of raw_tokens, max 380 tok)
-    max_summary_chars = max(240, min(1450, int(raw_tokens * 3.8 * 0.14)))
+    # 3-level escalation budget (LCM guaranteed convergence: target <= 16% of raw_tokens, max 1850 chars)
+    max_summary_chars = max(280, min(1850, int(raw_tokens * 3.8 * 0.16)))
 
     def _render_level(level: int) -> str:
         parts: list[str] = []
         if user_goals:
             g_lim = 3 if level == 1 else (2 if level == 2 else 1)
             parts.append("Intent: " + " | ".join(user_goals[:g_lim]))
-        if assistant_outcomes and level <= 2:
-            o_lim = 3 if level == 1 else 1
-            parts.append("Outcomes: " + " | ".join(assistant_outcomes[:o_lim]))
-        if files:
-            f_names = [Path(f).name for f in files[: (10 if level == 1 else 5)]]
-            parts.append("Files: " + ", ".join(dict.fromkeys(f_names)))
+        if turn_conclusions:
+            o_lim = 3 if level == 1 else (2 if level == 2 else 1)
+            parts.append("Conclusions: " + " | ".join(turn_conclusions[:o_lim]))
+        if edited_files:
+            parts.append("Edited: " + ", ".join(edited_files[: (10 if level == 1 else 6)]))
+        if read_files and level <= 2:
+            only_read = [f for f in read_files if f not in edited_files]
+            if only_read:
+                parts.append("Inspected: " + ", ".join(only_read[: (8 if level == 1 else 4)]))
+        if extracted_decisions and level <= 2:
+            d_lim = 4 if level == 1 else 2
+            parts.append("Key Decisions/Fixes: " + " ; ".join(extracted_decisions[:d_lim]))
+        if test_verdicts:
+            parts.append("Checks: " + " | ".join(test_verdicts[: (3 if level == 1 else 1)]))
         if cmds and level == 1:
-            parts.append("Commands: " + "; ".join(c[:55] for c in cmds[:4]))
-        if tool_counts:
+            parts.append("Commands: " + "; ".join(c[:60] for c in cmds[:4]))
+        if tool_counts and level <= 2:
             top_t = ", ".join(f"{k}x{v}" for k, v in sorted(tool_counts.items(), key=lambda kv: -kv[1])[:5])
             parts.append(f"Tools: {top_t}")
         if masked_obs_count > 0:
             parts.append(
                 f"Observation Masking: {masked_obs_count} bulky tool output(s) (~{max(1, masked_obs_chars // 4):,} tok) "
-                f"masked losslessly (recover via decompress)."
+                f"archived losslessly (recover via decompress)."
             )
-        if errors:
-            parts.append("Errors seen: " + " | ".join(e[:90] for e in errors[:2]))
+        if unresolved_errors:
+            parts.append("Errors seen: " + " | ".join(e[:100] for e in unresolved_errors[:2]))
         return "\n".join(parts) or f"Deterministically folded {len(raw_steps)} steps ({range_ref})."
 
     summary = _render_level(1)
@@ -697,15 +791,198 @@ def build_extractive_episode_fold(
         summary = _render_level(3)[:max_summary_chars]
         convergence_level = 3
 
-    decisions = [f"Zero-LLM extractive fold (L{convergence_level}, {masked_obs_count} observations masked)"]
-    if cmds:
-        decisions.append(f"Executed {len(cmds)} shell command(s)")
+    decisions = list(extracted_decisions[:5])
+    if test_verdicts:
+        decisions.append("Verification: " + test_verdicts[-1][:110])
+    if edited_files and not decisions:
+        decisions.append("Modified: " + ", ".join(edited_files[:6]))
+    if not decisions:
+        decisions.append(f"Zero-LLM extractive fold (L{convergence_level}, {masked_obs_count} observations masked)")
 
     return {
         "title": title,
         "summary": summary,
-        "entities": entities[:40],
-        "decisions": decisions,
+        "entities": (edited_files + [e for e in entities if e not in edited_files])[:40],
+        "decisions": decisions[:6],
+        "open_questions": unresolved_errors[:3],
         "convergence_level": convergence_level,
         "masked_observations": masked_obs_count,
+    }
+
+
+# ------------------------------------------------------------------
+# 5. Dependency-Graph PageRank Repo Map (`token-context-mcp` / Aider)
+# ------------------------------------------------------------------
+
+_CODE_MAP_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+        ".go", ".rs", ".java", ".kt", ".swift", ".dart", ".cs", ".cpp", ".cc", ".c", ".h", ".hpp",
+    }
+)
+_IMPORT_LINE_RE = re.compile(
+    r"""(?:from\s+["']([^"']+)["']|import\s+(?:[\w*{}\s,]+\s+from\s+)?["']([^"']+)["']|"""
+    r"""require\(\s*["']([^"']+)["']\s*\)|#include\s+["']([^"']+)["']|"""
+    r"""^\s*(?:use|mod)\s+([A-Za-z_][\w:]*))""",
+    re.M,
+)
+
+
+def _extract_local_imports(path: Path, text: str) -> list[str]:
+    """Extract normalized module/stem references from a source file (pure stdlib)."""
+    refs: list[str] = []
+    if path.suffix.lower() == ".py":
+        try:
+            tree = ast.parse(text)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        refs.append(alias.name.split(".")[-1].lower())
+                        refs.append(alias.name.replace(".", "/").lower())
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    refs.append(node.module.split(".")[-1].lower())
+                    refs.append(node.module.replace(".", "/").lower())
+            return refs
+        except SyntaxError:
+            pass
+    for m in _IMPORT_LINE_RE.finditer(text[:32000]):
+        raw = next((g for g in m.groups() if g), "")
+        if not raw:
+            continue
+        cleaned = raw.strip().replace("\\", "/").replace("::", "/")
+        stem = Path(cleaned).stem.lower()
+        if stem and len(stem) >= 2:
+            refs.append(stem)
+        refs.append(cleaned.lstrip("./").lower())
+    return refs
+
+
+def build_pagerank_repo_map(
+    root_dir: str | Path,
+    max_files: int = 15,
+    focus_query: str = "",
+    max_bytes: int = MAX_INLINE_UTF8_BYTES,
+) -> dict[str, Any]:
+    """Rank workspace files by local import-graph PageRank + optional focus query,
+    returning a compact architectural Repo Map (<= 8.8 KB, pure Python stdlib)."""
+    import os
+
+    root = Path(root_dir).resolve()
+    ignore_dirs = {
+        ".git", "node_modules", "__pycache__", ".venv", "venv",
+        "dist", "build", "target", ".next", ".pytest_cache", ".gemini",
+    }
+    files: list[tuple[Path, str]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in ignore_dirs and not d.startswith(".")]
+        for fn in filenames:
+            fp = Path(dirpath) / fn
+            if fp.suffix.lower() in _CODE_MAP_EXTENSIONS:
+                rel = str(fp.relative_to(root)).replace("\\", "/")
+                files.append((fp, rel))
+                if len(files) >= 1500:
+                    break
+        if len(files) >= 1500:
+            break
+
+    if not files:
+        return {"root": str(root).replace("\\", "/"), "total_code_files": 0, "ranked_files": [], "formatted": "(no code files found)"}
+
+    # Build lookup index by stem & suffix-stripped relative path
+    stem_to_idxs: dict[str, list[int]] = {}
+    path_to_idx: dict[str, int] = {}
+    for idx, (fp, rel) in enumerate(files):
+        stem_to_idxs.setdefault(fp.stem.lower(), []).append(idx)
+        no_ext = rel.rsplit(".", 1)[0].lower()
+        path_to_idx[no_ext] = idx
+        path_to_idx[rel.lower()] = idx
+
+    n = len(files)
+    out_edges: list[set[int]] = [set() for _ in range(n)]
+    in_degree: list[int] = [0] * n
+    sizes: list[int] = [0] * n
+
+    for idx, (fp, _rel) in enumerate(files):
+        try:
+            st = fp.stat()
+            sizes[idx] = st.st_size
+            if st.st_size > 400_000:
+                continue
+            txt = fp.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        for ref in _extract_local_imports(fp, txt):
+            targets: list[int] = []
+            if ref in path_to_idx:
+                targets.append(path_to_idx[ref])
+            elif ref in stem_to_idxs and len(stem_to_idxs[ref]) <= 4:
+                targets.extend(stem_to_idxs[ref])
+            for t in targets:
+                if t != idx and t not in out_edges[idx]:
+                    out_edges[idx].add(t)
+                    in_degree[t] += 1
+
+    # 12-iteration damped PageRank (O(V + E), ~5-15ms)
+    damping = 0.85
+    scores = [1.0 / n] * n
+    for _ in range(12):
+        nxt = [(1.0 - damping) / n] * n
+        dangling = sum(scores[i] for i in range(n) if not out_edges[i])
+        d_share = damping * dangling / n
+        for i in range(n):
+            nxt[i] += d_share
+            if out_edges[i]:
+                share = damping * scores[i] / len(out_edges[i])
+                for dst in out_edges[i]:
+                    nxt[dst] += share
+        scores = nxt
+
+    focus_tokens = [tok.lower() for tok in re.split(r"[\s/\\_\-.]+", focus_query.strip()) if len(tok) >= 2]
+    ranked: list[tuple[float, int]] = []
+    for idx, (_fp, rel) in enumerate(files):
+        low = rel.lower()
+        score = scores[idx] * 100.0
+        # Slight boost for core non-test files with real substance
+        if "/tests/" in f"/{low}" or low.startswith("tests/") or Path(rel).name.startswith("test_"):
+            score *= 0.65
+        if focus_tokens:
+            hits = sum(1 for tok in focus_tokens if tok in low)
+            if hits:
+                score *= 1.0 + hits * 1.8
+        ranked.append((score, idx))
+
+    ranked.sort(key=lambda item: (-item[0], -in_degree[item[1]], files[item[1]][1]))
+    top_n = max(1, min(40, int(max_files or 15)))
+    chosen = ranked[:top_n]
+
+    per_file_lines = 10 if top_n <= 15 else 6
+    lines_out = [
+        f"=== PageRank Repo Map ({len(chosen)}/{n} code files"
+        + (f", focus='{focus_query}'" if focus_query else "")
+        + ") ==="
+    ]
+    ranked_meta: list[dict[str, Any]] = []
+    raw_bytes_total = 0
+    for sc, idx in chosen:
+        fp, rel = files[idx]
+        raw_bytes_total += sizes[idx]
+        skel = compress_code_skeleton(fp, max_lines=per_file_lines)
+        syms = [ln for ln in skel["outline"] if not ln.startswith("# ")][:per_file_lines]
+        ranked_meta.append({
+            "path": rel,
+            "rank_score": round(sc, 3),
+            "in_refs": in_degree[idx],
+            "total_lines": skel.get("total_lines", 0),
+        })
+        lines_out.append(f"\n[{rel}] ({skel.get('total_lines', 0)}L, refs={in_degree[idx]}, score={sc:.2f})")
+        for s in syms:
+            lines_out.append("  " + s)
+
+    formatted = truncate_utf8_safe("\n".join(lines_out), max_bytes=max_bytes)
+    return {
+        "root": str(root).replace("\\", "/"),
+        "total_code_files": n,
+        "ranked_files": ranked_meta,
+        "raw_bytes_represented": raw_bytes_total,
+        "formatted": formatted,
     }

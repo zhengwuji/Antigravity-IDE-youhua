@@ -26,6 +26,7 @@ from core.acp_store import ACPStore  # noqa: E402
 def run_once(store: ACPStore, worker_id: str = "sidecar:watchdog") -> dict[str, int]:
     guard = store.get_guard()
     ka_res = guard.tick_auto_keepalive()
+    ac_res = guard.tick_auto_compact()
     sessions = guard.list_watchdog_sessions()
     stalled = [s for s in sessions if s.get("stalled")]
     for st in stalled:
@@ -42,11 +43,20 @@ def run_once(store: ACPStore, worker_id: str = "sidecar:watchdog") -> dict[str, 
     guard.record_watchdog_heartbeat(
         worker_id=worker_id,
         stalled_count=len(stalled),
-        detail=f"pinged={len(ka_res.get('pinged', []))}, sessions={len(sessions)}",
+        detail=(
+            f"pinged={len(ka_res.get('pinged', []))}, "
+            f"folded={len(ac_res.get('folded', []))}, "
+            f"compacted={len(ac_res.get('compacted', []))}, "
+            f"dispatched_compact={len(ac_res.get('dispatched_compact', []))}, "
+            f"sessions={len(sessions)}"
+        ),
     )
     return {
         "evaluated": len(sessions),
         "pinged": len(ka_res.get("pinged", [])),
+        "folded": len(ac_res.get("folded", [])),
+        "compacted": len(ac_res.get("compacted", [])),
+        "dispatched_compact": len(ac_res.get("dispatched_compact", [])),
         "stalled": len(stalled),
     }
 

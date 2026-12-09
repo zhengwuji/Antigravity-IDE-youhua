@@ -216,10 +216,17 @@ def format_model_display(model_id: str | None) -> str:
     if not model_id or model_id == "auto":
         return "—"
     known = {
+        "gemini-4-neon-xhigh": "Gemini 4 Neon 极高",
+        "gemini-4-neon-high": "Gemini 4 Neon 高",
+        "gemini-4-neon-medium": "Gemini 4 Neon 中",
+        "gemini-4-neon-low": "Gemini 4 Neon 低",
+        "gemini-4-neon": "Gemini 4 Neon",
         "gemini-4-carbon-high": "Gemini 4 Carbon 高",
         "gemini-4-carbon-medium": "Gemini 4 Carbon 中",
         "gemini-4-carbon-low": "Gemini 4 Carbon 低",
         "gemini-4-carbon": "Gemini 4 Carbon",
+        "gemini-4-hydrogen-tiered-high": "Gemini 4 Hydrogen 高",
+        "gemini-4-hydrogen-tiered-medium": "Gemini 4 Hydrogen 中",
         "gemini-4-hydrogen-high": "Gemini 4 Hydrogen 高",
         "gemini-4-hydrogen-medium": "Gemini 4 Hydrogen 中",
         "gemini-4-hydrogen-low": "Gemini 4 Hydrogen 低",
@@ -228,9 +235,8 @@ def format_model_display(model_id: str | None) -> str:
     low = model_id.lower()
     if low in known:
         return known[low]
-    # Generic humanizer matching screenshot style ("Gemini 4 Carbon 高")
-    parts = model_id.replace("_", "-").split("-")
-    tier_map = {"high": "高", "medium": "中", "low": "低", "pro": "Pro", "flash": "Flash", "lite": "Lite"}
+    parts = [p for p in model_id.replace("_", "-").split("-") if p.lower() != "tiered"]
+    tier_map = {"xhigh": "极高", "high": "高", "medium": "中", "low": "低", "pro": "Pro", "flash": "Flash", "lite": "Lite"}
     pretty: list[str] = []
     for p in parts:
         pl = p.lower()
@@ -283,6 +289,10 @@ class TranscriptStats:
     last_checkpoint_output_tokens: int = 0
     last_measured_step: int | None = None
     has_measured_in_epoch: bool = False
+    last_model_name: str = "auto"
+    epoch_models: dict[str, int] = field(default_factory=dict)
+    has_rehydration_after_checkpoint: bool = False
+    has_user_input: bool = False
 
 
 class ACPStore:
@@ -705,6 +715,8 @@ class ACPStore:
         last_out = 0
         cumulative = 0
         model_name = "auto"
+        last_model_name = "auto"
+        epoch_models: dict[str, int] = {}
         approx_speed: float | None = None
         active_epoch_start = min_step
         compaction_count = 0
@@ -712,6 +724,7 @@ class ACPStore:
         last_checkpoint_out = 0
         last_measured_step: int | None = None
         has_measured_in_epoch = False
+        has_rehydration_after_checkpoint = False
 
         weights: dict[int, int] = {}
         types: dict[int, str] = {}
@@ -744,6 +757,8 @@ class ACPStore:
                 last_out = 0
                 last_measured_step = None
                 has_measured_in_epoch = False
+                has_rehydration_after_checkpoint = False
+                epoch_models.clear()
             elif in_tok > 0 or cache_tok > 0:
                 last_in = in_tok
                 last_cache = cache_tok
@@ -751,8 +766,16 @@ class ACPStore:
                 last_measured_step = idx
                 has_measured_in_epoch = True
 
+            if stype == "SYSTEM_MESSAGE" and last_checkpoint_step is not None and idx > last_checkpoint_step:
+                if "<acp-memory-rehydration" in str(s.get("content") or ""):
+                    has_rehydration_after_checkpoint = True
+
             if s.get("model"):
-                model_name = str(s["model"])
+                m_str = str(s["model"])
+                last_model_name = m_str
+                model_name = m_str
+                if stype != "CHECKPOINT":
+                    epoch_models[m_str] = epoch_models.get(m_str, 0) + 1
 
             # Estimate generation speed from consecutive timestamps when output_tokens >= 80
             if stype != "CHECKPOINT" and out_tok >= 80 and i + 1 < len(steps):
@@ -793,6 +816,20 @@ class ACPStore:
                     snippet = "tools: " + ", ".join(t_names)
             summaries[idx] = f"[{stype}] {snippet}".strip()
 
+        # Orchestrator awareness: if the active epoch mixes a Planner (e.g. 4n Neon) and an
+        # Executor (e.g. 4h Hydrogen), keep the Planner as primary `model_name` so executor
+        # steps never hijack the session's model identity or 60m KV-cache profile!
+        if len(epoch_models) >= 2:
+            try:
+                from core.guard_engine import classify_model_role
+
+                planners = [m for m in epoch_models if classify_model_role(m)[0] == "planner"]
+                executors = [m for m in epoch_models if classify_model_role(m)[0] == "executor"]
+                if planners and executors:
+                    model_name = max(planners, key=lambda m: (classify_model_role(m)[1], epoch_models[m]))
+            except Exception:
+                pass
+
         return TranscriptStats(
             total_steps=len(steps),
             min_step=min_step,
@@ -814,6 +851,10 @@ class ACPStore:
             last_checkpoint_output_tokens=last_checkpoint_out,
             last_measured_step=last_measured_step,
             has_measured_in_epoch=has_measured_in_epoch,
+            last_model_name=last_model_name,
+            epoch_models=epoch_models,
+            has_rehydration_after_checkpoint=has_rehydration_after_checkpoint,
+            has_user_input=len(user_turns) > 0,
         )
 
     @staticmethod
@@ -1013,6 +1054,7 @@ class ACPStore:
         conversation_id: str,
         stats: TranscriptStats,
         protect_recent: int = DEFAULT_PROTECT_RECENT_STEPS,
+        include_prior_epochs: bool = False,
     ) -> list[dict[str, Any]]:
         """Return contiguous unfolded [start_step..end_step] spans AND semantic episode slices."""
         if stats.total_steps == 0:
@@ -1030,8 +1072,12 @@ class ACPStore:
                 covered.add(s)
 
         eligible_max = max(-1, stats.max_step - max(0, protect_recent))
-        epoch_min = max(stats.min_step, stats.active_epoch_start)
-        all_indices = sorted(idx for idx in stats.step_weights if epoch_min <= idx <= eligible_max)
+        epoch_min = stats.min_step if include_prior_epochs else max(stats.min_step, stats.active_epoch_start)
+        all_indices = sorted(
+            idx
+            for idx in stats.step_weights
+            if epoch_min <= idx <= eligible_max and stats.step_types.get(idx) != "CHECKPOINT"
+        )
 
         # First build contiguous uncovered spans
         raw_spans: list[list[int]] = []
@@ -1111,8 +1157,14 @@ class ACPStore:
         active_blocks = self.get_active_blocks(cid, include_workspace_milestones=False)
         unfolded = self.compute_unfolded_ranges(cid, stats)
 
-        soft_budget = int(sess.get("context_window") or DEFAULT_ACP_SOFT_BUDGET)
         phys_window = int(sess.get("physical_window") or detect_physical_window(sess.get("model_name")))
+        cfg = self.get_guard().get_settings()
+        cfg_budget = int(cfg.get("target_context_budget") or 0)
+        soft_budget = (
+            min(phys_window, cfg_budget)
+            if cfg_budget >= 32000
+            else int(sess.get("context_window") or DEFAULT_ACP_SOFT_BUDGET)
+        )
 
         last_uncached = int(stats.last_input_tokens if stats.total_steps > 0 else (sess.get("last_input_tokens") or 0))
         last_cache = int(stats.last_cache_read_tokens if stats.total_steps > 0 else (sess.get("last_cache_read_tokens") or 0))
@@ -1683,6 +1735,7 @@ class ACPStore:
             summary=built["summary"],
             entities=built["entities"],
             decisions=built["decisions"],
+            open_questions=built.get("open_questions"),
             force=force,
         )
         res["zero_llm"] = True
@@ -1728,6 +1781,122 @@ class ACPStore:
         )
         res["zero_llm"] = True
         return res
+
+    def auto_compress_sweep(
+        self,
+        conversation_id: str | None = None,
+        max_folds: int = 6,
+        create_checkpoint: bool = False,
+        reason: str = "auto_sweep",
+        include_prior_epochs: bool = False,
+    ) -> dict[str, Any]:
+        """Full 3-stage zero-LLM LSM compression sweep (T1 Capture -> T2 Milestone -> T3 Epoch).
+
+        Used both by automatic background hooks (`Stop` / `PreInvocation` / `Watchdog`) and
+        by 1-click manual compression (`dashboard`, `compress(operation='auto_sweep')`, `bili.py compress`).
+        """
+        sess = self.resolve_session(conversation_id)
+        if not sess:
+            raise ValueError("No active session found for auto_compress_sweep.")
+        cid = sess["conversation_id"]
+
+        folded_t1: list[dict[str, Any]] = []
+        distilled_t2: list[dict[str, Any]] = []
+        condensed_t3: list[dict[str, Any]] = []
+        total_raw_folded = 0
+
+        # Stage 1: Fold completed unfolded episodes outside protected recent tail into T1 blocks
+        for _ in range(max(1, min(12, int(max_folds)))):
+            stats = self.parse_transcript_stats(sess.get("transcript_path"))
+            unfolded = self.compute_unfolded_ranges(cid, stats, include_prior_epochs=include_prior_epochs)
+            if not unfolded:
+                break
+            r0 = unfolded[0]
+            try:
+                f_res = self.auto_fold_episode(
+                    conversation_id=cid,
+                    range_ref=str(r0["range_ref"]),
+                )
+            except Exception:
+                break
+            if f_res.get("status") != "COMPRESSED":
+                break
+            raw_tok_est = int(f_res.get("raw_tokens_estimate") or f_res.get("raw_tokens") or 0)
+            sum_tok_est = int(f_res.get("summary_tokens_estimate") or f_res.get("summary_tokens") or 0)
+            folded_t1.append({
+                "block_id": f_res.get("block_id"),
+                "range_ref": f_res.get("range_ref"),
+                "raw_tokens": raw_tok_est,
+                "summary_tokens": sum_tok_est,
+            })
+            total_raw_folded += raw_tok_est
+
+        # Stage 2: Promote >=4 T1 blocks into T2 Milestone blocks
+        for _ in range(4):
+            active = self.get_active_blocks(cid, include_workspace_milestones=False)
+            t1s = [b for b in active if int(b["tier"]) == 1]
+            if len(t1s) < 4:
+                break
+            try:
+                d_res = self.auto_distill_blocks(
+                    conversation_id=cid,
+                    block_ids=[b["block_id"] for b in t1s[:4]],
+                    target_tier=2,
+                )
+            except Exception:
+                break
+            if d_res.get("status") != "MERGED":
+                break
+            distilled_t2.append({"block_id": d_res.get("block_id"), "range_ref": d_res.get("range_ref")})
+
+        # Stage 3: Condense >=4 T2 blocks into T3 Epoch blocks
+        for _ in range(3):
+            active = self.get_active_blocks(cid, include_workspace_milestones=False)
+            t2s = [b for b in active if int(b["tier"]) == 2]
+            if len(t2s) < 4:
+                break
+            try:
+                c_res = self.auto_distill_blocks(
+                    conversation_id=cid,
+                    block_ids=[b["block_id"] for b in t2s[:4]],
+                    target_tier=3,
+                )
+            except Exception:
+                break
+            if c_res.get("status") != "MERGED":
+                break
+            condensed_t3.append({"block_id": c_res.get("block_id"), "range_ref": c_res.get("range_ref")})
+
+        cp_id: str | None = None
+        cp_path: str | None = None
+        cp_err: str | None = None
+        if create_checkpoint:
+            try:
+                cp = self.create_checkpoint(conversation_id=cid, reason=reason, write_artifact=True)
+                cp_id = cp.get("checkpoint_id")
+                cp_path = cp.get("artifact_path")
+            except Exception as exc:
+                cp_err = str(exc)
+
+        changed = bool(folded_t1 or distilled_t2 or condensed_t3)
+        res_out: dict[str, Any] = {
+            "status": "COMPRESSED" if changed else "NOOP",
+            "conversation_id": cid,
+            "zero_llm": True,
+            "folded_t1_count": len(folded_t1),
+            "distilled_t2_count": len(distilled_t2),
+            "condensed_t3_count": len(condensed_t3),
+            "total_raw_tokens_folded": total_raw_folded,
+            "folded_t1": folded_t1,
+            "distilled_t2": distilled_t2,
+            "condensed_t3": condensed_t3,
+            "checkpoint_id": cp_id,
+            "artifact_path": cp_path,
+            "checkpoint_created": bool(cp_id),
+        }
+        if cp_err:
+            res_out["checkpoint_error"] = cp_err
+        return res_out
 
     # ------------------------------------------------------------------
     # Cross-Session Reversible Decompression (`decompress`)
@@ -2489,46 +2658,6 @@ class ACPStore:
             self._guard_engine = GuardEngine(self)
         return self._guard_engine
 
-    def is_widget_running(self) -> bool:
-        pid_file = self.data_dir / "chatbar_widget.pid"
-        if not pid_file.exists():
-            return False
-        try:
-            pid = int(pid_file.read_text(encoding="utf-8").strip())
-        except Exception:
-            return False
-        if pid <= 0:
-            return False
-        if sys.platform == "win32":
-            try:
-                import ctypes
-                from ctypes import wintypes
-
-                k32 = ctypes.windll.kernel32
-                k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-                k32.OpenProcess.restype = wintypes.HANDLE
-                k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-                k32.GetExitCodeProcess.restype = wintypes.BOOL
-                k32.CloseHandle.argtypes = [wintypes.HANDLE]
-                k32.CloseHandle.restype = wintypes.BOOL
-
-                handle = k32.OpenProcess(0x1000, False, pid)
-                if not handle:
-                    return False
-                try:
-                    exit_code = wintypes.DWORD(0)
-                    ok = k32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-                    return bool(ok and exit_code.value == 259)
-                finally:
-                    k32.CloseHandle(handle)
-            except Exception:
-                return False
-        try:
-            os.kill(pid, 0)
-            return True
-        except OSError:
-            return False
-
     def list_recent_sessions(self, limit: int = 12) -> list[dict[str, Any]]:
         """List recent conversations (DB + brain/ auto-discovered) for instant Studio switching."""
         with self._connect() as conn:
@@ -2567,7 +2696,6 @@ class ACPStore:
     def get_estimator_snapshot(self, conversation_id: str | None = None) -> dict[str, Any]:
         guard = self.get_guard()
         settings = guard.get_settings()
-        widget_running = self.is_widget_running()
         recent_sessions = self.list_recent_sessions(limit=12)
         status = self.get_status(conversation_id=conversation_id, detail="full")
         if status.get("status") == "NO_SESSION":
@@ -2617,7 +2745,6 @@ class ACPStore:
                     "combined_saved_tokens": 0,
                     "combined_saved_display": "0",
                     "watchdog_health": guard.get_watchdog_health(),
-                    "widget_running": widget_running,
                 },
                 "settings": settings,
                 "watchdog_sessions": guard.list_watchdog_sessions(),
@@ -2664,7 +2791,10 @@ class ACPStore:
         soft_budget = int(tel.get("effective_budget_tokens") or DEFAULT_ACP_SOFT_BUDGET)
         phys_tok = int(tel.get("physical_prompt_tokens") or 0)
         phys_win = int(tel.get("physical_window_tokens") or detect_physical_window(model_raw))
-        rem_tok = max(0, phys_win - phys_tok)
+        cfg_budget = int(settings.get("target_context_budget") or 0)
+        target_budget_tok = min(phys_win, cfg_budget) if cfg_budget >= 32000 else 0
+        active_cap_tok = target_budget_tok if target_budget_tok > 0 else phys_win
+        rem_tok = max(0, active_cap_tok - phys_tok)
         cached_tok = int(tel.get("cache_read_tokens") or 0)
         uncached_tok = int(tel.get("uncached_input_tokens") or 0)
         last_out_tok = int(tel.get("last_output_tokens") or 0)
@@ -2672,11 +2802,11 @@ class ACPStore:
 
         pct_num = float(tel.get("pressure_ratio") or 0.0) * 100.0
         phys_pct_num = float(tel.get("physical_pressure_ratio") or 0.0) * 100.0
+        budget_pct_num = (phys_tok / max(1, active_cap_tok)) * 100.0 if phys_tok > 0 else 0.0
 
-        # Primary display always reflects the true physical context window occupancy so the
-        # user sees exact remaining headroom before compaction.
+        # Primary display reflects active cap (either custom 100K/200K target budget or model physical window)
         usage_disp = (
-            f"{self._format_compact_tokens(phys_tok)} / {self._format_compact_tokens(phys_win)} ({phys_pct_num:.1f}%)"
+            f"{self._format_compact_tokens(phys_tok)} / {self._format_compact_tokens(active_cap_tok)} ({budget_pct_num:.1f}%)"
             if phys_tok > 0
             else "等待首轮统计"
         )
@@ -2689,10 +2819,33 @@ class ACPStore:
         speed_disp = f"~{speed_val:.1f} tok/s" if speed_val and speed_val > 0 else "等待有效请求"
 
         savings = guard.get_savings_summary(cid)
-        combined_saved_tok = int(lsm.get("net_tokens_saved") or 0) + int(savings.get("session_guard_saved_tokens") or 0)
+        guard_saved_tok = int(savings.get("session_guard_saved_tokens") or 0)
+        lsm_saved_tok = int(lsm.get("net_tokens_saved") or 0)
+        combined_saved_tok = lsm_saved_tok + guard_saved_tok
         blocks_full = status.get("blocks", [])
         t1_ids = [b["block_id"] for b in blocks_full if b.get("tier") == "T1"]
         t2_ids = [b["block_id"] for b in blocks_full if b.get("tier") == "T2"]
+
+        orch = kv_info.get("orchestrator") or {}
+        if orch.get("is_orchestrator") and orch.get("planner_model_raw"):
+            p_short = format_model_display(orch.get("planner_model_raw")).replace("Gemini 4 ", "")
+            e_short = format_model_display(orch.get("executor_model_raw")).replace("Gemini 4 ", "") if orch.get("executor_model_raw") else ""
+            model_disp = f"Orchestrator ({p_short} + {e_short})" if e_short else f"Orchestrator ({p_short})"
+            ep_disp = f"{orch.get('planner_model_raw')} + {orch.get('executor_model_raw') or ''}".strip(" +")
+        else:
+            model_disp = format_model_display(model_raw) if model_raw != "auto" else "—"
+            ep_disp = model_raw if model_raw != "auto" else "—"
+
+        # Active pressure level relative to active cap (supports 100K small-window mode visibly!)
+        active_ratio = phys_tok / max(1, active_cap_tok)
+        if active_ratio >= PRESSURE_URGENT:
+            active_pressure_lvl = "URGENT"
+        elif active_ratio >= PRESSURE_RECOMMEND:
+            active_pressure_lvl = "RECOMMEND"
+        elif active_ratio >= PRESSURE_SOFT:
+            active_pressure_lvl = "SOFT"
+        else:
+            active_pressure_lvl = "OK"
 
         return {
             "conversation_id": cid,
@@ -2712,17 +2865,20 @@ class ACPStore:
                 "compaction_count": int(tel.get("compaction_count") or 0),
                 "active_input_tokens": logical_tok,
                 "effective_budget_tokens": soft_budget,
-                "window_label": format_window_label(phys_win),
+                "target_budget_tokens": target_budget_tok,
+                "active_cap_tokens": active_cap_tok,
+                "active_cap_label": format_window_label(active_cap_tok),
+                "window_label": format_window_label(active_cap_tok),
                 "physical_prompt_tokens": phys_tok,
                 "physical_window_tokens": phys_win,
                 "physical_window_label": format_window_label(phys_win),
-                "pressure_level": tel.get("physical_pressure_level", tel.get("pressure_level", "OK")),
+                "pressure_level": active_pressure_lvl,
                 "physical_pressure_level": tel.get("physical_pressure_level", "OK"),
-                "pressure_percent_num": round(phys_pct_num, 1),
+                "pressure_percent_num": round(budget_pct_num, 1),
                 "logical_percent_num": round(pct_num, 1),
                 "physical_percent_num": round(phys_pct_num, 1),
-                "sample_model_display": format_model_display(model_raw) if model_raw != "auto" else "—",
-                "endpoint_model_display": model_raw if model_raw != "auto" else "—",
+                "sample_model_display": model_disp,
+                "endpoint_model_display": ep_disp,
                 "request_speed_display": speed_disp,
                 "ttft_display": "—",
                 "cache_hit_percent": tel.get("cache_hit_percent", "0.0%"),
@@ -2735,17 +2891,19 @@ class ACPStore:
             "kv_cache": kv_info,
             "guard": {
                 "savings": savings,
+                "guard_saved_tokens": guard_saved_tok,
+                "guard_saved_display": self._format_compact_tokens(guard_saved_tok),
                 "combined_saved_tokens": combined_saved_tok,
                 "combined_saved_display": self._format_compact_tokens(combined_saved_tok),
                 "watchdog_health": guard.get_watchdog_health(),
-                "widget_running": widget_running,
             },
             "settings": settings,
             "watchdog_sessions": guard.list_watchdog_sessions(),
             "recent_sessions": recent_sessions,
             "lsm": {
                 **lsm,
-                "net_tokens_saved_display": self._format_compact_tokens(int(lsm.get("net_tokens_saved") or 0)),
+                "net_tokens_saved_display": self._format_compact_tokens(lsm_saved_tok),
+                "raw_tokens_folded_display": self._format_compact_tokens(int(lsm.get("raw_tokens_folded") or 0)),
                 "distill_ready_ids": t1_ids[:4] if len(t1_ids) >= 4 else [],
                 "condense_ready_ids": t2_ids[:4] if len(t2_ids) >= 4 else [],
             },
@@ -2755,8 +2913,13 @@ class ACPStore:
             "hints": status.get("hints", []),
         }
 
-    def build_memory_rehydration_block(self, conversation_id: str, max_chars: int = 2400) -> str:
-        """Build compact `<acp-memory-rehydration>` index to inject right after `/compact`."""
+    def build_memory_rehydration_block(self, conversation_id: str, max_chars: int = 6000) -> str:
+        """Build high-fidelity `<acp-memory-rehydration>` packet to inject right after `/compact`.
+
+        Preserves full workspace Pins, live modified-file & test verification anchor, latest
+        continuation goal/next_steps, T3->T2->T1 hierarchical LSM blocks (with concrete decisions
+        and edited paths), FTS5 vault source count, and explicit lossless `decompress` pointers.
+        """
         sess = self.resolve_session(conversation_id)
         if not sess:
             return ""
@@ -2764,38 +2927,69 @@ class ACPStore:
         ws_key = sess.get("workspace_key") or ""
         pins = self.list_pins(conversation_id=cid, workspace_key=ws_key)
         blocks = self.get_active_blocks(cid, include_workspace_milestones=True)
-        if not pins and not blocks:
-            return ""
+        latest_cp = self.get_latest_checkpoint(conversation_id=cid, workspace_key=ws_key)
 
         mod_files: list[str] = []
         last_test = ""
+        vault_count = 0
         try:
             for w in self.get_guard().list_watchdog_sessions():
                 if w.get("conversation_id") == cid:
                     mod_files = list(w.get("modified_files") or [])
                     last_test = str(w.get("last_test_status") or "")
                     break
+            with self._connect() as conn:
+                vrow = conn.execute(
+                    "SELECT COUNT(*) AS c FROM vault_sources WHERE conversation_id = ? OR (workspace_key = ? AND ? != '')",
+                    (cid, ws_key, ws_key),
+                ).fetchone()
+                vault_count = int(vrow["c"] or 0) if vrow else 0
         except Exception:
             pass
 
+        if not pins and not blocks and not mod_files and not (latest_cp and latest_cp.get("current_goal")):
+            return ""
+
+        total_raw_covered = sum(int(b.get("raw_token_estimate") or 0) for b in blocks)
         lines = [
-            f'<acp-memory-rehydration conversation_id="{cid}">',
-            "Context compaction detected. Active Billion-Context Structured Anchor, Pins & LSM Memory preserved:",
+            f'<acp-memory-rehydration conversation_id="{cid}" blocks="{len(blocks)}" pins="{len(pins)}" covered_tokens="{total_raw_covered}" vault_sources="{vault_count}">',
+            "Lossless Billion-Context Memory Rehydration active after compaction. Unlike standard lossy `/compact`, "
+            "every architectural invariant, edited file, decision, and archived output below remains losslessly recoverable:",
         ]
+        if latest_cp and latest_cp.get("current_goal"):
+            lines.append(f"Active Goal: {str(latest_cp['current_goal']).strip()[:240]}")
+            ns_list = safe_json_loads(latest_cp.get("next_steps"), [])
+            if ns_list:
+                lines.append("Next Steps: " + " ; ".join(str(x)[:120] for x in ns_list[:5]))
         if mod_files or last_test:
             lines.append(
-                f"Active State: modified=[{', '.join(Path(f).name for f in mod_files[-8:]) or 'none'}]"
-                + (f", last_test={last_test}" if last_test else "")
+                f"Live Execution State: modified=[{', '.join(mod_files[-12:]) or 'none'}]"
+                + (f" | last_test={last_test}" if last_test else "")
             )
         if pins:
-            lines.append("Pinned Invariants:")
-            for p in pins[:8]:
-                lines.append(f"  - [{p['pin_id']}|{p['category']}] {p['title']}: {p['content'][:160]}")
+            lines.append(f"Pinned Invariants ({len(pins)} — MUST ALWAYS OBEY):")
+            for p in pins[:12]:
+                lines.append(f"  - [{p['pin_id']}|{p['scope']}:{p['category']}] {p['title']}: {p['content'][:240]}")
         if blocks:
-            lines.append("Active LSM Blocks (use `search_context` or `decompress(block_id=...)` for verbatim details):")
-            for b in blocks[:10]:
+            lines.append(
+                f"Hierarchical LSM Memory Tree ({len(blocks)} active blocks covering ~{total_raw_covered:,} historical tokens):"
+            )
+            for b in blocks[:14]:
                 ref = b.get("range_ref") or f"{format_step_ref(b['start_step'])}..{format_step_ref(b['end_step'])}"
-                lines.append(f"  - [{b['block_id']}|T{b['tier']}|{ref}] {b['title']}: {b['summary'][:160]}")
+                summ_clean = re.sub(r"\s+", " ", str(b.get("summary") or "")).strip()[:320]
+                lines.append(f"  - [{b['block_id']}|T{b['tier']}|{ref}] {b['title']}: {summ_clean}")
+                if b.get("decisions"):
+                    lines.append("    Decisions: " + " ; ".join(str(d)[:110] for d in b["decisions"][:3]))
+                if b.get("entities"):
+                    lines.append("    Files/Entities: " + ", ".join(str(e) for e in b["entities"][:8]))
+        if vault_count > 0:
+            lines.append(
+                f"FTS5 Archived Vault: {vault_count} full CLI/tool log(s) & doc(s) indexed (query via `search_context(scope='vault', query=...)`)."
+            )
+        lines.append(
+            "Recovery Protocol: Call `search_context(query=..., workspace_wide=True)` or `decompress(block_id=...)` "
+            "to inspect 100% verbatim pre-compaction code, errors, or conversations whenever needed."
+        )
         lines.append("</acp-memory-rehydration>")
         text = "\n".join(lines)
         if len(text) > max_chars:
@@ -2807,16 +3001,35 @@ class ACPStore:
         conversation_id: str,
         physical_tokens: int,
         force_compact: bool = False,
+        stats: TranscriptStats | None = None,
     ) -> str | None:
-        """Detect `/compact` or >=35% physical prompt drop and return one-shot LSM rehydration XML."""
+        """Detect `/compact`, uncommitted `CHECKPOINT` steps, or >=35% physical prompt drop and
+        return high-fidelity LSM rehydration XML.
+
+        Bulletproof against:
+          1. Compactions at <60K tokens (e.g. 100K small-window mode) via `last_checkpoint_step` tracking.
+          2. Transient API errors (EOF/429) swallowing a one-shot DB flag — checks whether
+             `<acp-memory-rehydration` was ACTUALLY committed in transcript.jsonl after the latest CHECKPOINT!
+          3. Unfolded pre-checkpoint steps — automatically seals them into T1/T2/T3 before rehydrating.
+        """
+        sess = self.resolve_session(conversation_id)
+        if stats is None and sess and sess.get("transcript_path"):
+            stats = self.parse_transcript_stats(sess.get("transcript_path"))
+
+        unrehydrated_checkpoint = bool(
+            stats is not None
+            and stats.last_checkpoint_step is not None
+            and not stats.has_rehydration_after_checkpoint
+        )
+
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT last_seen_physical_tokens FROM sessions WHERE conversation_id = ?",
                 (conversation_id,),
             ).fetchone()
             prev_phys = int(row["last_seen_physical_tokens"] or 0) if row else 0
-            dropped = prev_phys >= 60_000 and physical_tokens > 0 and physical_tokens <= int(prev_phys * 0.65)
-            should_rehydrate = bool(force_compact or dropped)
+            dropped = prev_phys >= 30_000 and physical_tokens > 0 and physical_tokens <= int(prev_phys * 0.65)
+            should_rehydrate = bool(force_compact or unrehydrated_checkpoint or dropped)
             new_tracked = physical_tokens if should_rehydrate else max(prev_phys, physical_tokens)
             now = utc_now_iso()
             if should_rehydrate:
@@ -2829,7 +3042,20 @@ class ACPStore:
                     "UPDATE sessions SET last_seen_physical_tokens = ? WHERE conversation_id = ?",
                     (new_tracked, conversation_id),
                 )
+
         if should_rehydrate:
+            # Auto-seal any unfolded pre-checkpoint steps into T1/T2/T3 BEFORE rehydrating
+            # so 100% of compacted history is captured in the LSM tree!
+            try:
+                self.auto_compress_sweep(
+                    conversation_id=conversation_id,
+                    max_folds=6,
+                    create_checkpoint=False,
+                    include_prior_epochs=True,
+                    reason="pre_rehydration_seal",
+                )
+            except Exception:
+                pass
             block = self.build_memory_rehydration_block(conversation_id)
             return block or None
         return None

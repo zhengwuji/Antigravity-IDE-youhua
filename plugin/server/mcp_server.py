@@ -14,15 +14,28 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
 from core.acp_store import ACPStore  # noqa: E402
+from core.agy_compat import (  # noqa: E402
+    detect_non_workspace_cwd,
+    detect_plugin_install_dir,
+    infer_cwd_from_all_absolute_tool_args,
+    is_explicit_absolute_or_home_path,
+    parse_schema_compat_mode,
+    parse_tool_filter,
+    resolve_host_compat,
+    sanitize_schema_to_minimal_subset,
+)
+from core.agy_utils import MCP_CALL_BUDGET_SEC  # noqa: E402
 from core.guard_engine import MAX_INLINE_UTF8_BYTES, truncate_utf8_safe  # noqa: E402
 
 def _load_plugin_version() -> str:
@@ -33,7 +46,7 @@ def _load_plugin_version() -> str:
             return v
     except Exception:
         pass
-    return "3.2.1"
+    return "3.5.0"
 
 
 PLUGIN_VERSION = _load_plugin_version()
@@ -62,15 +75,18 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "compress",
         "description": (
-            "Active Context Pruning (acp-kernel + Zero-LLM extractive pipeline): fold older steps into a T1 Capture block "
-            "(operation='capture' or zero-LLM 'auto_fold' with observation masking & 3-level convergence), or merge "
-            "2+ blocks into T2 Milestone / T3 Epoch blocks (operation='distill'|'condense'|'auto_distill')."
+            "Active Context Pruning (ranxianglei/billion-context acp-kernel + Zero-LLM extractive pipeline): "
+            "fold older steps into T1 Capture (`capture` or zero-LLM `auto_fold`), merge 2+ blocks into T2 Milestone / "
+            "T3 Epoch (`distill`/`auto_distill`/`condense`/`auto_condense`), or run a full 3-tier sweep (`auto_sweep`)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "conversation_id": {"type": "string"},
-                "operation": {"type": "string", "enum": ["capture", "auto_fold", "distill", "auto_distill", "condense"]},
+                "operation": {
+                    "type": "string",
+                    "enum": ["capture", "auto_fold", "distill", "auto_distill", "condense", "auto_condense", "auto_sweep"],
+                },
                 "mode": {"type": "string", "enum": ["steps", "blocks"], "default": "steps"},
                 "range_ref": {"type": "string", "description": "e.g. 's00000..s00025'"},
                 "start_step": {"type": "integer"},
@@ -158,16 +174,18 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "apply_edits",
         "description": (
-            "Atomically (or bestEffort) apply multi-hunk edits or create files across up to 50 workspace files "
-            "in one turn, with <=50-line drift auto-recovery, CRLF/BOM preservation, optional compact diff, "
-            "optional inline verify command, and automatic ACP read-cache invalidation."
+            "Atomic or bestEffort multi-file edits across up to 50 workspace files in one turn, or atomic WAL undo via `rollback_id`. "
+            "Supports hunks (target/replacement + startLine/endLine with unique <=50-line drift auto-recovery + replaceAll), "
+            "`create` XOR `hunks` + `overwrite`, `dryRun`, `bestEffort`, `diff` (+-2 lines), JSON-string edits compat, "
+            "and inline `verify` (CI=1, error hydration, spill, <=150s)."
         ),
         "inputSchema": {
             "type": "object",
-            "required": ["edits"],
             "properties": {
                 "edits": {
                     "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
                     "items": {
                         "type": "object",
                         "required": ["path"],
@@ -181,24 +199,33 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
                                     "properties": {
                                         "target": {"type": "string"},
                                         "replacement": {"type": "string"},
-                                        "startLine": {"type": "integer"},
-                                        "endLine": {"type": "integer"},
-                                        "replaceAll": {"type": "boolean", "default": False},
+                                        "startLine": {"type": "integer", "minimum": 1},
+                                        "endLine": {"type": "integer", "minimum": 1},
+                                        "replaceAll": {"type": "boolean"},
+                                        "replace_all": {"type": "boolean"},
                                     },
                                 },
                             },
                             "create": {"type": "string"},
-                            "overwrite": {"type": "boolean", "default": False},
+                            "overwrite": {"type": "boolean"},
+                            "target": {"type": "string"},
+                            "replacement": {"type": "string"},
+                            "replaceAll": {"type": "boolean"},
+                            "replace_all": {"type": "boolean"},
                         },
                     },
                 },
+                "rollback_id": {"type": "string", "description": "Optional WAL rollback_id from a prior apply_edits call to atomically undo it."},
                 "cwd": {"type": "string"},
-                "dryRun": {"type": "boolean", "default": False},
-                "bestEffort": {"type": "boolean", "default": False},
-                "diff": {"type": "boolean", "default": False},
-                "verify": {"type": "string", "description": "Optional post-edit shell command (e.g. pytest / npm run typecheck)."},
-                "verifyTimeoutSec": {"type": "integer", "default": 45},
-                "maxVerifyChars": {"type": "integer", "default": 4000},
+                "dryRun": {"type": "boolean"},
+                "dry_run": {"type": "boolean"},
+                "bestEffort": {"type": "boolean"},
+                "best_effort": {"type": "boolean"},
+                "diff": {"type": "boolean"},
+                "verify": {"type": "string", "description": "Optional short test/build command run after atomic write (CI=1)."},
+                "verifyTimeoutSec": {"type": "integer", "minimum": 1, "maximum": MCP_CALL_BUDGET_SEC},
+                "verify_timeout_sec": {"type": "integer", "minimum": 1, "maximum": MCP_CALL_BUDGET_SEC},
+                "maxVerifyChars": {"type": "integer", "minimum": 300, "maximum": 7500},
                 "conversation_id": {"type": "string"},
             },
         },
@@ -206,8 +233,10 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "batch_search",
         "description": (
-            "Run up to 20 concurrent text, regex, glob, fuzzy-path, or read-only git queries across the workspace "
-            "in a single turn (rg-first with Python fallback, water-fill <=8.8KB)."
+            "Parallel search (1-20 queries): text, regex, symbol (def-first), related (imports/tests/co-change), "
+            "glob (*/{a,b}), fuzzy, and 16 read-only git subcommands. Supports per-query path, glob, fileType, multiline, "
+            "enclosing=true (expands fn/class), outputMode (content|files_with_matches|count), sortBy (path|mtime), "
+            "contextLines (0..20), maxResults (1..200), auto-skipping lockfiles/*.min.*/*.map, <=8.8KB with spill + FTS5 vault."
         ),
         "inputSchema": {
             "type": "object",
@@ -215,27 +244,31 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
             "properties": {
                 "queries": {
                     "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
                     "items": {
                         "type": "object",
                         "required": ["pattern"],
                         "properties": {
+                            "type": {"type": "string", "enum": ["text", "regex", "symbol", "related", "glob", "fuzzy", "git"], "default": "text"},
                             "pattern": {"type": "string"},
-                            "type": {"type": "string", "enum": ["text", "regex", "glob", "fuzzy", "git"], "default": "text"},
                             "path": {"type": "string"},
-                            "glob": {"type": "string", "default": "*"},
+                            "glob": {"type": "string"},
                             "fileType": {"type": "string"},
-                            "multiline": {"type": "boolean", "default": False},
-                            "outputMode": {"type": "string", "enum": ["content", "files_with_matches", "count"], "default": "content"},
-                            "sortBy": {"type": "string", "enum": ["path", "mtime"], "default": "path"},
+                            "multiline": {"type": "boolean"},
+                            "enclosing": {"type": "boolean"},
+                            "outputMode": {"type": "string", "enum": ["content", "files_with_matches", "count"]},
+                            "sortBy": {"type": "string", "enum": ["path", "mtime"]},
                             "caseSensitive": {"type": "boolean"},
-                            "contextLines": {"type": "integer", "default": 0},
-                            "maxResults": {"type": "integer", "default": 20},
-                            "max_results": {"type": "integer", "default": 20},
+                            "case_insensitive": {"type": "boolean"},
+                            "contextLines": {"type": "integer", "minimum": 0, "maximum": 20},
+                            "maxResults": {"type": "integer", "minimum": 1, "maximum": 200},
+                            "max_results": {"type": "integer", "minimum": 1, "maximum": 200},
                         },
                     },
                 },
                 "cwd": {"type": "string"},
-                "maxChars": {"type": "integer", "default": 8800},
+                "maxChars": {"type": "integer", "minimum": 500, "maximum": 8800},
                 "conversation_id": {"type": "string"},
             },
         },
@@ -243,16 +276,18 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "quick_outline",
         "description": (
-            "Extract compact multi-language symbol & section outlines ([startLine-endLine]) across up to 40 files "
-            "(Python AST, TS/JS, HTML/Vue/Svelte, CSS, Go, Rust, Java/C/C++, GDScript, Shell, Markdown, JSON/YAML) <=8.8KB."
+            "Fast symbol/section outlines or signatures-only skeleton (mode='skeleton') for up to 40 files "
+            "(18+ languages: TS/JS/HTML/Vue/Svelte/Astro/CSS/Py/GDScript/Go/Rust/Java/Kotlin/C#/Swift/C++/Dart/Shell/MD/JSON/YAML/SQL/Dockerfile/Proto/GraphQL/Terraform) "
+            "before ranged read_file. maxChars default 8500; 8800B UTF-8 max."
         ),
         "inputSchema": {
             "type": "object",
             "required": ["paths"],
             "properties": {
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Up to 40 file paths to outline."},
                 "cwd": {"type": "string"},
-                "maxChars": {"type": "integer", "default": 8800},
+                "paths": {"type": "array", "minItems": 1, "maxItems": 40, "items": {"type": "string"}},
+                "mode": {"type": "string", "enum": ["outline", "skeleton"]},
+                "maxChars": {"type": "integer", "minimum": 1000, "maximum": 8800},
                 "conversation_id": {"type": "string"},
             },
         },
@@ -260,15 +295,21 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "read_slices",
         "description": (
-            "Batch-extract multi-language outlines (`outlines`) and/or targeted line-range slices (`slices` or "
-            "compact `lineRanges` like 'src/app.py:10-30,50-80') across multiple files in one turn (<=8.8KB)."
+            "Batch-extract a PageRank architectural repo map (`repo_map=True`), 18-language symbol outlines (up to 40 `outlines`), "
+            "direct symbol bodies (`symbols`: 'path::sym1,Cls.m', up to 30), and/or targeted line slices (`slices` or `lineRanges`: 'path:s-e,s2-e2') "
+            "in one turn (<=8.8KB, overflow auto-archived to FTS5 vault)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "outlines": {"type": "array", "items": {"type": "string"}, "description": "Up to 40 file paths to outline."},
+                "repo_map": {"type": "boolean", "default": False, "description": "Generate a PageRank dependency-ranked workspace Repo Map."},
+                "max_files": {"type": "integer", "default": 15, "description": "Max ranked files to include when repo_map=True (1-40)."},
+                "focus_query": {"type": "string", "description": "Optional keywords to boost relevant files in repo_map."},
+                "outlines": {"type": "array", "maxItems": 40, "items": {"type": "string"}, "description": "File paths to outline."},
+                "symbols": {"type": "array", "maxItems": 30, "items": {"type": "string"}, "description": "Symbol bodies: 'path::sym1,Cls.m' or 'path#sym'."},
                 "slices": {
                     "type": "array",
+                    "maxItems": 30,
                     "items": {
                         "type": "object",
                         "required": ["path", "ranges"],
@@ -278,13 +319,9 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
                         },
                     },
                 },
-                "lineRanges": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Compact range specs like 'src/app.py:10-30,50-80'.",
-                },
+                "lineRanges": {"type": "array", "maxItems": 30, "items": {"type": "string"}, "description": "Shorthand 'path:start-end,s2-e2'."},
+                "maxChars": {"type": "integer", "minimum": 1000, "maximum": 8800},
                 "cwd": {"type": "string"},
-                "maxChars": {"type": "integer", "default": 8800},
                 "conversation_id": {"type": "string"},
             },
         },
@@ -292,8 +329,9 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "run_checks",
         "description": (
-            "Run up to 12 independent build/lint/test/diagnostic commands concurrently (<=150s shared budget), "
-            "with Windows PowerShell unwrapping and Head-Tail adaptive compact/full folding (<=8.8KB)."
+            f"Run up to 12 independent non-interactive shell commands concurrently (concurrency 1..8, shared {MCP_CALL_BUDGET_SEC}s budget, CI=1 default). "
+            "outputMode='compact' (default) folds passing items to 1-line summaries and preserves failing root causes + error hydration + spill file; "
+            "failFast=true aborts remaining commands on first failure."
         ),
         "inputSchema": {
             "type": "object",
@@ -301,6 +339,8 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
             "properties": {
                 "commands": {
                     "type": "array",
+                    "minItems": 1,
+                    "maxItems": 12,
                     "items": {
                         "type": "object",
                         "required": ["command"],
@@ -308,15 +348,16 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
                             "name": {"type": "string"},
                             "command": {"type": "string"},
                             "cwd": {"type": "string"},
-                            "timeoutSec": {"type": "integer", "default": 30},
+                            "timeoutSec": {"type": "integer", "minimum": 1, "maximum": MCP_CALL_BUDGET_SEC},
                         },
                     },
                 },
+                "concurrency": {"type": "integer", "minimum": 1, "maximum": 8},
+                "timeoutSec": {"type": "integer", "minimum": 1, "maximum": MCP_CALL_BUDGET_SEC},
+                "outputMode": {"type": "string", "enum": ["compact", "full"]},
+                "failFast": {"type": "boolean"},
+                "maxChars": {"type": "integer", "minimum": 500, "maximum": 8800},
                 "cwd": {"type": "string"},
-                "concurrency": {"type": "integer", "default": 4},
-                "timeoutSec": {"type": "integer", "default": 30},
-                "outputMode": {"type": "string", "enum": ["compact", "full"], "default": "compact"},
-                "maxChars": {"type": "integer", "default": 8800},
                 "conversation_id": {"type": "string"},
             },
         },
@@ -475,14 +516,14 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
-        "name": "app_toggle_widget",
-        "description": "App-only: start or stop the Antigravity-bound circular floating HUD widget.",
+        "name": "app_manual_compress",
+        "description": "App-only: run a manual full 3-tier zero-LLM LSM compression sweep, guarantee a fresh continuation checkpoint, and optionally dispatch /compact to Antigravity composer.",
         "inputSchema": {
             "type": "object",
-            "required": ["enabled"],
             "properties": {
-                "enabled": {"type": "boolean"},
                 "conversation_id": {"type": "string"},
+                "trigger_compact": {"type": "boolean", "default": False},
+                "dispatch_compact": {"type": "boolean", "default": False},
             },
         },
         "_meta": {"ui": {"visibility": ["app"]}},
@@ -507,6 +548,19 @@ def _error(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
+def _clean_payload(obj: Any) -> Any:
+    """Strip None values recursively to slash MCP JSON token overhead (mcp-context-cleaner style)."""
+    if isinstance(obj, dict):
+        return {k: _clean_payload(v) for k, v in obj.items() if v is not None}
+    if isinstance(obj, list):
+        return [_clean_payload(x) for x in obj]
+    return obj
+
+
+def _compact_json(obj: Any) -> str:
+    return json.dumps(_clean_payload(obj), separators=(",", ":"), ensure_ascii=False)
+
+
 def _text_result(text: str) -> dict[str, Any]:
     return {
         "content": [{"type": "text", "text": truncate_utf8_safe(text, max_bytes=MAX_INLINE_UTF8_BYTES)}],
@@ -526,7 +580,7 @@ def _handle_tool_call(store: ACPStore, name: str, args: dict[str, Any]) -> dict[
             "estimated_cache_usd_saved": snap["kv_cache"]["estimated_cache_usd_saved"],
         }
         st["guard_savings"] = snap["guard"]["savings"]
-        return _text_result(json.dumps(st, indent=2, ensure_ascii=False))
+        return _text_result(_compact_json(st))
 
     if name == "compress":
         op = (args.get("operation") or "").strip().lower()
@@ -542,6 +596,19 @@ def _handle_tool_call(store: ACPStore, name: str, args: dict[str, Any]) -> dict[
             res = store.auto_distill_blocks(
                 conversation_id=args.get("conversation_id"),
                 block_ids=args.get("block_ids"),
+                target_tier=2,
+            )
+        elif op == "auto_condense":
+            res = store.auto_distill_blocks(
+                conversation_id=args.get("conversation_id"),
+                block_ids=args.get("block_ids"),
+                target_tier=3,
+            )
+        elif op == "auto_sweep":
+            res = store.auto_compress_sweep(
+                conversation_id=args.get("conversation_id"),
+                create_checkpoint=True,
+                reason="mcp_auto_sweep",
             )
         elif op in ("distill", "condense") or mode == "blocks" or args.get("block_ids"):
             res = store.compress_blocks(
@@ -662,64 +729,75 @@ def _handle_tool_call(store: ACPStore, name: str, args: dict[str, Any]) -> dict[
 
     if name == "apply_edits":
         sess = store.resolve_session(args.get("conversation_id"))
+        eff_cwd = _resolve_fast_cwd("apply_edits", args, sess)
         res = guard.apply_edits(
-            edits=args.get("edits") or [],
-            cwd=args.get("cwd") or (sess.get("cwd") if sess else None),
-            conversation_id=sess["conversation_id"] if sess else args.get("conversation_id"),
-            dry_run=bool(args.get("dryRun", False)),
-            best_effort=bool(args.get("bestEffort", False)),
+            edits=args.get("edits"),
+            cwd=eff_cwd,
+            dry_run=bool(args.get("dryRun", args.get("dry_run", False))),
+            best_effort=bool(args.get("bestEffort", args.get("best_effort", False))),
             diff=bool(args.get("diff", False)),
             verify=args.get("verify"),
-            verify_timeout_sec=int(args.get("verifyTimeoutSec", 45)),
-            max_verify_chars=int(args.get("maxVerifyChars", 4000)),
+            verify_timeout_sec=int(args.get("verifyTimeoutSec", args.get("verify_timeout_sec", 60)) or 60),
+            max_verify_chars=int(args.get("maxVerifyChars", 4000) or 4000),
+            conversation_id=sess["conversation_id"] if sess else args.get("conversation_id"),
+            rollback_id=args.get("rollback_id"),
         )
-        return {
-            "content": [{"type": "text", "text": truncate_utf8_safe(res["formatted"], max_bytes=MAX_INLINE_UTF8_BYTES)}],
-            "isError": not bool(res.get("ok", True)),
-        }
+        return _text_result(_compact_json(res))
 
     if name == "batch_search":
         sess = store.resolve_session(args.get("conversation_id"))
+        eff_cwd = _resolve_fast_cwd("batch_search", args, sess)
         out = guard.batch_search(
-            queries=args.get("queries") or [],
-            cwd=args.get("cwd") or (sess.get("cwd") if sess else None),
+            queries=args.get("queries"),
+            cwd=eff_cwd,
             conversation_id=sess["conversation_id"] if sess else args.get("conversation_id"),
-            max_chars=int(args.get("maxChars", MAX_INLINE_UTF8_BYTES)),
+            max_chars=int(args.get("maxChars", 8500) or 8500),
         )
+        if out.get("is_error"):
+            return {"content": [{"type": "text", "text": out["formatted"]}], "isError": True}
         return _text_result(out["formatted"])
 
     if name == "quick_outline":
         sess = store.resolve_session(args.get("conversation_id"))
-        text = guard.quick_outline(
-            paths=args.get("paths") or [],
-            cwd=args.get("cwd") or (sess.get("cwd") if sess else None),
+        eff_cwd = _resolve_fast_cwd("quick_outline", args, sess)
+        out = guard.quick_outline(
+            paths=args.get("paths"),
+            mode=str(args.get("mode") or "outline"),
+            cwd=eff_cwd,
+            max_chars=int(args.get("maxChars", 8500) or 8500),
             conversation_id=sess["conversation_id"] if sess else args.get("conversation_id"),
-            max_chars=int(args.get("maxChars", MAX_INLINE_UTF8_BYTES)),
         )
-        return _text_result(text)
+        return {"content": [{"type": "text", "text": truncate_utf8_safe(out["text"], max_bytes=MAX_INLINE_UTF8_BYTES)}], "isError": bool(out.get("is_error"))}
 
     if name == "read_slices":
         sess = store.resolve_session(args.get("conversation_id"))
+        eff_cwd = _resolve_fast_cwd("read_slices", args, sess)
         text = guard.read_slices(
             outlines=args.get("outlines"),
+            symbols=args.get("symbols"),
             slices=args.get("slices"),
             line_ranges=args.get("lineRanges"),
-            cwd=args.get("cwd") or (sess.get("cwd") if sess else None),
+            cwd=eff_cwd,
             conversation_id=sess["conversation_id"] if sess else args.get("conversation_id"),
-            max_chars=int(args.get("maxChars", MAX_INLINE_UTF8_BYTES)),
+            repo_map=bool(args.get("repo_map", False)),
+            max_files=int(args.get("max_files", 15)),
+            focus_query=str(args.get("focus_query") or ""),
+            max_chars=int(args.get("maxChars", 8500) or 8500),
         )
         return _text_result(text)
 
     if name == "run_checks":
         sess = store.resolve_session(args.get("conversation_id"))
+        eff_cwd = _resolve_fast_cwd("run_checks", args, sess)
         text = guard.run_checks(
-            commands=args.get("commands") or [],
-            cwd=args.get("cwd") or (sess.get("cwd") if sess else None),
+            commands=args.get("commands"),
+            cwd=eff_cwd,
             conversation_id=sess["conversation_id"] if sess else args.get("conversation_id"),
-            concurrency=int(args.get("concurrency", 4)),
-            timeout_sec=int(args.get("timeoutSec", 30)),
-            output_mode=str(args.get("outputMode", "compact")),
-            max_chars=int(args.get("maxChars", MAX_INLINE_UTF8_BYTES)),
+            concurrency=int(args.get("concurrency", 4) or 4),
+            timeout_sec=int(args.get("timeoutSec", 60) or 60),
+            output_mode=str(args.get("outputMode") or "compact"),
+            fail_fast=bool(args.get("failFast", False)),
+            max_chars=int(args.get("maxChars", 8000) or 8000),
         )
         return _text_result(text)
 
@@ -831,6 +909,40 @@ def _handle_tool_call(store: ACPStore, name: str, args: dict[str, Any]) -> dict[
             "isError": False,
         }
 
+    if name == "app_manual_compress":
+        cid = args.get("conversation_id")
+        sw_res = store.auto_compress_sweep(
+            conversation_id=cid,
+            max_folds=8,
+            create_checkpoint=True,
+            include_prior_epochs=True,
+            reason="manual_dashboard_compress",
+        )
+        if not sw_res.get("checkpoint_id"):
+            cp = store.create_checkpoint(
+                conversation_id=cid,
+                reason="manual_dashboard_compress",
+                write_artifact=True,
+            )
+            sw_res["checkpoint_id"] = cp.get("checkpoint_id")
+            sw_res["artifact_path"] = cp.get("artifact_path")
+            sw_res["checkpoint_created"] = bool(sw_res["checkpoint_id"])
+        sw_res["rehydration_ready"] = True
+        sw_res["compact_command"] = "/compact"
+        if bool(args.get("dispatch_compact", False)):
+            from core.composer_dispatch import dispatch_composer_compact
+
+            sw_res["compact_dispatch"] = dispatch_composer_compact("/compact")
+        else:
+            sw_res["compact_dispatch"] = {"dispatched": False, "method": "skipped", "reason": "未请求自动发送"}
+        snap = store.get_estimator_snapshot(conversation_id=cid)
+        snap["action_result"] = sw_res
+        return {
+            "content": [{"type": "text", "text": json.dumps(sw_res, ensure_ascii=False)}],
+            "structuredContent": snap,
+            "isError": False,
+        }
+
     if name == "app_build_rescue":
         rb = guard.build_rescue_brief(conversation_id=args.get("conversation_id"))
         return {
@@ -883,61 +995,6 @@ def _handle_tool_call(store: ACPStore, name: str, args: dict[str, Any]) -> dict[
             "isError": False,
         }
 
-    if name == "app_toggle_widget":
-        import subprocess
-
-        enabled = bool(args.get("enabled", False))
-        guard.update_settings({"auto_launch_widget": enabled})
-        pid_file = store.data_dir / "chatbar_widget.pid"
-        if enabled:
-            if not store.is_widget_running():
-                widget_script = PLUGIN_ROOT / "scripts" / "chatbar_widget.py"
-                if widget_script.exists():
-                    py_exe = Path(sys.executable)
-                    pyw_exe = py_exe.with_name("pythonw.exe")
-                    runner = str(pyw_exe if pyw_exe.exists() else py_exe)
-                    cflags = (subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS) if sys.platform == "win32" else 0
-                    try:
-                        subprocess.Popen(
-                            [runner, str(widget_script), "--singleton", "--data-dir", str(store.data_dir)],
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            close_fds=True,
-                            creationflags=cflags,
-                        )
-                    except Exception:
-                        pass
-        else:
-            if pid_file.exists():
-                try:
-                    pid = int(pid_file.read_text(encoding="utf-8").strip())
-                    if pid > 0:
-                        if sys.platform == "win32":
-                            import ctypes
-
-                            handle = ctypes.windll.kernel32.OpenProcess(1, False, pid)
-                            if handle:
-                                ctypes.windll.kernel32.TerminateProcess(handle, 0)
-                                ctypes.windll.kernel32.CloseHandle(handle)
-                        else:
-                            import signal
-
-                            os.kill(pid, signal.SIGTERM)
-                except Exception:
-                    pass
-                try:
-                    pid_file.unlink(missing_ok=True)
-                except Exception:
-                    pass
-        snap = store.get_estimator_snapshot(conversation_id=args.get("conversation_id"))
-        snap["guard"]["widget_running"] = enabled
-        return {
-            "content": [{"type": "text", "text": json.dumps({"widget_running": enabled}, ensure_ascii=False)}],
-            "structuredContent": snap,
-            "isError": False,
-        }
-
     raise ValueError(f"Unknown tool: {name}")
 
 
@@ -949,6 +1006,93 @@ def _read_ui_html() -> str:
     raise FileNotFoundError(f"UI resource file not found: {UI_FILE}")
 
 
+_SERVER_STATE: dict[str, Any] = {
+    "default_cwd": None,
+    "client_supports_roots": False,
+    "roots_fetched": False,
+    "next_server_req_id": 900_000,
+    "host_compat": resolve_host_compat(),
+    "schema_compat": parse_schema_compat_mode(os.environ.get("AGY_FAST_SCHEMA_COMPAT")) or "standard",
+    "allowed_tools": None,
+}
+
+
+def _file_uri_to_path(uri: str) -> str | None:
+    if not uri or not uri.startswith("file://"):
+        return None
+    parsed = urlparse(uri)
+    raw_path = unquote(parsed.path or "")
+    if sys.platform == "win32":
+        if parsed.netloc:
+            return f"\\\\{parsed.netloc}{raw_path.replace('/', chr(92))}"
+        if raw_path.startswith("/") and len(raw_path) >= 3 and raw_path[2] == ":":
+            raw_path = raw_path[1:]
+        return raw_path.replace("/", "\\")
+    return raw_path
+
+
+def _resolve_fast_cwd(tool_name: str, args: dict[str, Any], sess: dict[str, Any] | None) -> str | None:
+    """Resolve safe workspace cwd: explicit arg -> MCP roots/list -> session cwd -> all-absolute inference."""
+    raw_cwd = args.get("cwd")
+    if raw_cwd is not None and not isinstance(raw_cwd, str):
+        raise ValueError(f"'cwd' must be a string path (received {type(raw_cwd).__name__}).")
+    trimmed = (raw_cwd or "").strip()
+    default_root = _SERVER_STATE.get("default_cwd") or (sess.get("cwd") if sess else None)
+
+    if trimmed:
+        if is_explicit_absolute_or_home_path(trimmed):
+            return os.path.expanduser(trimmed)
+        if default_root:
+            return str((Path(default_root) / trimmed).resolve())
+        plugin_dir = detect_plugin_install_dir(os.getcwd(), PLUGIN_ROOT)
+        if plugin_dir:
+            raise ValueError(
+                f"'cwd' must be an absolute workspace path because MCP server started inside plugin directory ({plugin_dir})."
+            )
+        non_ws = detect_non_workspace_cwd(os.getcwd())
+        if non_ws:
+            raise ValueError(
+                f"'cwd' must be an absolute workspace path because MCP server started in {non_ws['place']} ({non_ws['dir']})."
+            )
+        return str(Path(trimmed).resolve())
+
+    if default_root:
+        return str(default_root)
+
+    plugin_dir = detect_plugin_install_dir(os.getcwd(), PLUGIN_ROOT)
+    non_ws = detect_non_workspace_cwd(os.getcwd())
+    if plugin_dir or non_ws:
+        inferred = infer_cwd_from_all_absolute_tool_args(tool_name, args)
+        if inferred:
+            return inferred
+        where = f"the plugin directory ({plugin_dir})" if plugin_dir else f"{non_ws['place']} ({non_ws['dir']})"  # type: ignore[index]
+        raise ValueError(
+            f"'cwd' is required because this host did not report workspace roots via MCP roots/list and the server started in {where}. Pass the active workspace root explicitly in 'cwd'."
+        )
+    return None
+
+
+def _get_effective_tools_spec() -> list[dict[str, Any]]:
+    allowed = _SERVER_STATE.get("allowed_tools")
+    compat = _SERVER_STATE.get("host_compat") or resolve_host_compat()
+    schema_mode = _SERVER_STATE.get("schema_compat") or "standard"
+    prefer_str_edits = compat.get("edits_format") == "string"
+    out: list[dict[str, Any]] = []
+    for spec in TOOLS_SPEC:
+        if allowed is not None and spec["name"] not in allowed:
+            continue
+        item = json.loads(json.dumps(spec))
+        if item["name"] == "apply_edits" and prefer_str_edits:
+            item["inputSchema"]["properties"]["edits"] = {
+                "type": "string",
+                "description": 'JSON array string (1-50 files): [{"path","hunks"?:[{"target","replacement","startLine"?,"endLine"?,"replaceAll"?}],"create"?,"overwrite"?}].',
+            }
+        if schema_mode == "minimal":
+            item["inputSchema"] = sanitize_schema_to_minimal_subset(item["inputSchema"])
+        out.append(item)
+    return out
+
+
 def dispatch_request(store: ACPStore, msg: dict[str, Any]) -> dict[str, Any] | None:
     req_id = msg.get("id")
     method = msg.get("method", "")
@@ -957,6 +1101,9 @@ def dispatch_request(store: ACPStore, msg: dict[str, Any]) -> dict[str, Any] | N
     if method == "initialize":
         client_ver = params.get("protocolVersion")
         ver = client_ver if client_ver in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[-1]
+        caps = params.get("capabilities") or {}
+        _SERVER_STATE["client_supports_roots"] = isinstance(caps, dict) and "roots" in caps
+        _SERVER_STATE["host_compat"] = resolve_host_compat(client_info=params.get("clientInfo"))
         return _success(
             req_id,
             {
@@ -968,6 +1115,9 @@ def dispatch_request(store: ACPStore, msg: dict[str, Any]) -> dict[str, Any] | N
                 "serverInfo": {"name": "billion-context-acp", "version": PLUGIN_VERSION},
             },
         )
+    if method == "notifications/roots/list_changed":
+        _SERVER_STATE["roots_fetched"] = False
+        return None
     if method.startswith("notifications/"):
         return None
     if method == "ping":
@@ -980,7 +1130,7 @@ def dispatch_request(store: ACPStore, msg: dict[str, Any]) -> dict[str, Any] | N
                     {
                         "uri": APP_URI,
                         "name": "Billion Context Studio",
-                        "description": "Original Billion-Context v3.0 Plugin Dashboard (上下文估算 · 缓存续温 · 崩溃抢救 · 记忆树 · 护栏配置).",
+                        "description": f"Billion Context Studio v{PLUGIN_VERSION} Plugin Dashboard (上下文窗口 · 缓存续温 · 崩溃抢救 · 记忆树 · 护栏配置).",
                         "mimeType": UI_MIME_TYPE,
                         "_meta": {"ui": {"prefersBorder": False}},
                     }
@@ -1009,9 +1159,12 @@ def dispatch_request(store: ACPStore, msg: dict[str, Any]) -> dict[str, Any] | N
             },
         )
     if method == "tools/list":
-        return _success(req_id, {"tools": TOOLS_SPEC})
+        return _success(req_id, {"tools": _get_effective_tools_spec()})
     if method == "tools/call":
         tool_name = params.get("name", "")
+        allowed = _SERVER_STATE.get("allowed_tools")
+        if allowed is not None and tool_name not in allowed:
+            return _error(req_id, -32602, f"Tool '{tool_name}' is not enabled in current --tools filter.")
         tool_args = dict(params.get("arguments") or {})
         # Extract host-injected conversation ID from _meta if caller didn't pass one
         if not tool_args.get("conversation_id"):
@@ -1047,15 +1200,26 @@ def dispatch_request(store: ACPStore, msg: dict[str, Any]) -> dict[str, Any] | N
     return None
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Billion-Context v3.0 MCP Stdio Server")
-    parser.add_argument("--data-dir", default=None, help="Persistent ACP data directory")
-    args, _ = parser.parse_known_args()
-
-    store = ACPStore(data_dir=args.data_dir)
-    stdin_stream = sys.stdin.buffer
-
-    while True:
+def _maybe_request_roots_sync(stdin_stream: Any, msg: dict[str, Any], buffered_msgs: list[dict[str, Any]]) -> None:
+    """When host declares `roots` capability and a fast tool omits/relativizes cwd, query `roots/list`."""
+    if not _SERVER_STATE.get("client_supports_roots") or _SERVER_STATE.get("roots_fetched"):
+        return
+    if msg.get("method") != "tools/call":
+        return
+    params = msg.get("params") or {}
+    tname = params.get("name", "")
+    if tname not in ("batch_search", "apply_edits", "read_slices", "quick_outline", "run_checks"):
+        return
+    targs = params.get("arguments") or {}
+    raw_cwd = targs.get("cwd")
+    if isinstance(raw_cwd, str) and is_explicit_absolute_or_home_path(raw_cwd):
+        return
+    _SERVER_STATE["roots_fetched"] = True
+    rid = _SERVER_STATE["next_server_req_id"]
+    _SERVER_STATE["next_server_req_id"] = rid + 1
+    _write_message({"jsonrpc": "2.0", "id": rid, "method": "roots/list", "params": {}})
+    # Read responses until we get our roots/list reply (buffering any interleaved client requests)
+    for _ in range(16):
         raw_line = stdin_stream.readline()
         if not raw_line:
             break
@@ -1063,10 +1227,69 @@ def main() -> None:
         if not line:
             continue
         try:
-            msg = json.loads(line)
-        except json.JSONDecodeError as exc:
-            _write_message(_error(None, -32700, f"Parse error: {exc}"))
+            reply = json.loads(line)
+        except json.JSONDecodeError:
             continue
+        if reply.get("id") == rid and ("result" in reply or "error" in reply):
+            roots = (reply.get("result") or {}).get("roots") or []
+            for r in roots:
+                if isinstance(r, dict) and isinstance(r.get("uri"), str):
+                    p = _file_uri_to_path(r["uri"])
+                    if p and Path(p).is_dir():
+                        _SERVER_STATE["default_cwd"] = p
+                        return
+            return
+        buffered_msgs.append(reply)
+
+
+def main(argv: list[str] | None = None) -> None:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Direct CLI passthrough mode (`--cli <search|outline|slice|edit|check> ...`) for Subagents & Swarm workers
+    if "--cli" in raw_argv:
+        idx = raw_argv.index("--cli")
+        from core.agy_cli import run_agy_fast_cli
+
+        rc = run_agy_fast_cli(raw_argv[idx + 1 :])
+        raise SystemExit(rc)
+
+    parser = argparse.ArgumentParser(description=f"Billion-Context v{PLUGIN_VERSION} MCP Stdio Server")
+    parser.add_argument("--data-dir", default=None, help="Persistent ACP data directory")
+    parser.add_argument("--tools", default=None, help="Comma-separated subset of MCP tools to expose")
+    parser.add_argument("--schema-compat", choices=["standard", "minimal"], default=None, help="JSON Schema compatibility profile")
+    args, _ = parser.parse_known_args(raw_argv)
+
+    all_names = {t["name"] for t in TOOLS_SPEC}
+    raw_tools = args.tools or os.environ.get("BILLION_CONTEXT_TOOLS") or os.environ.get("AGY_FAST_TOOLS")
+    if raw_tools and raw_tools.strip():
+        _SERVER_STATE["allowed_tools"] = parse_tool_filter(raw_tools.strip(), all_names, "--tools")
+    else:
+        _SERVER_STATE["allowed_tools"] = None
+
+    if args.schema_compat:
+        _SERVER_STATE["schema_compat"] = args.schema_compat
+    else:
+        _SERVER_STATE["schema_compat"] = parse_schema_compat_mode(os.environ.get("AGY_FAST_SCHEMA_COMPAT")) or "standard"
+
+    store = ACPStore(data_dir=args.data_dir)
+    stdin_stream = sys.stdin.buffer
+    buffered: list[dict[str, Any]] = []
+
+    while True:
+        if buffered:
+            msg = buffered.pop(0)
+        else:
+            raw_line = stdin_stream.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError as exc:
+                _write_message(_error(None, -32700, f"Parse error: {exc}"))
+                continue
+        _maybe_request_roots_sync(stdin_stream, msg, buffered)
         resp = dispatch_request(store, msg)
         if resp is not None:
             _write_message(resp)
