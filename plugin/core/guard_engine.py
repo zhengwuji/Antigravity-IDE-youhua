@@ -521,22 +521,31 @@ def analyze_kv_cache_and_loops(
     prev_ts: float | None = None
     saw_compact = False
 
-    # Loop watch: detect repeated failing commands or repeated edits on same file after errors
-    recent_failures: list[str] = []
-    edit_touch_counts: dict[str, int] = {}
+    # Loop watch: detect *active* consecutive command failures paired with repeated edits
+    # in a bounded recent window (reset on CHECKPOINT, /compact, or any passing command exit 0).
+    cmd_exit_re = re.compile(r"^Command exited with code (-?\d+)\b", re.M)
+    loop_turn_id = 0
+    consecutive_failures: list[tuple[int, int]] = []  # (seq_idx, turn_id)
+    edit_events: list[tuple[int, int, str]] = []  # (seq_idx, turn_id, path)
+    last_cmd_exit_code: int | None = None
+    seq_idx = -1
 
     def _mark_boundary_on_all_models() -> None:
         for st in per_model.values():
             st["had_boundary_since_last"] = True
 
     for s in steps:
+        seq_idx += 1
         stype = str(s.get("type") or "")
         content = str(s.get("content") or "")
         est = max(4, int(len(content) / 3.6))
 
         if stype == "CHECKPOINT":
-            # Compaction resets active window composition and epoch model counters
+            # Compaction resets active window composition, epoch counters, and loop-watch history
             saw_compact = True
+            consecutive_failures.clear()
+            edit_events.clear()
+            last_cmd_exit_code = None
             _mark_boundary_on_all_models()
             for st in per_model.values():
                 st["turns_in_epoch"] = 0
@@ -553,7 +562,12 @@ def analyze_kv_cache_and_loops(
         if stype == "USER_INPUT":
             if "/compact" in content:
                 saw_compact = True
+                consecutive_failures.clear()
+                edit_events.clear()
+                last_cmd_exit_code = None
                 _mark_boundary_on_all_models()
+            else:
+                loop_turn_id += 1
             if "<USER_SETTINGS_CHANGE>" in content:
                 _mark_boundary_on_all_models()
 
@@ -576,9 +590,18 @@ def analyze_kv_cache_and_loops(
                 elif tn == "run_command":
                     comp_buckets["terminal"] += 250
                 elif tn in ("edit_file", "write_file") and isinstance(args, dict):
-                    p = str(args.get("Path") or "")
+                    p = str(args.get("Path") or args.get("TargetFile") or "").strip().strip('"').replace("\\", "/")
                     if p:
-                        edit_touch_counts[p] = edit_touch_counts.get(p, 0) + 1
+                        edit_events.append((seq_idx, loop_turn_id, p))
+                    comp_buckets["edits_and_tools"] += 180
+                elif tn.endswith("apply_edits") and isinstance(args, dict):
+                    ed_list = args.get("edits")
+                    if isinstance(ed_list, list):
+                        for ed in ed_list:
+                            if isinstance(ed, dict):
+                                ep = str(ed.get("path") or "").strip().strip('"').replace("\\", "/")
+                                if ep:
+                                    edit_events.append((seq_idx, loop_turn_id, ep))
                     comp_buckets["edits_and_tools"] += 180
                 else:
                     comp_buckets["edits_and_tools"] += 120
@@ -586,12 +609,21 @@ def analyze_kv_cache_and_loops(
         if stype == "GENERIC":
             if "Showing lines " in content:
                 comp_buckets["file_reads"] += est
-            elif "Command exited with code " in content:
-                comp_buckets["terminal"] += est
-                if "Command exited with code 0" not in content[:200]:
-                    recent_failures.append(f"step_{s.get('step_index')}")
             else:
-                comp_buckets["edits_and_tools"] += est
+                cmd_hdr = content.split("\nCommand output:", 1)[0][:512]
+                m_exit = cmd_exit_re.search(cmd_hdr)
+                if m_exit:
+                    comp_buckets["terminal"] += est
+                    exit_code = int(m_exit.group(1))
+                    last_cmd_exit_code = exit_code
+                    if exit_code == 0:
+                        consecutive_failures.clear()
+                    else:
+                        consecutive_failures.append((seq_idx, loop_turn_id))
+                elif "Command exited with code " in content[:200]:
+                    comp_buckets["terminal"] += est
+                else:
+                    comp_buckets["edits_and_tools"] += est
         elif stype in ("USER_INPUT", "SYSTEM_MESSAGE"):
             comp_buckets["user_and_system"] += est
 
@@ -859,8 +891,19 @@ def analyze_kv_cache_and_loops(
             4,
         )
 
-    hot_edit_files = [p for p, c in edit_touch_counts.items() if c >= 4]
-    loop_detected = len(recent_failures) >= 3 and len(hot_edit_files) >= 1
+    recent_cutoff_seq = max(0, seq_idx - 40)
+    recent_cutoff_turn = max(0, loop_turn_id - 1)
+    active_failures = [f for f in consecutive_failures if f[0] >= recent_cutoff_seq and f[1] >= recent_cutoff_turn]
+    recent_edit_counts: dict[str, int] = {}
+    for es, et, ep in edit_events:
+        if es >= recent_cutoff_seq and et >= recent_cutoff_turn:
+            recent_edit_counts[ep] = recent_edit_counts.get(ep, 0) + 1
+    hot_edit_files = [p for p, c in recent_edit_counts.items() if c >= 4]
+    loop_detected = (
+        len(active_failures) >= 3
+        and len(hot_edit_files) >= 1
+        and last_cmd_exit_code not in (None, 0)
+    )
 
     # Strip internal keys from bust_events
     clean_busts = [
@@ -924,7 +967,7 @@ def analyze_kv_cache_and_loops(
         "composition_tokens": comp_buckets,
         "loop_watch": {
             "oscillation_detected": loop_detected,
-            "recent_command_failures": len(recent_failures),
+            "recent_command_failures": len(active_failures),
             "repeated_edit_files": hot_edit_files[:3],
         },
     }

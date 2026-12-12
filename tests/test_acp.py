@@ -2180,6 +2180,57 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         d3 = guard.evaluate_pre_read("conv-hash-1", {"Path": str(cache_f)})
         self.assertEqual(d3["decision"], "allow")
 
+    def test_v40_loop_watch_resets_and_no_stale_oscillation(self) -> None:
+        from core.guard_engine import analyze_kv_cache_and_loops
+
+        # 1) Active thrashing (4 edits to core.py + 3 consecutive failing commands) triggers oscillation_detected
+        thrash_steps = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "fix core.py"},
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "edit_file", "args": {"Path": '"f:\\proj\\core.py"'}},
+                    {"name": "edit_file", "args": {"Path": "f:/proj/core.py"}},
+                    {"name": "edit_file", "args": {"Path": "f:/proj/core.py"}},
+                    {"name": "edit_file", "args": {"Path": "f:/proj/core.py"}},
+                ],
+            },
+            {"step_index": 2, "type": "GENERIC", "content": "Created At: 2026-12-12\nCommand exited with code 1.\n\nCommand output:\nfail 1"},
+            {"step_index": 3, "type": "GENERIC", "content": "Created At: 2026-12-12\nCommand exited with code 1.\n\nCommand output:\nfail 2"},
+            {"step_index": 4, "type": "GENERIC", "content": "Created At: 2026-12-12\nCommand exited with code 2.\n\nCommand output:\nfail 3"},
+        ]
+        res_active = analyze_kv_cache_and_loops(thrash_steps, "gemini-4-neon-high")
+        self.assertTrue(res_active["loop_watch"]["oscillation_detected"])
+        self.assertEqual(res_active["loop_watch"]["recent_command_failures"], 3)
+
+        # 2) A subsequent passing command (exit 0) clears the failure streak even if stdout prints "Command exited with code 1"
+        resolved_steps = list(thrash_steps) + [
+            {
+                "step_index": 5,
+                "type": "GENERIC",
+                "content": "Created At: 2026-12-12\nCommand exited with code 0.\n\nCommand output:\nCommand exited with code 1 in old log",
+            }
+        ]
+        res_fixed = analyze_kv_cache_and_loops(resolved_steps, "gemini-4-neon-high")
+        self.assertFalse(res_fixed["loop_watch"]["oscillation_detected"])
+        self.assertEqual(res_fixed["loop_watch"]["recent_command_failures"], 0)
+
+        # 3) CHECKPOINT resets loop watch completely
+        after_ckpt = list(thrash_steps) + [
+            {"step_index": 5, "type": "CHECKPOINT", "content": "Compacted"},
+            {"step_index": 6, "type": "USER_INPUT", "content": "Save VPN profile"},
+        ]
+        self.assertFalse(analyze_kv_cache_and_loops(after_ckpt, "gemini-4-neon-high")["loop_watch"]["oscillation_detected"])
+
+        # 4) Moving on to unrelated later turns (2+ USER_INPUT turns later) clears stale oscillation
+        later_turns = list(thrash_steps) + [
+            {"step_index": 5, "type": "USER_INPUT", "content": "ok do another task"},
+            {"step_index": 6, "type": "PLANNER_RESPONSE", "content": "done"},
+            {"step_index": 7, "type": "USER_INPUT", "content": "Save DataImpulse-US-HTTP profile, start VPN"},
+        ]
+        self.assertFalse(analyze_kv_cache_and_loops(later_turns, "gemini-4-neon-high")["loop_watch"]["oscillation_detected"])
+
 
 if __name__ == "__main__":
     unittest.main()

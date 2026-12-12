@@ -512,12 +512,34 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
         kv = guard.analyze_session_kv_cache(raw_steps, payload.get("modelName"))
         lw = kv.get("loop_watch", {})
         if lw.get("oscillation_detected"):
-            files_str = ", ".join(Path(f).name for f in lw.get("repeated_edit_files", []))
-            injected.append(
-                _make_ui_only_step(
-                    f"> ⚠️ **Billion-Context 振荡检测**：检测到连续命令失败并反复修改 `{files_str}`（此提示仅用户可见，零上下文污染）。"
-                )
-            )
+            files_list = [Path(str(f).strip().strip('"')).name for f in lw.get("repeated_edit_files", []) if str(f).strip()]
+            files_str = ", ".join(dict.fromkeys(files_list))
+            if files_str:
+                alert_sig = f"{int(lw.get('recent_command_failures') or 0)}:{files_str}"
+                alert_key = f"last_loop_alert:{cid}"
+                now_wall = time.time()
+                should_emit_loop = True
+                try:
+                    with store._connect() as conn:
+                        arow = conn.execute("SELECT value_json FROM plugin_settings WHERE key = ?", (alert_key,)).fetchone()
+                        if arow:
+                            prev_alert = json.loads(arow["value_json"])
+                            if prev_alert.get("sig") == alert_sig and (now_wall - float(prev_alert.get("ts") or 0)) < 600.0:
+                                should_emit_loop = False
+                        if should_emit_loop:
+                            conn.execute(
+                                "INSERT INTO plugin_settings (key, value_json, updated_at) VALUES (?, ?, ?) "
+                                "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                                (alert_key, json.dumps({"sig": alert_sig, "ts": now_wall}), str(now_wall)),
+                            )
+                except Exception:
+                    pass
+                if should_emit_loop:
+                    injected.append(
+                        _make_ui_only_step(
+                            f"> ⚠️ **Billion-Context 振荡检测**：检测到连续命令失败并反复修改 `{files_str}`（此提示仅用户可见，零上下文污染）。"
+                        )
+                    )
 
     should_nudge, urgent_count = store.check_and_update_nudge(
         cid,

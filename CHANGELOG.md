@@ -18,8 +18,11 @@
   - **子进程环境变量安全净化（`agy_utils.py`、`agy_fast.py`）**：新增 `build_safe_child_env()`，默认剥离 `ANTIGRAVITY_CSRF_TOKEN` 与常见云/AI 密钥环境变量（支持 `AGY_FAST_PRESERVE_ENV=1` 按需透传），防止测试脚本或搜索子进程意外读取宿主凭证。
   - **`batch_search` 全模式敏感路径过滤（`agy_fast.py`、`guard_engine.py`）**：将 `is_sensitive_file` 接入 `glob`、`fuzzy`、`rg` 与 Python fallback 检索链路，阻止通过批搜索枚举 `.env` / 私钥文件。
   - **文件读缓存内容 SHA-256 指纹校验（`guard_engine.py`）**：为 `file_reads` 幂等迁移 `content_sha256` 列，文件被同长度改写并恢复旧 `mtime` 时自动刷新重复读去重与 `diff_read` 缓存。
+  - **修复 `PreInvocation` 振荡检测长期误报刷屏（`guard_engine.py`、`hook_runner.py`）**：
+    - 之前 `analyze_kv_cache_and_loops()` 全会话累积历史命令失败与编辑次数且永不随 `CHECKPOINT`、`/compact`、命令成功（`exit 0`）或切换话题清零，导致早期出现过几次失败与编辑后，后续无关回合仍持续弹出 `⚠️ Billion-Context 振荡检测`。
+    - 现改为仅在最近活跃窗口（最新 `CHECKPOINT`/`/compact` 之后、最近 40 步与最近 2 个用户回合内）追踪**连续未解决的命令失败**（匹配行首真实退出码，任意 `exit 0` 即清零连败计数），并在 `hook_runner.py` 增加同签名 10 分钟去重，彻底消除陈旧误报与重复刷屏。
   - **开箱即用默认策略优化（`guard_engine.py`、`dashboard.html`、`bili.py`）**：新安装插件默认即启用 **极致自动压缩闭环**（`extreme_auto_compress=True`、`auto_compact_dispatch=True`、`auto_compact_threshold_pct=80`、`read_preset="extreme-12k"`、`target_context_budget=0` 自适应）与 **自适应 KV 缓存续温**（`keepalive_mode="auto"`、`keepalive_orchestrator_target="planner"`），同时保持 `diff_read=False`（稳妥默认）。
-  - 新增 `test_v40_extreme_auto_compress_closed_loop`、`test_chatbar_widget_low_cpu_optimizations` 与 `test_v40_windows_ps_security_and_cache_hardening`，全部 **18/18** 单元与端到端测试、语法校验与 Turn-0 前缀审计全绿通过。
+  - 新增 `test_v40_extreme_auto_compress_closed_loop`、`test_chatbar_widget_low_cpu_optimizations`、`test_v40_windows_ps_security_and_cache_hardening` 与 `test_v40_loop_watch_resets_and_no_stale_oscillation`，全部 **19/19** 单元与端到端测试、语法校验与 Turn-0 前缀审计全绿通过。
 
 ---
 
