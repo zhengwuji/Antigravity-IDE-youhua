@@ -611,7 +611,7 @@ def extract_markdown_symbols(lines: list[str]) -> list[SymbolEntry]:
         if m:
             lvl = len(m.group(1))
             symbols.append(SymbolEntry(f"h{lvl}", m.group(2).strip()[:90], idx + 1, idx + 1, max(0, lvl - 1)))
-    # Compute section end_lines
+    # Compute section end_lines & approximate token budget per Markdown heading
     n = len(lines)
     for i, sym in enumerate(symbols):
         sym.end_line = n
@@ -619,6 +619,10 @@ def extract_markdown_symbols(lines: list[str]) -> list[SymbolEntry]:
             if symbols[j].depth <= sym.depth:
                 sym.end_line = max(sym.start_line, symbols[j].start_line - 1)
                 break
+        sec_text = "\n".join(lines[sym.start_line - 1 : sym.end_line])
+        est_tok = max(1, (utf8_len(sec_text) + 3) // 4)
+        sec_lines = max(1, sym.end_line - sym.start_line + 1)
+        sym.detail = f"({sec_lines}L, ~{est_tok} tok)"
     return symbols
 
 
@@ -899,6 +903,8 @@ def format_standard_outline_section(
     if not symbols:
         return {"kind": "static", "header": header, "full_text": f"{header}\n(no top-level symbols detected)"}
     body = "\n".join(format_symbol_line(s) for s in symbols)
+    if rel_path.lower().endswith((".md", ".mdx")):
+        body += f'\n> Tip: read exact sections via read_slices(slices=[{{"path": "{rel_path}", "ranges": [[start, end]]}}])'
     return {"kind": "outline", "header": header, "symbols": symbols, "full_text": f"{header}\n{body}"}
 
 

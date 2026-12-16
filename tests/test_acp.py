@@ -2356,6 +2356,151 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         self.assertIsNotNone(h3)
         release_nonblocking_file_lock(h3)
 
+    def test_v40_auto_pins_idle_accel_md_outlines_bounded_slices_cli_pipe_and_circuit(self) -> None:
+        import os
+        from core.agy_fast import run_quick_outline, run_read_slices
+        from core.guard_engine import GuardEngine
+
+        store = ACPStore(data_dir=self.data_dir)
+        guard = store.get_guard()
+
+        # 1) Markdown section outlines include line spans + token estimates + read_slices tip
+        kb_dir = self.tmp_path / "knowledge_base_non_git"
+        kb_dir.mkdir(parents=True, exist_ok=True)
+        md_doc = kb_dir / "canon.md"
+        md_lines = [
+            "# 天圣总纲",
+            "总述内容 " + ("A" * 40),
+            "",
+            "## 第一节 铁律与禁令",
+            "第一条细则 " + ("B" * 80),
+            "第二条细则 " + ("C" * 80),
+            "## 第二节 物理边界",
+            "边界条件描述 " + ("D" * 80),
+        ]
+        md_doc.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+        qo_md = run_quick_outline(paths=[str(md_doc)], cwd=str(kb_dir), mode="skeleton")
+        self.assertFalse(qo_md["is_error"])
+        self.assertIn("tok)", qo_md["text"])
+        self.assertIn("read_slices", qo_md["text"])
+
+        # 2) Bounded slice streaming on >260KB file (`agy-dart #35`) + single-line char capping
+        big_file = kb_dir / "huge_log.md"
+        line_0 = "# Header " + ("X" * 800)
+        rest_lines = [f"line-{i}: sample record payload padding text" for i in range(2, 7000)]
+        big_file.write_text("\n".join([line_0] + rest_lines) + "\n", encoding="utf-8")
+        self.assertGreater(big_file.stat().st_size, 262_144)
+        rs_big = run_read_slices(
+            slices=[{"path": str(big_file), "ranges": [[1, 450]]}],
+            cwd=str(kb_dir),
+            max_chars=8500,
+        )
+        self.assertFalse(rs_big["is_error"])
+        self.assertIn("chars truncated", rs_big["text"])
+        self.assertIn("bounded slice guard", rs_big["text"])
+
+        # 3) Zero-LLM auto rule Pin extraction + workspace fallback inference (`agy-dart #42`) + CLI warnings (`agy-dart #34`)
+        tx_infer = self.tmp_path / "tx_infer.jsonl"
+        art_infer = self.tmp_path / "art_infer"
+        art_infer.mkdir(parents=True, exist_ok=True)
+        tx_infer.write_text(
+            "\n".join(
+                json.dumps(s, ensure_ascii=False)
+                for s in [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "content": (
+                            f"Command Working Directory: {kb_dir}\n"
+                            "<USER_REQUEST>\n严禁在天圣民间开放内燃机与飞机。\n必须保留双界铁律和皇室专营上限。\n请问今天天气如何？\n</USER_REQUEST>"
+                        ),
+                    },
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-high", "input_tokens": 455000, "output_tokens": 300},
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        cid_inf = "conv-v40-infer-pins"
+        # Deliberately pass empty workspace_paths and cwd -> inferred from transcript startup snapshot!
+        store.register_session(
+            conversation_id=cid_inf,
+            transcript_path=str(tx_infer),
+            artifact_dir=str(art_infer),
+            workspace_paths=[],
+            cwd=None,
+            model_name="gemini-4-hydrogen-high",
+        )
+        sess_inf = store.resolve_session(cid_inf)
+        self.assertTrue(sess_inf["workspace_key"])
+        pin_res = store.extract_auto_rule_pins(cid_inf)
+        self.assertGreaterEqual(pin_res["added_count"], 2)
+        # Re-running is idempotent (no duplicate pins)
+        self.assertEqual(store.extract_auto_rule_pins(cid_inf)["added_count"], 0)
+
+        # CLI diagnostic persistence + Non-Git Knowledge Base handoff rendering
+        guard.record_cli_diagnostic(cid_inf, cmd_str="python long_job.py", exit_code=124, incomplete=True, truncated_bytes=4096, source_id="src_demo123")
+        cp_inf = store.create_checkpoint(conversation_id=cid_inf, reason="test_infer", write_artifact=True)
+        self.assertIn("Non-Git Knowledge Base", cp_inf["packet_markdown"])
+        self.assertIn("CLI Output & Incomplete Stream Warnings", cp_inf["packet_markdown"])
+        self.assertIn("INCOMPLETE/TIMEOUT", cp_inf["packet_markdown"])
+
+        # 4) High-watermark >=88% accelerates idle auto `/compact` from 20s to 8s + countdown telemetry
+        now_t = time.time()
+        guard.update_lease(cid_inf, phase="IDLE")
+        with store._connect() as conn:
+            # Idle for only 10 seconds (below default 20s, but >= accelerated 8s because 455k/512k = 88.9% >= 88%)
+            conn.execute("UPDATE watchdog_leases SET updated_wall_ts = ? WHERE conversation_id = ?", (now_t - 10, cid_inf))
+        cd = guard.get_auto_compact_countdown(cid_inf, now_ts=now_t)
+        self.assertEqual(cd["idle_sec"], 8)
+        self.assertEqual(cd["state"], "armed")
+
+        dispatched_fast: list[str] = []
+        os.environ["BILLION_CONTEXT_NO_GUI_SEND"] = "1"
+        try:
+            ac_fast = guard.tick_auto_compact(
+                now_ts=now_t,
+                dispatch_fn=lambda cmd: (dispatched_fast.append(cmd) or {"dispatched": True, "command": cmd}),
+            )
+        finally:
+            os.environ.pop("BILLION_CONTEXT_NO_GUI_SEND", None)
+        self.assertIn(cid_inf, ac_fast["dispatched_compact"])
+        self.assertEqual(dispatched_fast, ["/compact"])
+
+        # 5) Probe / OAuth circuit breaker (`agy-dart #43`) opens after 3 failures for 120s and resets cleanly
+        GuardEngine.reset_probe_circuit()
+        GuardEngine._record_probe_outcome(False, "auth failed 1", now_ts=now_t)
+        GuardEngine._record_probe_outcome(False, "auth failed 2", now_ts=now_t + 1)
+        self.assertFalse(GuardEngine.get_probe_circuit_state(now_ts=now_t + 2)["open"])
+        GuardEngine._record_probe_outcome(False, "auth failed 3", now_ts=now_t + 3)
+        st_open = GuardEngine.get_probe_circuit_state(now_ts=now_t + 10)
+        self.assertTrue(st_open["open"])
+        self.assertGreater(st_open["cooldown_remaining_sec"], 100)
+        GuardEngine.reset_probe_circuit()
+
+        # 6) CLI Filter subprocess stream isolation + timeout warning (`cli_filter.py --timeout`)
+        cli_filter_script = PLUGIN_DIR / "scripts" / "cli_filter.py"
+        cp_cf = subprocess.run(
+            [
+                sys.executable,
+                str(cli_filter_script),
+                "--cid",
+                cid_inf,
+                "--data-dir",
+                str(self.data_dir),
+                "--cmd",
+                "python -c \"import time; print('partial_ok', flush=True); time.sleep(5)\"",
+                "--timeout",
+                "1.1",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+        )
+        self.assertEqual(cp_cf.returncode, 124)
+        self.assertIn("Billion-Context CLI WARNING: stream incomplete or command timed out", cp_cf.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,7 +25,13 @@
   - **修复自动压缩开启后模型仍催促手动 `/compact` 与未打开面板时 Watchdog 离线的问题（`hook_runner.py`、`mcp_server.py`、`guard_engine.py`、`watchdog_sidecar.py`）**：
     - 开启 `auto_compact_dispatch` / `extreme_auto_compress` 后，常规阈值区（`< max(92, threshold + 10)%`）不再向模型系统提示注入 `advise /compact`（避免模型在回答末尾反复催促手动执行 `/compact`，同时省去前缀污染），仅在极端未空闲超过 `92%` 时兜底提醒；
     - 常驻的 `mcp_server.py` 主进程现内置基于 `data_dir` 非阻塞 OS 锁（`.watchdog_fallback.lock`）的**单实例兜底 Watchdog 线程**：当控制台面板未打开或 Antigravity 重启导致 `sidecar:watchdog` 心跳超时 `>45s` 时自动接管后台巡检（触发空闲自动 `/compact` 与续温），一旦打开面板恢复 `sidecar:watchdog` 即自动让位。
-  - 新增 `test_v40_extreme_auto_compress_closed_loop`、`test_chatbar_widget_low_cpu_optimizations`、`test_v40_windows_ps_security_and_cache_hardening`、`test_v40_loop_watch_resets_and_no_stale_oscillation` 与 `test_v40_auto_compact_suppresses_manual_nudge_and_mcp_watchdog_fallback`，全部 **20/20** 单元与端到端测试、语法校验与 Turn-0 前缀审计全绿通过。
+  - **融合 `Antigravity-agy-dart v1.21.26–27` 与知识库/长对话深度优化（`agy_outliners.py`、`agy_fast.py`、`cli_filter.py`、`acp_store.py`、`guard_engine.py`、`dashboard.html`、`chatbar_widget.py`、`bili.py`）**：
+    - **核心铁律自动置顶入 Pins（零 LLM）**：`auto_compress_sweep()` 与 `chatbar_widget` 封存前自动从历史用户输入识别明确约束铁律（如「严禁 / 必须 / 死锁 / 以后默认」等）幂等提取入 `pins`（单范围上限 `12` 条），防止数十次压缩后核心约束遗忘。
+    - **自动清窗等待可调 + 高水位 8s 加速**：新增 `auto_compact_idle_sec`（控制台与 `bili.py autocompress --idle-sec` 支持 `10s / 20s / 45s`），上下文达到 `≥ 88%` 时自动缩短等待至 `8s` 快速释放窗口，并在悬浮挂件 [chatbar_widget.py](plugin/scripts/chatbar_widget.py) 实时显示 Watchdog 状态、自动清窗倒计时与 Pins 数。
+    - **Markdown 章节 Token 估算大纲 + `read_slices` 大文件有界流式扫描（`agy-dart #35`）**：Markdown 大纲附带每节行数、估算 Token 与 `read_slices` 按段直取提示；大于 `256 KB` 的纯切片文件仅流式扫描到目标行上限，并对单切片（`360` 行）/总切片（`900` 行）/单行长度（`600` 字符）做渲染防抖动保护。
+    - **Windows CLI 管道流分离与超时告警透传（`agy-dart #34`）**：`cli_filter.py` 改用独立 `stdout/stderr` 捕获线程 + `taskkill /F /T` 进程树清理 + `--timeout`，并将不完整/超时/截断记录写入 `acp_handoff.md` 避免跨压缩丢失。
+    - **无工作区回退推断 + 后台探测 3 失败 120s 熔断器（`agy-dart #42`、`#43`）**：缺省工作区时依次从启动快照与已改文件反推目录并区分 Git 仓与非 Git 知识库；`agentapi` 后台探测增加可执行 preflight 与 3 次失败后 120s 自动熔断保护。
+  - 新增 `test_v40_auto_compact_suppresses_manual_nudge_and_mcp_watchdog_fallback` 与 `test_v40_auto_pins_idle_accel_md_outlines_bounded_slices_cli_pipe_and_circuit`，全部 **21/21** 单元与端到端测试、语法校验与真实 GUI/Web/CLI 实测全绿通过。
 
 ---
 

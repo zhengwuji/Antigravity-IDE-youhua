@@ -1376,13 +1376,30 @@ class ContextEstimatorApp:
             bg=BG_CHIP_ACTIVE if is_ka_on else BG_CHIP,
         )
 
+        wd_h = guard.get("watchdog_health") or {}
+        wd_ok = bool(wd_h.get("watchdog_active"))
+        wd_src = str(wd_h.get("worker_id") or "")
+        wd_badge = f"巡检在线({wd_src.split(':')[0]})" if wd_ok else "巡检待命"
+        cd = guard.get("auto_compact_countdown") or {}
+        cd_state = str(cd.get("state") or "")
+        if cd_state == "counting_down" and cd.get("remaining_sec") is not None:
+            cd_note = f"自动清窗 {int(cd['remaining_sec'])}s"
+        elif cd_state == "armed":
+            cd_note = "即将自动 /compact"
+        elif cd_state == "waiting_idle":
+            cd_note = f"已达阈值，空闲{int(cd.get('idle_sec') or 20)}s清窗"
+        elif cd.get("enabled"):
+            cd_note = f"自动清窗>{cd.get('threshold_pct', 80)}%"
+        else:
+            cd_note = "自动清窗关"
+
         if usage in ("暂不可用", "等待首轮统计", "新会话待开始"):
-            self.lbl_note2.configure(text=NOTE_LINE_2_IDLE)
+            self.lbl_note2.configure(text=f"{wd_badge} · {cd_note} · Pins {int(lsm.get('pins_count') or 0)}")
         else:
             kv = self.snapshot.get("kv_cache") or {}
             ttl_lbl = kv.get("effective_ttl_label") or f"{int(round(int(kv.get('effective_ttl_sec') or 300) / 60))} 分钟"
             self.lbl_note2.configure(
-                text=f"模型自适应 TTL {ttl_lbl} · 读取护栏 {cfg.get('read_preset', 'host-45k')}。"
+                text=f"TTL {ttl_lbl} · {wd_badge} · {cd_note} · Pins {int(lsm.get('pins_count') or 0)}"
             )
 
     def _show_toast(self, text: str, is_err: bool = False) -> None:
@@ -1470,12 +1487,17 @@ class ContextEstimatorApp:
             if not cid:
                 self._show_toast("暂无活动会话", is_err=True)
                 return
-            cp = self.store.create_checkpoint(
+            sw = self.store.auto_compress_sweep(
                 conversation_id=cid,
+                max_folds=6,
+                create_checkpoint=True,
+                include_prior_epochs=True,
                 reason="chatbar_hud",
-                write_artifact=True,
             )
-            self._show_toast(f"✓ 已生成无损续接点 {cp['checkpoint_id']}")
+            pins_n = int(sw.get("auto_pins_added") or 0)
+            cp_id = sw.get("checkpoint_id") or "-"
+            pin_tip = f"（新置顶 {pins_n} 条铁律）" if pins_n > 0 else ""
+            self._show_toast(f"✓ 已封存记忆与续接点 {cp_id}{pin_tip}")
         except Exception as exc:
             self._show_toast(f"生成失败: {exc}", is_err=True)
 

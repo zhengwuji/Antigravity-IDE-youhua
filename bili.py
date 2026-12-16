@@ -318,6 +318,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ac.add_argument("--compact-auto", choices=["on", "off"], default=None)
     sp_ac.add_argument("--dispatch-compact", choices=["on", "off"], default=None)
     sp_ac.add_argument("--threshold", type=int, choices=[75, 80, 82, 88], default=None)
+    sp_ac.add_argument("--idle-sec", type=int, default=None, help="Idle seconds before auto /compact (8..120)")
+    sp_ac.add_argument("--auto-pins", choices=["on", "off"], default=None, help="Zero-LLM auto rule Pin extraction")
     sp_ac.add_argument("--budget", choices=["auto", "100k", "200k", "512k"], default=None)
 
     sub.add_parser("install", help="Install/sync billion-context into ~/.gemini/config/plugins/")
@@ -544,7 +546,8 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"[bili] extreme={cfg.get('extreme_auto_compress', True)} | "
                 f"auto_compress={cfg.get('auto_compress', True)} | auto_compact={cfg.get('auto_compact', True)} | "
-                f"dispatch_compact={cfg.get('auto_compact_dispatch', True)} | read_preset={cfg.get('read_preset', 'extreme-12k')} | "
+                f"dispatch_compact={cfg.get('auto_compact_dispatch', True)} | idle_sec={cfg.get('auto_compact_idle_sec', 20)}s | "
+                f"auto_pins={cfg.get('auto_extract_pins', True)} | read_preset={cfg.get('read_preset', 'extreme-12k')} | "
                 f"threshold={cfg.get('auto_compact_threshold_pct', 80)}% | budget={'auto' if not bud else str(bud // 1000) + 'K'}"
             )
             return 0
@@ -554,6 +557,7 @@ def main(argv: list[str] | None = None) -> int:
                 "auto_compress": True,
                 "auto_compact": True,
                 "auto_compact_dispatch": True,
+                "auto_extract_pins": True,
                 "target_context_budget": 0,
                 "auto_compact_threshold_pct": 80,
                 "read_preset": "extreme-12k",
@@ -575,6 +579,10 @@ def main(argv: list[str] | None = None) -> int:
             updates["auto_compact_dispatch"] = args.dispatch_compact == "on"
         if args.threshold is not None:
             updates["auto_compact_threshold_pct"] = args.threshold
+        if args.idle_sec is not None:
+            updates["auto_compact_idle_sec"] = max(8, min(120, int(args.idle_sec)))
+        if args.auto_pins is not None:
+            updates["auto_extract_pins"] = args.auto_pins == "on"
         if args.budget is not None:
             bmap = {"auto": 0, "100k": 100000, "200k": 200000, "512k": 512000}
             updates["target_context_budget"] = bmap[args.budget]
@@ -583,7 +591,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"[bili] Auto-Compress updated -> extreme={updated['extreme_auto_compress']} | "
             f"auto_compress={updated['auto_compress']} | auto_compact={updated['auto_compact']} | "
-            f"dispatch_compact={updated['auto_compact_dispatch']} | read_preset={updated['read_preset']} | "
+            f"dispatch_compact={updated['auto_compact_dispatch']} | idle_sec={updated.get('auto_compact_idle_sec', 20)}s | "
+            f"auto_pins={updated.get('auto_extract_pins', True)} | read_preset={updated['read_preset']} | "
             f"threshold={updated['auto_compact_threshold_pct']}% | budget={'auto' if not bud else str(bud // 1000) + 'K'}"
         )
         return 0

@@ -54,6 +54,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_compact_dispatch": True,      # Auto-send real `/compact` via Antigravity composer when IDLE & over threshold (foreground-only)
     "extreme_auto_compress": True,      # Extreme closed-loop mode: adaptive budget (or custom) + 18-lang skeleton guard (12KB + burst) + 2.4KB CLI cap + idle auto /compact
     "auto_compact_threshold_pct": 80,   # Trigger % for pre-compact seal & alert (75 | 80 | 82 | 88)
+    "auto_compact_idle_sec": 20,        # Idle wait seconds before dispatching auto `/compact` (8..120; auto-tightens to 8s at >=88%)
+    "auto_extract_pins": True,          # Zero-LLM auto-extraction of explicit user constraints/invariants into persistent Pins
     "target_context_budget": 0,         # 0 = model physical window, or 100000 (100K small-window mode) / 200000 / 512000
 }
 
@@ -2151,6 +2153,7 @@ class GuardEngine:
             return {"evaluated": 0, "folded": [], "compacted": [], "dispatched_compact": []}
 
         thresh_pct = max(55, min(95, int(cfg.get("auto_compact_threshold_pct") or 82)))
+        cfg_idle_sec = max(8, min(120, int(cfg.get("auto_compact_idle_sec") or 20)))
         cfg_budget = int(cfg.get("target_context_budget") or 0)
         sessions = self.list_watchdog_sessions(now_ts=now)
         folded: list[str] = []
@@ -2193,7 +2196,7 @@ class GuardEngine:
             cid = ws_sess["conversation_id"]
             if cid not in interactive_cids:
                 continue
-            if ws_sess["phase"] != "IDLE" or ws_sess["age_sec"] < 15:
+            if ws_sess["phase"] != "IDLE" or ws_sess["age_sec"] < min(8, cfg_idle_sec):
                 continue
 
             status = self.store.get_status(cid, detail="compact")
@@ -2206,9 +2209,10 @@ class GuardEngine:
             eff_cap = min(phys_win, cfg_budget) if cfg_budget >= 32000 else phys_win
             occ_pct = (phys_tokens / max(1, eff_cap)) * 100.0
             unfolded_tok = int(lsm.get("unfolded_compressible_tokens") or 0)
+            eff_idle_sec = min(cfg_idle_sec, 8) if occ_pct >= 88.0 else cfg_idle_sec
 
             # 1) Background zero-LLM T1->T2->T3 folding when unfolded episodes accumulate
-            if auto_compress_on and unfolded_tok >= 4000:
+            if auto_compress_on and unfolded_tok >= 4000 and ws_sess["age_sec"] >= min(15, eff_idle_sec):
                 try:
                     sw = self.store.auto_compress_sweep(
                         cid,
@@ -2223,7 +2227,12 @@ class GuardEngine:
                     pass
 
             # 2) Threshold-based silent pre-compact LSM & handoff checkpoint sealing (10-min anti-loop cooldown)
-            if (not auto_compact_on and not dispatch_compact_on) or phys_tokens < 16000 or occ_pct < float(thresh_pct):
+            if (
+                (not auto_compact_on and not dispatch_compact_on)
+                or phys_tokens < 16000
+                or occ_pct < float(thresh_pct)
+                or ws_sess["age_sec"] < min(15, eff_idle_sec)
+            ):
                 continue
 
             with self.store._connect() as conn:
@@ -2258,13 +2267,15 @@ class GuardEngine:
                     pass
 
             # 3) Closed-loop idle over-threshold real `/compact` dispatch (strict active-tab + foreground safety gates)
+            # Automatically accelerates idle threshold down to <= 8s at >= 88% high-watermark pressure
+            eff_idle_sec = min(cfg_idle_sec, 8) if occ_pct >= 88.0 else cfg_idle_sec
             last_dispatch_ts = float(dispatch_state.get(cid, 0.0))
             if (
                 dispatch_compact_on
                 and not dispatched_compact
                 and not any_interactive_busy
                 and cid == most_recent_interactive_cid
-                and 20 <= int(ws_sess["age_sec"]) <= 900
+                and eff_idle_sec <= int(ws_sess["age_sec"]) <= 900
                 and (now - last_dispatch_ts) >= 600.0
             ):
                 try:
@@ -2307,23 +2318,74 @@ class GuardEngine:
             "dispatched_compact": dispatched_compact,
         }
 
+    _PROBE_CIRCUIT_STATE: dict[str, Any] = {
+        "consecutive_failures": 0,
+        "open_until_ts": 0.0,
+        "last_error": "",
+    }
+
     @classmethod
-    def _send_agentapi_message(cls, conversation_id: str, text: str) -> bool:
+    def get_probe_circuit_state(cls, now_ts: float | None = None) -> dict[str, Any]:
+        now = float(now_ts if now_ts is not None else time.time())
+        open_until = float(cls._PROBE_CIRCUIT_STATE.get("open_until_ts") or 0.0)
+        is_open = open_until > now
+        return {
+            "open": is_open,
+            "consecutive_failures": int(cls._PROBE_CIRCUIT_STATE.get("consecutive_failures") or 0),
+            "cooldown_remaining_sec": int(max(0.0, open_until - now)) if is_open else 0,
+            "last_error": str(cls._PROBE_CIRCUIT_STATE.get("last_error") or ""),
+        }
+
+    @classmethod
+    def reset_probe_circuit(cls) -> None:
+        cls._PROBE_CIRCUIT_STATE["consecutive_failures"] = 0
+        cls._PROBE_CIRCUIT_STATE["open_until_ts"] = 0.0
+        cls._PROBE_CIRCUIT_STATE["last_error"] = ""
+
+    @classmethod
+    def _record_probe_outcome(cls, ok: bool, detail: str = "", now_ts: float | None = None) -> None:
+        if ok:
+            cls.reset_probe_circuit()
+            return
+        now = float(now_ts if now_ts is not None else time.time())
+        fails = int(cls._PROBE_CIRCUIT_STATE.get("consecutive_failures") or 0) + 1
+        cls._PROBE_CIRCUIT_STATE["consecutive_failures"] = fails
+        cls._PROBE_CIRCUIT_STATE["last_error"] = detail[:120]
+        if fails >= 3:
+            cls._PROBE_CIRCUIT_STATE["open_until_ts"] = now + 120.0
+
+    @classmethod
+    def _run_agentapi_probe(cls, conversation_id: str, text: str, timeout_sec: int = 8) -> bool:
+        """Send background agentapi probe gated by executable preflight & 3-failure 120s OAuth/CLI circuit breaker."""
+        if cls.get_probe_circuit_state()["open"]:
+            return False
         cmd_prefix = cls.resolve_agentapi_executable()
         if not cmd_prefix:
+            cls._record_probe_outcome(False, "agentapi executable unavailable")
             return False
         try:
             creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
             res = subprocess.run(
                 [*cmd_prefix, "send-message", conversation_id, text],
                 capture_output=True,
-                timeout=8,
+                timeout=timeout_sec,
                 check=False,
                 creationflags=creationflags,
             )
-            return res.returncode == 0
-        except Exception:
+            ok = res.returncode == 0
+            if not ok:
+                err_txt = (res.stderr or res.stdout or b"").decode("utf-8", errors="replace").strip()
+                cls._record_probe_outcome(False, err_txt or f"exit {res.returncode}")
+            else:
+                cls._record_probe_outcome(True)
+            return ok
+        except Exception as exc:
+            cls._record_probe_outcome(False, str(exc))
             return False
+
+    @classmethod
+    def _send_agentapi_message(cls, conversation_id: str, text: str) -> bool:
+        return cls._run_agentapi_probe(conversation_id, text, timeout_sec=8)
 
     @staticmethod
     def resolve_agentapi_executable() -> list[str] | None:
@@ -2354,21 +2416,102 @@ class GuardEngine:
 
     @classmethod
     def _send_agentapi_keepalive(cls, conversation_id: str) -> bool:
-        cmd_prefix = cls.resolve_agentapi_executable()
-        if not cmd_prefix:
-            return False
+        return cls._run_agentapi_probe(conversation_id, "Reply with OK only.", timeout_sec=6)
+
+    def record_cli_diagnostic(
+        self,
+        conversation_id: str,
+        *,
+        cmd_str: str,
+        exit_code: int,
+        incomplete: bool = False,
+        truncated_bytes: int = 0,
+        source_id: str = "",
+    ) -> None:
+        """Persist recent CLI incomplete/truncation/failure events so handoff checkpoints preserve warnings (`agy-dart #34`)."""
+        cid = conversation_id or "global"
+        now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        entry = {
+            "cid": cid,
+            "cmd": (cmd_str or "").strip()[:120],
+            "exit_code": int(exit_code),
+            "incomplete": bool(incomplete),
+            "truncated_bytes": int(truncated_bytes or 0),
+            "source_id": str(source_id or ""),
+            "ts": time.time(),
+            "created_at": now_iso,
+        }
         try:
-            creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-            res = subprocess.run(
-                [*cmd_prefix, "send-message", conversation_id, "Reply with OK only."],
-                capture_output=True,
-                timeout=6,
-                check=False,
-                creationflags=creationflags,
-            )
-            return res.returncode == 0
+            with self.store._connect() as conn:
+                row = conn.execute("SELECT value_json FROM plugin_settings WHERE key = '_cli_diagnostics'").fetchone()
+                items = json.loads(row["value_json"]) if (row and row["value_json"]) else []
+                if not isinstance(items, list):
+                    items = []
+                items = [it for it in items if isinstance(it, dict)]
+                items.append(entry)
+                items = items[-24:]
+                conn.execute(
+                    """
+                    INSERT INTO plugin_settings (key, value_json, updated_at)
+                    VALUES ('_cli_diagnostics', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                    """,
+                    (json.dumps(items, ensure_ascii=False), now_iso),
+                )
         except Exception:
-            return False
+            pass
+
+    def get_recent_cli_diagnostics(self, conversation_id: str | None = None, limit: int = 6) -> list[dict[str, Any]]:
+        try:
+            with self.store._connect() as conn:
+                row = conn.execute("SELECT value_json FROM plugin_settings WHERE key = '_cli_diagnostics'").fetchone()
+            items = json.loads(row["value_json"]) if (row and row["value_json"]) else []
+            if not isinstance(items, list):
+                return []
+            if conversation_id:
+                items = [it for it in items if isinstance(it, dict) and it.get("cid") in (conversation_id, "global")]
+            return list(reversed(items[-max(1, limit) :]))
+        except Exception:
+            return []
+
+    def get_auto_compact_countdown(self, conversation_id: str | None, now_ts: float | None = None) -> dict[str, Any]:
+        """Compute live auto-compact eligibility & countdown seconds for Studio UI & HUD widget."""
+        cfg = self.get_settings()
+        enabled = bool(cfg.get("auto_compact_dispatch", False) or cfg.get("extreme_auto_compress", False))
+        thresh_pct = max(55, min(95, int(cfg.get("auto_compact_threshold_pct") or 80)))
+        cfg_idle_sec = max(8, min(120, int(cfg.get("auto_compact_idle_sec") or 20)))
+        if not enabled or not conversation_id:
+            return {"enabled": enabled, "threshold_pct": thresh_pct, "idle_sec": cfg_idle_sec, "remaining_sec": None, "state": "disabled"}
+
+        now = float(now_ts if now_ts is not None else time.time())
+        status = self.store.get_status(conversation_id, detail="compact")
+        if status.get("status") == "NO_SESSION":
+            return {"enabled": True, "threshold_pct": thresh_pct, "idle_sec": cfg_idle_sec, "remaining_sec": None, "state": "no_session"}
+        tel = status.get("telemetry", {})
+        phys_tokens = int(tel.get("physical_prompt_tokens") or 0)
+        phys_win = max(1, int(tel.get("physical_window_tokens") or 512_000))
+        cfg_budget = int(cfg.get("target_context_budget") or 0)
+        eff_cap = min(phys_win, cfg_budget) if cfg_budget >= 32000 else phys_win
+        occ_pct = (phys_tokens / max(1, eff_cap)) * 100.0
+        eff_idle = min(cfg_idle_sec, 8) if occ_pct >= 88.0 else cfg_idle_sec
+        if phys_tokens < 16000 or occ_pct < float(thresh_pct):
+            return {"enabled": True, "threshold_pct": thresh_pct, "idle_sec": eff_idle, "occ_pct": round(occ_pct, 1), "remaining_sec": None, "state": "below_threshold"}
+
+        sessions = self.list_watchdog_sessions(now_ts=now)
+        cur_ws = next((s for s in sessions if s.get("conversation_id") == conversation_id), None)
+        if not cur_ws or cur_ws.get("phase") != "IDLE":
+            return {"enabled": True, "threshold_pct": thresh_pct, "idle_sec": eff_idle, "occ_pct": round(occ_pct, 1), "remaining_sec": eff_idle, "state": "waiting_idle"}
+        age_sec = int(cur_ws.get("age_sec") or 0)
+        rem_sec = max(0, eff_idle - age_sec)
+        return {
+            "enabled": True,
+            "threshold_pct": thresh_pct,
+            "idle_sec": eff_idle,
+            "occ_pct": round(occ_pct, 1),
+            "age_sec": age_sec,
+            "remaining_sec": rem_sec,
+            "state": "armed" if rem_sec == 0 else "counting_down",
+        }
 
     def record_watchdog_heartbeat(self, worker_id: str, stalled_count: int = 0, detail: str = "") -> None:
         has_api = 1 if self.resolve_agentapi_executable() else 0

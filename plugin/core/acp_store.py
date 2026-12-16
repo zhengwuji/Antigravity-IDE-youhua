@@ -482,6 +482,73 @@ class ACPStore:
     # Session & Lineage Registration
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def infer_workspace_context(
+        *,
+        workspace_paths: list[str] | None = None,
+        cwd: str | None = None,
+        transcript_path: str | None = None,
+        modified_files: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Infer workspace root from explicit args -> transcript startup snapshot -> modified files (`agy-dart #42`)."""
+        cand_dirs: list[str] = []
+        for p in (workspace_paths or []):
+            if str(p).strip():
+                cand_dirs.append(str(p).strip())
+        if cwd and str(cwd).strip():
+            cand_dirs.append(str(cwd).strip())
+
+        if not cand_dirs and transcript_path:
+            try:
+                tx_p = Path(transcript_path)
+                if tx_p.is_file():
+                    with open(tx_p, "r", encoding="utf-8", errors="replace") as f:
+                        for idx_l, raw_l in enumerate(f):
+                            if idx_l >= 25:
+                                break
+                            for m in re.finditer(
+                                r"(?:Command Working Directory|Workspace|Cwd|Active Workspaces)[:：\s\-]+([A-Za-z]:[/\\][^\n\"'<>]+|/[^\s\"'<>]+)",
+                                raw_l,
+                                re.IGNORECASE,
+                            ):
+                                cand = m.group(1).strip().rstrip(".,;")
+                                if len(cand) >= 3:
+                                    cand_dirs.append(cand)
+            except Exception:
+                pass
+
+        if not cand_dirs and modified_files:
+            parents = [str(Path(str(fp).strip()).parent) for fp in modified_files if str(fp).strip() and len(str(fp).strip()) > 3]
+            if parents:
+                try:
+                    cand_dirs.append(os.path.commonpath(parents))
+                except Exception:
+                    cand_dirs.append(parents[0])
+
+        resolved_root = ""
+        for raw in cand_dirs:
+            try:
+                p = Path(raw).expanduser()
+                if p.exists():
+                    resolved_root = str(p if p.is_dir() else p.parent).replace("\\", "/")
+                    break
+            except Exception:
+                continue
+        if not resolved_root and cand_dirs:
+            resolved_root = cand_dirs[0].replace("\\", "/")
+
+        is_git = False
+        if resolved_root:
+            try:
+                is_git = (Path(resolved_root) / ".git").exists()
+            except Exception:
+                is_git = False
+        return {
+            "workspace_root": resolved_root,
+            "workspace_key": normalize_workspace_key([resolved_root] if resolved_root else None, cwd),
+            "kind": "git" if is_git else ("knowledge_base" if resolved_root else "unknown"),
+        }
+
     def register_session(
         self,
         conversation_id: str,
@@ -496,8 +563,14 @@ class ACPStore:
     ) -> dict[str, Any]:
         if not conversation_id:
             raise ValueError("conversation_id is required")
-        ws_list = workspace_paths or []
-        ws_key = normalize_workspace_key(ws_list, cwd)
+        ws_list = list(workspace_paths or [])
+        eff_cwd = cwd
+        if not ws_list and not eff_cwd:
+            inferred = self.infer_workspace_context(transcript_path=transcript_path)
+            if inferred.get("workspace_root"):
+                ws_list = [inferred["workspace_root"]]
+                eff_cwd = eff_cwd or inferred["workspace_root"]
+        ws_key = normalize_workspace_key(ws_list, eff_cwd)
         full_path = resolve_full_transcript_path(transcript_path)
         now = utc_now_iso()
         phys_win = physical_window or (detect_physical_window(model_name) if model_name and model_name != "auto" else None)
@@ -532,7 +605,7 @@ class ACPStore:
                         json.dumps(ws_list) if ws_list else None,
                         ws_key,
                         ws_key,
-                        cwd,
+                        eff_cwd,
                         model_name,
                         model_name,
                         model_name,
@@ -572,9 +645,9 @@ class ACPStore:
                         transcript_path,
                         full_path,
                         artifact_dir,
-                        json.dumps(ws_list),
+                        ws_list and json.dumps(ws_list) or "[]",
                         ws_key,
-                        cwd,
+                        eff_cwd,
                         model_name or "auto",
                         context_window or DEFAULT_ACP_SOFT_BUDGET,
                         phys_win or detect_physical_window(model_name),
@@ -1867,6 +1940,13 @@ class ACPStore:
                 break
             condensed_t3.append({"block_id": c_res.get("block_id"), "range_ref": c_res.get("range_ref")})
 
+        auto_pins_added = 0
+        try:
+            if self.get_guard().get_settings().get("auto_extract_pins", True):
+                auto_pins_added = int(self.extract_auto_rule_pins(cid).get("added_count") or 0)
+        except Exception:
+            auto_pins_added = 0
+
         cp_id: str | None = None
         cp_path: str | None = None
         cp_err: str | None = None
@@ -1890,6 +1970,7 @@ class ACPStore:
             "folded_t1": folded_t1,
             "distilled_t2": distilled_t2,
             "condensed_t3": condensed_t3,
+            "auto_pins_added": auto_pins_added,
             "checkpoint_id": cp_id,
             "artifact_path": cp_path,
             "checkpoint_created": bool(cp_id),
@@ -2343,6 +2424,81 @@ class ACPStore:
                 raise ValueError(f"Pin {pin_id} not found.")
         return {"status": "UNPINNED", "pin_id": pin_id}
 
+    def extract_auto_rule_pins(
+        self,
+        conversation_id: str | None = None,
+        *,
+        max_new: int = 3,
+        max_total_auto: int = 12,
+    ) -> dict[str, Any]:
+        """Zero-LLM extractor for explicit user invariants/constraints into persistent deduplicated Pins."""
+        sess = self.resolve_session(conversation_id)
+        if not sess:
+            return {"status": "NO_SESSION", "added_count": 0, "added_titles": []}
+        cid = sess["conversation_id"]
+        ws_key = sess.get("workspace_key") or ""
+        scope = "workspace" if ws_key else "conversation"
+        scope_id = ws_key if ws_key else cid
+
+        with self._connect() as conn:
+            existing_rows = conn.execute(
+                "SELECT pin_id, category, title, content FROM pins WHERE active = 1 AND scope = ? AND scope_id = ?",
+                (scope, scope_id),
+            ).fetchall()
+        existing_auto = [r for r in existing_rows if str(r["category"] or "") == "auto_rule"]
+        if len(existing_auto) >= max_total_auto:
+            return {"status": "CAP_REACHED", "added_count": 0, "added_titles": []}
+        existing_contents = {re.sub(r"\s+", " ", str(r["content"] or "")).strip().lower() for r in existing_rows}
+
+        steps = self.read_transcript_steps(sess.get("transcript_path"), prefer_full=False)
+        rule_pat = re.compile(
+            r"(死锁|严禁|禁止|必须|务必|绝不|千万不要|以后默认|以后一律|铁律|永久保留|"
+            r"\b(?:ALWAYS|NEVER|MUST\s+NOT|DO\s+NOT|STRICTLY)\b)"
+        )
+        added_titles: list[str] = []
+        rem_slots = min(max_new, max_total_auto - len(existing_auto))
+
+        for st in reversed(steps):
+            if rem_slots <= 0:
+                break
+            if st.get("type") != "USER_INPUT":
+                continue
+            raw_txt = str(st.get("content") or st.get("text") or "")
+            # Strip <USER_REQUEST> and <ADDITIONAL_METADATA> wrappers
+            m_req = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", raw_txt)
+            if m_req:
+                raw_txt = m_req.group(1)
+            for cand_line in re.split(r"[\r\n]+|(?<=[。！!;；])\s*", raw_txt):
+                ln = cand_line.strip(" \t-*•")
+                if len(ln) < 10 or len(ln) > 220:
+                    continue
+                if ln.startswith(("/", "<", "{", "[", "```")) or ln.endswith(("?", "？")):
+                    continue
+                if not rule_pat.search(ln):
+                    continue
+                norm_ln = re.sub(r"\s+", " ", ln).strip().lower()
+                if norm_ln in existing_contents:
+                    continue
+                digest = hashlib.sha256(norm_ln.encode("utf-8")).hexdigest()[:6]
+                short_preview = re.sub(r"\s+", " ", ln)[:28].strip()
+                title = f"[自动铁律:{digest}] {short_preview}"
+                step_num = st.get("step_index")
+                self.pin(
+                    title=title,
+                    content=ln,
+                    conversation_id=cid,
+                    scope=scope,
+                    category="auto_rule",
+                    step_ref=int(step_num) if isinstance(step_num, int) else None,
+                )
+                existing_contents.add(norm_ln)
+                added_titles.append(title)
+                rem_slots -= 1
+                if rem_slots <= 0:
+                    break
+
+        return {"status": "EXTRACTED" if added_titles else "NOOP", "added_count": len(added_titles), "added_titles": added_titles}
+
     def list_pins(
         self,
         conversation_id: str | None = None,
@@ -2407,9 +2563,10 @@ class ACPStore:
         stats = self.parse_transcript_stats(sess.get("transcript_path"))
         tel = status["telemetry"]
 
-        # Harvest live file modifications & test verification state from Watchdog lease (Pi/Factory Living Anchor)
+        # Harvest live file modifications, CLI truncation warnings, & workspace inference (`agy-dart #34/#42`)
         mod_files: list[str] = []
         last_test_status = ""
+        cli_diags: list[dict[str, Any]] = []
         try:
             guard = self.get_guard()
             for w in guard.list_watchdog_sessions():
@@ -2417,13 +2574,33 @@ class ACPStore:
                     mod_files = list(w.get("modified_files") or [])
                     last_test_status = str(w.get("last_test_status") or "")
                     break
+            cli_diags = guard.get_recent_cli_diagnostics(cid, limit=4)
         except Exception:
             pass
+
+        try:
+            ws_list_raw = json.loads(sess.get("workspace_paths") or "[]")
+            ws_list_parsed = [str(x) for x in ws_list_raw] if isinstance(ws_list_raw, list) else []
+        except Exception:
+            ws_list_parsed = []
+        inferred_ws = self.infer_workspace_context(
+            workspace_paths=ws_list_parsed,
+            cwd=sess.get("cwd"),
+            transcript_path=sess.get("transcript_path"),
+            modified_files=mod_files,
+        )
+        ws_label = inferred_ws.get("workspace_root") or ws_key or "(unscoped)"
+        ws_kind_lbl = (
+            "Git Repository"
+            if inferred_ws.get("kind") == "git"
+            else ("Non-Git Knowledge Base" if inferred_ws.get("kind") == "knowledge_base" else "Unknown")
+        )
 
         lines: list[str] = [
             "# Billion-Context ACP Continuation Checkpoint",
             f"- **Conversation ID**: `{cid}`",
             f"- **Parent Conversation**: `{sess.get('parent_conversation_id') or 'root'}`",
+            f"- **Workspace / Knowledge Base**: `{ws_label}` ({ws_kind_lbl})",
             f"- **Created At**: `{utc_now_iso()}`",
             f"- **Reason**: `{reason}`",
             f"- **Workspace Cumulative Tokens**: {tel['workspace_cumulative_tokens']:,} ({tel['workspace_sessions_count']} session(s))",
@@ -2439,6 +2616,21 @@ class ACPStore:
                 lines.append("- **Modified Files**: " + ", ".join(f"`{f}`" for f in mod_files[-12:]))
             if last_test_status:
                 lines.append(f"- **Last Test/Check Status**: `{last_test_status}`")
+            lines.append("")
+        if cli_diags:
+            lines.append("## CLI Output & Incomplete Stream Warnings")
+            for dg in cli_diags:
+                tags: list[str] = []
+                if dg.get("incomplete"):
+                    tags.append("INCOMPLETE/TIMEOUT")
+                if int(dg.get("exit_code") or 0) != 0:
+                    tags.append(f"exit={dg.get('exit_code')}")
+                if int(dg.get("truncated_bytes") or 0) > 0:
+                    tags.append(f"truncated={int(dg.get('truncated_bytes')):,}B")
+                if dg.get("source_id"):
+                    tags.append(f"vault=`{dg['source_id']}`")
+                tag_str = ", ".join(tags) or "archived"
+                lines.append(f"- `{dg.get('cmd', '')}` ({tag_str})")
             lines.append("")
         if next_steps:
             lines.append("## Next Steps")
@@ -2745,6 +2937,8 @@ class ACPStore:
                     "combined_saved_tokens": 0,
                     "combined_saved_display": "0",
                     "watchdog_health": guard.get_watchdog_health(),
+                    "probe_circuit": guard.get_probe_circuit_state(),
+                    "auto_compact_countdown": guard.get_auto_compact_countdown(None),
                 },
                 "settings": settings,
                 "watchdog_sessions": guard.list_watchdog_sessions(),
@@ -2896,6 +3090,8 @@ class ACPStore:
                 "combined_saved_tokens": combined_saved_tok,
                 "combined_saved_display": self._format_compact_tokens(combined_saved_tok),
                 "watchdog_health": guard.get_watchdog_health(),
+                "probe_circuit": guard.get_probe_circuit_state(),
+                "auto_compact_countdown": guard.get_auto_compact_countdown(cid),
             },
             "settings": settings,
             "watchdog_sessions": guard.list_watchdog_sessions(),

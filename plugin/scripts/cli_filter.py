@@ -25,10 +25,56 @@ from core.agy_utils import decode_process_output  # noqa: E402
 from core.guard_engine import GuardEngine, MAX_INLINE_UTF8_BYTES, compress_cli_output  # noqa: E402
 
 
-def _run_original_command(cmd_str: str) -> tuple[int, str, str]:
+def _drain_stream_bounded(stream: Any, out_chunks: list[bytes], max_capture_bytes: int = 2_097_152) -> None:
+    """Drain one OS pipe cleanly without deadlocking sibling streams or buffering runaway output."""
+    total = 0
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            if total < max_capture_bytes:
+                rem = max_capture_bytes - total
+                out_chunks.append(chunk[:rem])
+            total += len(chunk)
+    except Exception:
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=3,
+                check=False,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def _run_original_command(cmd_str: str, timeout_sec: float | None = None) -> tuple[int, str, str, bool]:
+    """Run command with isolated stdout/stderr readers & Windows pipe/tree timeout drain (`agy-dart #34`)."""
+    import threading
+
     env = dict(os.environ)
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PYTHONUTF8", "1")
+    eff_timeout = float(timeout_sec or os.environ.get("BILLION_CONTEXT_CLI_TIMEOUT_SEC") or 120.0)
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
     if sys.platform == "win32":
         # Execute via PowerShell -EncodedCommand (UTF-16LE Base64) so pipes, quotes, $,
         # Chinese characters, and column-0 here-strings run with 100% byte fidelity & UTF-8 output.
@@ -42,21 +88,45 @@ def _run_original_command(cmd_str: str) -> tuple[int, str, str]:
             "if (-not $?) { exit 1 }\n"
         )
         encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
-        proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-OutputFormat", "Text", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
-            capture_output=True,
-            check=False,
-            env=env,
-        )
-        return proc.returncode, decode_process_output(proc.stdout or b""), decode_process_output(proc.stderr or b"")
-    proc = subprocess.run(
-        cmd_str,
-        shell=True,
-        capture_output=True,
-        check=False,
+        cmd_args: Any = ["powershell.exe", "-NoProfile", "-OutputFormat", "Text", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
+        use_shell = False
+    else:
+        cmd_args = cmd_str
+        use_shell = True
+
+    proc = subprocess.Popen(
+        cmd_args,
+        shell=use_shell,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
         env=env,
+        creationflags=creationflags,
     )
-    return proc.returncode, decode_process_output(proc.stdout or b""), decode_process_output(proc.stderr or b"")
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    t_out = threading.Thread(target=_drain_stream_bounded, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain_stream_bounded, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
+    try:
+        rc = int(proc.wait(timeout=max(1.0, eff_timeout)))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_process_tree(proc)
+        rc = 124
+    # Give reader threads brief grace to drain pipe tails without hanging on inherited background handles
+    t_out.join(timeout=1.5)
+    t_err.join(timeout=1.5)
+    incomplete = timed_out or t_out.is_alive() or t_err.is_alive()
+    return (
+        rc,
+        decode_process_output(b"".join(out_chunks)),
+        decode_process_output(b"".join(err_chunks)),
+        incomplete,
+    )
 
 
 def main() -> int:
@@ -72,6 +142,7 @@ def main() -> int:
     parser.add_argument("--cmd", default="", help="Original command string")
     parser.add_argument("--cmd-b64", default="", help="Base64-encoded UTF-8 original command string")
     parser.add_argument("--max-bytes", type=int, default=6144, help="Max inline UTF-8 bytes before semantic compression")
+    parser.add_argument("--timeout", type=float, default=None, help="Optional command execution timeout in seconds")
     args = parser.parse_args()
 
     cmd_str = args.cmd
@@ -84,9 +155,16 @@ def main() -> int:
         return 0
 
     max_b = max(2048, min(MAX_INLINE_UTF8_BYTES, int(args.max_bytes or 6144)))
-    returncode, stdout_txt, stderr_txt = _run_original_command(cmd_str)
+    returncode, stdout_txt, stderr_txt, incomplete = _run_original_command(cmd_str, timeout_sec=args.timeout)
     stderr_clean = re.sub(r"#<\s*CLIXML\s*\r?\n<Objs[\s\S]*?</Objs>\s*", "", stderr_txt or "").strip()
-    raw = (stdout_txt or "") + ("\n" + stderr_clean if stderr_clean else "")
+    parts: list[str] = []
+    if stdout_txt:
+        parts.append(stdout_txt.rstrip("\n"))
+    if stderr_clean:
+        parts.append("[stderr]\n" + stderr_clean)
+    if incomplete:
+        parts.append("[Billion-Context CLI WARNING: stream incomplete or command timed out]")
+    raw = "\n".join(parts)
     store = None
     guard = None
     try:
@@ -97,12 +175,13 @@ def main() -> int:
 
     # SQZ-style session-level SHA-256 output deduplication (saves ~90% on repeated runs)
     dedup_ref = None
-    if guard is not None and args.cid:
+    if guard is not None and args.cid and not incomplete:
         try:
             dedup_ref = guard.check_and_record_cli_dedup(args.cid, cmd_str, raw, returncode)
         except Exception:
             dedup_ref = None
 
+    vault_sid = ""
     if dedup_ref is not None:
         trimmed = dedup_ref["inline_ref"]
         saved = dedup_ref["saved_bytes"]
@@ -120,11 +199,28 @@ def main() -> int:
                     label=f"cmd:{cmd_str[:50]}",
                     conversation_id=args.cid,
                 )
-                guard.update_cli_dedup_source(args.cid, raw, idx_res["source_id"])
+                vault_sid = str(idx_res.get("source_id") or "")
+                guard.update_cli_dedup_source(args.cid, raw, vault_sid)
                 guard.record_saving(args.cid or "global", "cli_noise_filter", saved, cmd_str[:120])
-                trimmed += f"\n[Billion-Context CLI Guard: archived full {len(raw.encode('utf-8')):,}B log in FTS5 vault `{idx_res['source_id']}`, saved {saved:,}B]"
+                trimmed += f"\n[Billion-Context CLI Guard: archived full {len(raw.encode('utf-8')):,}B log in FTS5 vault `{vault_sid}`, saved {saved:,}B]"
             except Exception:
                 pass
+
+    if incomplete and "[Billion-Context CLI WARNING:" not in trimmed:
+        trimmed += "\n[Billion-Context CLI WARNING: stream incomplete or command timed out]"
+
+    if guard is not None and (incomplete or saved > 0 or returncode != 0):
+        try:
+            guard.record_cli_diagnostic(
+                args.cid or "global",
+                cmd_str=cmd_str,
+                exit_code=returncode,
+                incomplete=incomplete,
+                truncated_bytes=int(saved or 0),
+                source_id=vault_sid,
+            )
+        except Exception:
+            pass
 
     sys.stdout.write(trimmed + ("\n" if trimmed and not trimmed.endswith("\n") else ""))
     sys.stdout.flush()

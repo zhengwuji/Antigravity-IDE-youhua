@@ -1065,12 +1065,72 @@ def run_read_slices(
     eff_max_bytes = DEFAULT_INLINE_MAX_BYTES
     file_cache: dict[Path, dict[str, Any]] = {}
     raw_total_bytes = 0
+    full_needed_paths = {
+        (Path(os.path.expanduser(p)) if Path(os.path.expanduser(p)).is_absolute() else (base / p)).resolve()
+        for p in outline_paths
+    } | {
+        (Path(os.path.expanduser(sr["path"])) if Path(os.path.expanduser(sr["path"])).is_absolute() else (base / sr["path"])).resolve()
+        for sr in symbol_reqs
+    }
+
+    MAX_SINGLE_SLICE_LINES = 360
+    MAX_TOTAL_SLICE_LINES = 900
+    MAX_RENDER_LINE_CHARS = 600
+    total_slice_lines_emitted = 0
+
+    def _cap_slice_line(raw_line: str) -> str:
+        if len(raw_line) <= MAX_RENDER_LINE_CHARS:
+            return raw_line
+        return raw_line[:MAX_RENDER_LINE_CHARS] + f" ... (+{len(raw_line) - MAX_RENDER_LINE_CHARS} chars truncated)"
+
+    def _load_bounded_slices(abs_p: Path, ranges: list[Any]) -> dict[str, Any]:
+        """Stream only up to the highest requested endLine on large slice-only files (agy-dart #35 parity)."""
+        nonlocal raw_total_bytes
+        if abs_p in file_cache:
+            return file_cache[abs_p]
+        st_size = int(abs_p.stat().st_size)
+        if abs_p in full_needed_paths or st_size <= 262_144:
+            return _load(abs_p)
+        max_end = 0
+        for rng in ranges[:10]:
+            if isinstance(rng, (list, tuple)) and len(rng) >= 2:
+                try:
+                    max_end = max(max_end, int(rng[1]))
+                except Exception:
+                    pass
+        if max_end <= 0:
+            max_end = 200
+        # Stream UTF-8/UTF-16/GB18030 lines stopping cleanly after `max_end` + counting remaining lines cheaply
+        sample = abs_p.read_bytes()[:4096]
+        if sample.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in sample[:512]:
+            return _load(abs_p)
+        lines_buf: list[str] = []
+        total_lines = 0
+        enc_used = "utf-8"
+        try:
+            with open(abs_p, "r", encoding="utf-8", errors="strict") as f:
+                for idx_l, raw_ln in enumerate(f, 1):
+                    total_lines = idx_l
+                    if idx_l <= max_end:
+                        lines_buf.append(raw_ln.rstrip("\r\n"))
+        except UnicodeDecodeError:
+            lines_buf = []
+            total_lines = 0
+            enc_used = "gb18030"
+            with open(abs_p, "r", encoding="gb18030", errors="replace") as f:
+                for idx_l, raw_ln in enumerate(f, 1):
+                    total_lines = idx_l
+                    if idx_l <= max_end:
+                        lines_buf.append(raw_ln.rstrip("\r\n"))
+        raw_total_bytes += st_size
+        return {"lines": lines_buf, "total_lines": total_lines, "encoding": enc_used, "size": st_size}
 
     def _load(abs_p: Path) -> dict[str, Any]:
         nonlocal raw_total_bytes
         if abs_p not in file_cache:
             data = read_text_file(abs_p, decode_utf16=True, allow_legacy_encoding=True)
             data["lines"] = data["content"].replace("\r\n", "\n").split("\n")
+            data["total_lines"] = len(data["lines"])
             file_cache[abs_p] = data
             raw_total_bytes += int(data["size"])
         return file_cache[abs_p]
@@ -1158,15 +1218,19 @@ def run_read_slices(
             sections.append({"kind": "static", "full_text": f"## SLICE: {rel_p}\n(BLOCKED BY SECRET GUARD)"})
             continue
         try:
-            info = _load(abs_p)
+            ranges_list = sl.get("ranges") or [[1, 120]]
+            info = _load_bounded_slices(abs_p, ranges_list)
             lines = info["lines"]
-            total_lines = len(lines)
+            total_lines = int(info.get("total_lines") or len(lines))
             enc_tag = " [encoding: gb18030 (read-only)]" if info["encoding"] == "gb18030" else ""
             blocks = []
-            for rng in (sl.get("ranges") or [[1, 120]])[:10]:
+            for rng in ranges_list[:10]:
                 if not isinstance(rng, (list, tuple)) or len(rng) < 2:
                     blocks.append("ERROR: each range must be [startLine, endLine]")
                     continue
+                if total_slice_lines_emitted >= MAX_TOTAL_SLICE_LINES:
+                    blocks.append(f"--- [slice rendering bounded at {MAX_TOTAL_SLICE_LINES} total lines] ---")
+                    break
                 s_raw, e_raw = int(rng[0]), int(rng[1])
                 s_ln = max(1, s_raw)
                 e_ln = min(total_lines, e_raw)
@@ -1176,10 +1240,15 @@ def run_read_slices(
                 if e_ln < s_ln:
                     blocks.append(f"ERROR: startLine ({s_raw}) > endLine ({e_raw})")
                     continue
-                w = len(str(e_ln))
-                snip = [f"--- L{s_ln}-L{e_ln} (of {total_lines}) ---"]
-                for ln_i in range(s_ln, e_ln + 1):
-                    snip.append(f"{str(ln_i).rjust(w)}: {lines[ln_i - 1]}")
+                rem_total = max(1, MAX_TOTAL_SLICE_LINES - total_slice_lines_emitted)
+                cap_e = min(e_ln, s_ln + min(MAX_SINGLE_SLICE_LINES, rem_total) - 1, len(lines))
+                w = len(str(cap_e))
+                snip = [f"--- L{s_ln}-L{cap_e} (of {total_lines}) ---"]
+                for ln_i in range(s_ln, cap_e + 1):
+                    snip.append(f"{str(ln_i).rjust(w)}: {_cap_slice_line(lines[ln_i - 1])}")
+                total_slice_lines_emitted += max(0, cap_e - s_ln + 1)
+                if cap_e < e_ln:
+                    snip.append(f"... (+{e_ln - cap_e} lines omitted by bounded slice guard L{cap_e + 1}-L{e_ln})")
                 blocks.append("\n".join(snip))
             sections.append({"kind": "static", "full_text": f"## SLICE: {rel_p} ({total_lines} lines){enc_tag}\n" + "\n".join(blocks)})
         except Exception as exc:

@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Billion Context Studio</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%231677ff'/%3E%3C/svg%3E" />
   <script>
     (function () {
       try {
@@ -1384,18 +1385,34 @@
         <div class="setting-row">
           <div class="setting-info">
             <strong>空闲超阈值自动发送 /compact（真清窗）</strong>
-            <span>仅在对话空闲 ≥20s、无活跃任务且 Antigravity 在前台时自动触发，10 分钟防循环冷却</span>
+            <span>仅在对话空闲达设定时间、无活跃任务且 Antigravity 在前台时自动触发（≥88% 自动 8s 加速），10 分钟防循环冷却</span>
           </div>
-          <input id="swAutoCompactDispatch" class="switch" type="checkbox" />
+          <input id="swAutoCompactDispatch" class="switch" type="checkbox" checked />
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>核心铁律自动置顶入 Pins（零 LLM 防遗忘）</strong>
+            <span>自动识别「严禁/必须/死锁/以后默认」等用户铁律并幂等置顶至 Pins，跨 50 次压缩不丢失</span>
+          </div>
+          <input id="swAutoExtractPins" class="switch" type="checkbox" checked />
         </div>
 
         <div style="display:flex;flex-direction:column;gap:5px;padding-top:2px;">
           <div style="font-size:11px;color:var(--text-ter);font-weight:500;">自动封存与警戒线触发阈值</div>
           <div id="compactThreshGroup" class="seg-group">
             <button class="seg-btn" data-thresh="75" type="button">75%</button>
-            <button class="seg-btn" data-thresh="80" type="button">80%</button>
-            <button class="seg-btn active" data-thresh="82" type="button">82%</button>
+            <button class="seg-btn active" data-thresh="80" type="button">80%</button>
+            <button class="seg-btn" data-thresh="82" type="button">82%</button>
             <button class="seg-btn" data-thresh="88" type="button">88%</button>
+          </div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:5px;padding-top:2px;">
+          <div style="font-size:11px;color:var(--text-ter);font-weight:500;">空闲自动清窗等待时长（≥88% 高水位自动 8s 加速）</div>
+          <div id="compactIdleGroup" class="seg-group">
+            <button class="seg-btn" data-idle="10" type="button">10s 极速</button>
+            <button class="seg-btn active" data-idle="20" type="button">20s 推荐</button>
+            <button class="seg-btn" data-idle="45" type="button">45s 从容</button>
           </div>
         </div>
 
@@ -2081,9 +2098,14 @@
         document.getElementById("swAutoCompress").checked = autoCmpOn;
         document.getElementById("swAutoCompact").checked = autoCptOn;
         document.getElementById("swAutoCompactDispatch").checked = autoDispatchOn;
+        document.getElementById("swAutoExtractPins").checked = cfg.auto_extract_pins !== false;
         const curThresh = String(cfg.auto_compact_threshold_pct || 80);
         document.querySelectorAll("#compactThreshGroup .seg-btn").forEach((b) => {
           b.classList.toggle("active", b.dataset.thresh === curThresh);
+        });
+        const curIdle = String(cfg.auto_compact_idle_sec || 20);
+        document.querySelectorAll("#compactIdleGroup .seg-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.idle === curIdle);
         });
         const curBudget = String(cfg.target_context_budget || 0);
         document.querySelectorAll("#budgetGroup .seg-btn").forEach((b) => {
@@ -2368,6 +2390,9 @@
       document.querySelectorAll("#compactThreshGroup .seg-btn").forEach((btn) => {
         btn.addEventListener("click", () => saveSettings({ auto_compact_threshold_pct: Number(btn.dataset.thresh) }));
       });
+      document.querySelectorAll("#compactIdleGroup .seg-btn").forEach((btn) => {
+        btn.addEventListener("click", () => saveSettings({ auto_compact_idle_sec: Number(btn.dataset.idle) }));
+      });
       document.querySelectorAll("#budgetGroup .seg-btn").forEach((btn) => {
         btn.addEventListener("click", () => saveSettings({ target_context_budget: Number(btn.dataset.budget) }));
       });
@@ -2379,6 +2404,7 @@
             auto_compress: true,
             auto_compact: true,
             auto_compact_dispatch: true,
+            auto_extract_pins: true,
             auto_compact_threshold_pct: 80,
             read_preset: "extreme-12k",
           });
@@ -2392,6 +2418,7 @@
       document.getElementById("swAutoCompress").addEventListener("change", (e) => saveSettings({ auto_compress: e.target.checked }));
       document.getElementById("swAutoCompact").addEventListener("change", (e) => saveSettings({ auto_compact: e.target.checked }));
       document.getElementById("swAutoCompactDispatch").addEventListener("change", (e) => saveSettings({ auto_compact_dispatch: e.target.checked }));
+      document.getElementById("swAutoExtractPins").addEventListener("change", (e) => saveSettings({ auto_extract_pins: e.target.checked }));
       document.getElementById("swCliFilter").addEventListener("change", (e) => saveSettings({ cli_noise_filter: e.target.checked }));
       document.getElementById("swDedupReads").addEventListener("change", (e) => saveSettings({ dedup_reads: e.target.checked }));
       document.getElementById("swDiffRead").addEventListener("change", (e) => saveSettings({ diff_read: e.target.checked }));
@@ -2404,7 +2431,7 @@
           const p = await callBackendAction("app_audit_prefix", {});
           if (!p) throw new Error("体检返回为空");
           const shaShort = esc(String(p.mcp_sha256 || "").slice(0, 12));
-          const skillTags = (p.skills || []).slice(0, 6).map((s) => '<span class="tag">' + esc(s.name) + ' · ' + s.tokens + 't</span>').join(" ");
+          const skillTags = (p.skills || []).slice(0, 6).map((s) => '<span class="tag">' + esc(s.name) + ' · ' + (s.frontmatter_tokens ?? s.tokens ?? 0) + 't</span>').join(" ");
           wrap.style.display = "block";
           wrap.innerHTML =
             '<div><strong>MCP Server</strong>: <span class="mono">' + esc(p.mcp_server) + '</span> (' + (p.tool_count || 0) + ' 工具 · <strong>' + (p.mcp_turn0_tokens || 0) + '</strong> tok · <span class="mono">' + shaShort + '…</span>)</div>' +
