@@ -390,11 +390,23 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "widget":
         runner = sys.executable
+        popen_kw: dict = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
         if sys.platform == "win32":
             pyw = Path(sys.executable).with_name("pythonw.exe")
             if pyw.exists():
                 runner = str(pyw)
-        subprocess.Popen([runner, str(PLUGIN_DIR / "scripts" / "chatbar_widget.py"), "--singleton"])
+            popen_kw["creationflags"] = (
+                getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            )
+        else:
+            popen_kw["start_new_session"] = True
+        subprocess.Popen([runner, str(PLUGIN_DIR / "scripts" / "chatbar_widget.py"), "--singleton"], **popen_kw)
         print("[bili] Launched DWM anti-aliased chat-bar HUD.")
         return 0
     if args.cmd == "outline":
@@ -546,7 +558,7 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"[bili] extreme={cfg.get('extreme_auto_compress', True)} | "
                 f"auto_compress={cfg.get('auto_compress', True)} | auto_compact={cfg.get('auto_compact', True)} | "
-                f"dispatch_compact={cfg.get('auto_compact_dispatch', True)} | idle_sec={cfg.get('auto_compact_idle_sec', 20)}s | "
+                f"dispatch_compact={cfg.get('auto_compact_dispatch', True)} | idle_sec={cfg.get('auto_compact_idle_sec', 10)}s | "
                 f"auto_pins={cfg.get('auto_extract_pins', True)} | read_preset={cfg.get('read_preset', 'extreme-12k')} | "
                 f"threshold={cfg.get('auto_compact_threshold_pct', 80)}% | budget={'auto' if not bud else str(bud // 1000) + 'K'}"
             )
@@ -557,6 +569,7 @@ def main(argv: list[str] | None = None) -> int:
                 "auto_compress": True,
                 "auto_compact": True,
                 "auto_compact_dispatch": True,
+                "auto_compact_idle_sec": 10,
                 "auto_extract_pins": True,
                 "target_context_budget": 0,
                 "auto_compact_threshold_pct": 80,

@@ -491,8 +491,10 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
                     )
                 cap_lbl = f"{int(round(active_cap / 1000))}K"
                 gs = guard.get_savings_summary(cid).get("session_guard_saved_tokens", 0)
+                cfg_idle = max(8, min(120, int(settings.get("auto_compact_idle_sec") or 10)))
+                eff_idle = min(cfg_idle, 8) if occ_pct >= 88.0 else cfg_idle
                 auto_dispatch_note = (
-                    "。已开启空闲自动清窗：对话空闲 20 秒且 Antigravity 在前台时将自动发送 `/compact` 并无损回注。"
+                    f"。已开启空闲自动清窗：对话空闲 {eff_idle} 秒且 Antigravity 在前台时将自动发送 `/compact` 并无损回注。"
                     if (settings.get("auto_compact_dispatch", False) or settings.get("extreme_auto_compress", False))
                     else "。发送 `/compact` 即可立刻释放物理窗口并自动无损回注。"
                 )

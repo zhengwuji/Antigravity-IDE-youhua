@@ -1073,9 +1073,9 @@
       </div>
 
       <div class="top-actions">
-        <div class="pill-status" title="上下文窗口每 1.5 秒自动实时同步">
-          <span class="live-dot"></span>
-          <span>实时</span>
+        <div id="pillWatchdogStatus" class="pill-status" title="上下文窗口实时同步 · 后台 Watchdog 巡检与自动清窗状态">
+          <span id="watchdogDot" class="live-dot"></span>
+          <span id="lblWatchdogPill">实时</span>
         </div>
         <div class="pill-status" title="KV-Cache 实时热力与剩余 TTL">
           <span id="cacheDot" class="dot cold"></span>
@@ -1410,8 +1410,8 @@
         <div style="display:flex;flex-direction:column;gap:5px;padding-top:2px;">
           <div style="font-size:11px;color:var(--text-ter);font-weight:500;">空闲自动清窗等待时长（≥88% 高水位自动 8s 加速）</div>
           <div id="compactIdleGroup" class="seg-group">
-            <button class="seg-btn" data-idle="10" type="button">10s 极速</button>
-            <button class="seg-btn active" data-idle="20" type="button">20s 推荐</button>
+            <button class="seg-btn active" data-idle="10" type="button">10s 极速</button>
+            <button class="seg-btn" data-idle="20" type="button">20s 推荐</button>
             <button class="seg-btn" data-idle="45" type="button">45s 从容</button>
           </div>
         </div>
@@ -1782,6 +1782,34 @@
         dotEl.className = "dot " + warmth.toLowerCase();
         document.getElementById("lblCachePill").textContent = warmth + " · " + (kv.ttl_display || "已冷却");
 
+        // Live topbar Watchdog + auto-compact countdown indicator
+        const wdHealth = g.watchdog_health || {};
+        const cdInfo = g.auto_compact_countdown || {};
+        const circuit = g.probe_circuit || {};
+        const wdDot = document.getElementById("watchdogDot");
+        const wdLbl = document.getElementById("lblWatchdogPill");
+        const wdPill = document.getElementById("pillWatchdogStatus");
+        if (wdLbl && wdDot && wdPill) {
+          const wdOn = Boolean(wdHealth.watchdog_active);
+          const wdSrc = String(wdHealth.worker_id || "").split(":")[0] || "wd";
+          let txt = wdOn ? ("巡检(" + wdSrc + ")") : "巡检待命";
+          if (circuit.open) {
+            txt = "熔断 " + (circuit.cooldown_remaining_sec || 0) + "s";
+            wdDot.style.background = "var(--amber)";
+          } else {
+            wdDot.style.background = wdOn ? "" : "var(--text-ter)";
+            if (cdInfo.state === "counting_down" && cdInfo.remaining_sec !== null && cdInfo.remaining_sec !== undefined) {
+              txt = cdInfo.remaining_sec + "s后清窗";
+            } else if (cdInfo.state === "armed") {
+              txt = "即将清窗";
+            }
+          }
+          wdLbl.textContent = txt;
+          wdPill.title = "Watchdog: " + (wdOn ? "在线 (" + (wdHealth.worker_id || "mcp") + ")" : "待命")
+            + (cdInfo.enabled ? (" · 阈值 " + (cdInfo.threshold_pct || 80) + "% / 空闲 " + (cdInfo.idle_sec || 10) + "s") : " · 自动清窗关")
+            + (circuit.open ? (" · 探测熔断冷却中 " + (circuit.cooldown_remaining_sec || 0) + "s") : "");
+        }
+
         // Card 1: Linear Precision Context Window (supports both custom 100K target budget & full model window)
         const physTok = Number(est.physical_prompt_tokens || 0);
         const physWin = Math.max(1, Number(est.physical_window_tokens || 512000));
@@ -2103,7 +2131,7 @@
         document.querySelectorAll("#compactThreshGroup .seg-btn").forEach((b) => {
           b.classList.toggle("active", b.dataset.thresh === curThresh);
         });
-        const curIdle = String(cfg.auto_compact_idle_sec || 20);
+        const curIdle = String(cfg.auto_compact_idle_sec || 10);
         document.querySelectorAll("#compactIdleGroup .seg-btn").forEach((b) => {
           b.classList.toggle("active", b.dataset.idle === curIdle);
         });
@@ -2404,6 +2432,7 @@
             auto_compress: true,
             auto_compact: true,
             auto_compact_dispatch: true,
+            auto_compact_idle_sec: 10,
             auto_extract_pins: true,
             auto_compact_threshold_pct: 80,
             read_preset: "extreme-12k",

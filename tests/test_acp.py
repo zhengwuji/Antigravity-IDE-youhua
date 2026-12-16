@@ -2445,12 +2445,13 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         self.assertIn("CLI Output & Incomplete Stream Warnings", cp_inf["packet_markdown"])
         self.assertIn("INCOMPLETE/TIMEOUT", cp_inf["packet_markdown"])
 
-        # 4) High-watermark >=88% accelerates idle auto `/compact` from 20s to 8s + countdown telemetry
+        # 4) Default idle is 10s; high-watermark >=88% accelerates idle auto `/compact` to 8s + countdown telemetry
+        self.assertEqual(guard.get_settings().get("auto_compact_idle_sec"), 10)
         now_t = time.time()
         guard.update_lease(cid_inf, phase="IDLE")
         with store._connect() as conn:
-            # Idle for only 10 seconds (below default 20s, but >= accelerated 8s because 455k/512k = 88.9% >= 88%)
-            conn.execute("UPDATE watchdog_leases SET updated_wall_ts = ? WHERE conversation_id = ?", (now_t - 10, cid_inf))
+            # Idle for only 9 seconds (below default 10s, but >= accelerated 8s because 455k/512k = 88.9% >= 88%)
+            conn.execute("UPDATE watchdog_leases SET updated_wall_ts = ? WHERE conversation_id = ?", (now_t - 9, cid_inf))
         cd = guard.get_auto_compact_countdown(cid_inf, now_ts=now_t)
         self.assertEqual(cd["idle_sec"], 8)
         self.assertEqual(cd["state"], "armed")

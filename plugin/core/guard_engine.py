@@ -54,7 +54,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_compact_dispatch": True,      # Auto-send real `/compact` via Antigravity composer when IDLE & over threshold (foreground-only)
     "extreme_auto_compress": True,      # Extreme closed-loop mode: adaptive budget (or custom) + 18-lang skeleton guard (12KB + burst) + 2.4KB CLI cap + idle auto /compact
     "auto_compact_threshold_pct": 80,   # Trigger % for pre-compact seal & alert (75 | 80 | 82 | 88)
-    "auto_compact_idle_sec": 20,        # Idle wait seconds before dispatching auto `/compact` (8..120; auto-tightens to 8s at >=88%)
+    "auto_compact_idle_sec": 10,        # Idle wait seconds before dispatching auto `/compact` (8..120; auto-tightens to 8s at >=88%)
     "auto_extract_pins": True,          # Zero-LLM auto-extraction of explicit user constraints/invariants into persistent Pins
     "target_context_budget": 0,         # 0 = model physical window, or 100000 (100K small-window mode) / 200000 / 512000
 }
@@ -2152,8 +2152,8 @@ class GuardEngine:
         if not auto_compress_on and not auto_compact_on and not dispatch_compact_on:
             return {"evaluated": 0, "folded": [], "compacted": [], "dispatched_compact": []}
 
-        thresh_pct = max(55, min(95, int(cfg.get("auto_compact_threshold_pct") or 82)))
-        cfg_idle_sec = max(8, min(120, int(cfg.get("auto_compact_idle_sec") or 20)))
+        thresh_pct = max(55, min(95, int(cfg.get("auto_compact_threshold_pct") or 80)))
+        cfg_idle_sec = max(8, min(120, int(cfg.get("auto_compact_idle_sec") or 10)))
         cfg_budget = int(cfg.get("target_context_budget") or 0)
         sessions = self.list_watchdog_sessions(now_ts=now)
         folded: list[str] = []
@@ -2479,7 +2479,7 @@ class GuardEngine:
         cfg = self.get_settings()
         enabled = bool(cfg.get("auto_compact_dispatch", False) or cfg.get("extreme_auto_compress", False))
         thresh_pct = max(55, min(95, int(cfg.get("auto_compact_threshold_pct") or 80)))
-        cfg_idle_sec = max(8, min(120, int(cfg.get("auto_compact_idle_sec") or 20)))
+        cfg_idle_sec = max(8, min(120, int(cfg.get("auto_compact_idle_sec") or 10)))
         if not enabled or not conversation_id:
             return {"enabled": enabled, "threshold_pct": thresh_pct, "idle_sec": cfg_idle_sec, "remaining_sec": None, "state": "disabled"}
 
