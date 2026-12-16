@@ -562,8 +562,14 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
     tier_hints = [h for h in (status.get("hints") or []) if h.startswith(("[distill -> T2]", "[condense -> T3]"))]
     tier_note = (" " + " ".join(tier_hints)) if tier_hints else ""
 
+    auto_dispatch_on = bool(
+        settings.get("auto_compact_dispatch", False) or settings.get("extreme_auto_compress", False)
+    )
+    hard_ceiling_pct = max(92.0, float(thresh_pct) + 10.0)
+    need_manual_advise = (not auto_dispatch_on) or (occ_pct >= hard_ceiling_pct)
+
     phys_note = ""
-    if phys_compact:
+    if phys_compact and need_manual_advise:
         phys_note = (
             f" Physical trajectory window is at {tel.get('physical_pressure_percent')} "
             f"({tel.get('physical_prompt_tokens')}/{tel.get('physical_window_tokens')}); "
@@ -571,7 +577,7 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
         )
 
     # For SOFT tier when zero_prefix_alerts is enabled, show a silent UI badge without mutating LLM prompt!
-    if level == "SOFT" and settings.get("zero_prefix_alerts", True) and not phys_compact:
+    if level == "SOFT" and settings.get("zero_prefix_alerts", True) and not (phys_compact and need_manual_advise):
         win_lbl = tel.get("window_label", "512K")
         injected.append(
             _make_ui_only_step(
@@ -598,11 +604,13 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
     elif level == "URGENT" and unfolded_tokens > 0:
         msg = (
             f"[ACP Pressure URGENT #{urgent_count} | Logical {tel.get('pressure_percent')} ({tel.get('logical_working_tokens')} tokens)]{range_hint}{tier_note}{phys_note} "
-            "Unfolded working context exceeds budget. Call `compress` on completed episodes now "
-            "(and `handoff_checkpoint(action='create')` before `/compact` if reclaiming physical window)."
+            "Unfolded working context exceeds budget. Call `compress` on completed episodes now"
+            + (" (and `handoff_checkpoint(action='create')` before `/compact` if reclaiming physical window)." if need_manual_advise else ".")
         )
-    else:
+    elif phys_note:
         msg = f"[ACP Physical Window Notice]{phys_note}"
+    else:
+        return {"injectSteps": injected} if injected else {}
 
     injected.append(_make_system_step(msg.strip()))
     return {"injectSteps": injected}

@@ -2231,6 +2231,131 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         ]
         self.assertFalse(analyze_kv_cache_and_loops(later_turns, "gemini-4-neon-high")["loop_watch"]["oscillation_detected"])
 
+    def test_v40_auto_compact_suppresses_manual_nudge_and_mcp_watchdog_fallback(self) -> None:
+        import os
+        from core.guard_engine import acquire_nonblocking_file_lock, release_nonblocking_file_lock
+
+        store = ACPStore(data_dir=self.data_dir)
+        guard = store.get_guard()
+        ws = self.tmp_path / "ws_auto_wd"
+        art_dir = self.tmp_path / "art_auto_wd"
+        ws.mkdir(parents=True, exist_ok=True)
+        art_dir.mkdir(parents=True, exist_ok=True)
+        tx = self.tmp_path / "tx_auto_wd.jsonl"
+
+        def _write_tx(prompt_tokens: int) -> None:
+            steps = [
+                {"step_index": 0, "type": "USER_INPUT", "text": "Continue story reasoning"},
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-hydrogen-high",
+                    "input_tokens": prompt_tokens,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 400,
+                },
+            ]
+            tx.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+
+        cid = "conv-v40-auto-nudge-test"
+        _write_tx(410000)  # 80.1% of 512K window
+        store.register_session(
+            conversation_id=cid,
+            transcript_path=str(tx),
+            artifact_dir=str(art_dir),
+            workspace_paths=[str(ws)],
+            cwd=str(ws),
+            model_name="gemini-4-hydrogen-high",
+        )
+
+        def _extract_msgs(hook_res: dict) -> tuple[list[str], list[str]]:
+            sys_list: list[str] = []
+            ui_list: list[str] = []
+            for st in hook_res.get("injectSteps", []):
+                sm = st.get("systemMessage")
+                if isinstance(sm, dict):
+                    if sm.get("systemMessage"):
+                        sys_list.append(str(sm["systemMessage"]))
+                    md = sm.get("metadata") or {}
+                    if md.get("user_markdown"):
+                        ui_list.append(str(md["user_markdown"]))
+                elif isinstance(sm, str) and sm:
+                    sys_list.append(sm)
+            return sys_list, ui_list
+
+        # 1) With extreme/auto_compact_dispatch ON and 80.1% occupancy (< 92% emergency), model MUST NOT get `advise /compact`
+        res_80 = process_hook(
+            {"hookEventName": "PreInvocation", "conversationId": cid, "invocationNumber": 0, "transcriptPath": str(tx)},
+            data_dir=self.data_dir,
+        )
+        sys_msgs_80, ui_msgs_80 = _extract_msgs(res_80)
+        self.assertFalse(any("advise `/compact`" in m or "ACP Physical Window Notice" in m for m in sys_msgs_80))
+        self.assertTrue(any("已开启空闲自动清窗" in m for m in ui_msgs_80))
+
+        # 2) Extreme emergency >= 92% still injects fallback manual advise if window kept growing without idle clear
+        cid_94 = "conv-v40-auto-nudge-94"
+        _write_tx(482000)  # 94.1% of 512K window
+        store.register_session(
+            conversation_id=cid_94,
+            transcript_path=str(tx),
+            artifact_dir=str(art_dir),
+            workspace_paths=[str(ws)],
+            cwd=str(ws),
+            model_name="gemini-4-hydrogen-high",
+        )
+        res_94 = process_hook(
+            {"hookEventName": "PreInvocation", "conversationId": cid_94, "invocationNumber": 0, "transcriptPath": str(tx)},
+            data_dir=self.data_dir,
+        )
+        sys_msgs_94, _ = _extract_msgs(res_94)
+        self.assertTrue(any("ACP Physical Window Notice" in m and "advise `/compact`" in m for m in sys_msgs_94))
+
+        # 3) If user disables auto_compact_dispatch & extreme_auto_compress, 80.1% once again advises `/compact`
+        cid_manual = "conv-v40-manual-nudge-80"
+        _write_tx(410000)
+        store.register_session(
+            conversation_id=cid_manual,
+            transcript_path=str(tx),
+            artifact_dir=str(art_dir),
+            workspace_paths=[str(ws)],
+            cwd=str(ws),
+            model_name="gemini-4-hydrogen-high",
+        )
+        guard.update_settings({"auto_compact_dispatch": False, "extreme_auto_compress": False})
+        res_manual = process_hook(
+            {"hookEventName": "PreInvocation", "conversationId": cid_manual, "invocationNumber": 0, "transcriptPath": str(tx)},
+            data_dir=self.data_dir,
+        )
+        sys_msgs_manual, _ = _extract_msgs(res_manual)
+        self.assertTrue(any("Physical trajectory window is at" in m and "advise `/compact`" in m for m in sys_msgs_manual))
+
+        # 4) Fallback Watchdog yields when sidecar:watchdog heartbeat is fresh, and takes over when stale!
+        now_t = time.time()
+        guard.record_watchdog_heartbeat("sidecar:watchdog", stalled_count=0, detail="fresh")
+        r_yield = guard.run_watchdog_fallback_tick(stale_sec=45.0, now_ts=now_t + 5.0)
+        self.assertEqual(r_yield["status"], "yielded_to_primary")
+
+        os.environ["BILLION_CONTEXT_NO_GUI_SEND"] = "1"
+        try:
+            r_takeover = guard.run_watchdog_fallback_tick(stale_sec=45.0, now_ts=now_t + 120.0)
+        finally:
+            os.environ.pop("BILLION_CONTEXT_NO_GUI_SEND", None)
+        self.assertEqual(r_takeover["status"], "executed")
+        hb = guard.get_watchdog_health()
+        self.assertTrue(hb["watchdog_active"])
+        self.assertEqual(hb["worker_id"], "mcp:watchdog")
+
+        # 5) OS non-blocking lock allows only one leader handle at a time per data_dir
+        lock_file = self.tmp_path / ".watchdog_test.lock"
+        h1 = acquire_nonblocking_file_lock(lock_file)
+        self.assertIsNotNone(h1)
+        h2 = acquire_nonblocking_file_lock(lock_file)
+        self.assertIsNone(h2)
+        release_nonblocking_file_lock(h1)
+        h3 = acquire_nonblocking_file_lock(lock_file)
+        self.assertIsNotNone(h3)
+        release_nonblocking_file_lock(h3)
+
 
 if __name__ == "__main__":
     unittest.main()

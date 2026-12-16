@@ -22,7 +22,10 @@
     - 之前 `analyze_kv_cache_and_loops()` 全会话累积历史命令失败与编辑次数且永不随 `CHECKPOINT`、`/compact`、命令成功（`exit 0`）或切换话题清零，导致早期出现过几次失败与编辑后，后续无关回合仍持续弹出 `⚠️ Billion-Context 振荡检测`。
     - 现改为仅在最近活跃窗口（最新 `CHECKPOINT`/`/compact` 之后、最近 40 步与最近 2 个用户回合内）追踪**连续未解决的命令失败**（匹配行首真实退出码，任意 `exit 0` 即清零连败计数），并在 `hook_runner.py` 增加同签名 10 分钟去重，彻底消除陈旧误报与重复刷屏。
   - **开箱即用默认策略优化（`guard_engine.py`、`dashboard.html`、`bili.py`）**：新安装插件默认即启用 **极致自动压缩闭环**（`extreme_auto_compress=True`、`auto_compact_dispatch=True`、`auto_compact_threshold_pct=80`、`read_preset="extreme-12k"`、`target_context_budget=0` 自适应）与 **自适应 KV 缓存续温**（`keepalive_mode="auto"`、`keepalive_orchestrator_target="planner"`），同时保持 `diff_read=False`（稳妥默认）。
-  - 新增 `test_v40_extreme_auto_compress_closed_loop`、`test_chatbar_widget_low_cpu_optimizations`、`test_v40_windows_ps_security_and_cache_hardening` 与 `test_v40_loop_watch_resets_and_no_stale_oscillation`，全部 **19/19** 单元与端到端测试、语法校验与 Turn-0 前缀审计全绿通过。
+  - **修复自动压缩开启后模型仍催促手动 `/compact` 与未打开面板时 Watchdog 离线的问题（`hook_runner.py`、`mcp_server.py`、`guard_engine.py`、`watchdog_sidecar.py`）**：
+    - 开启 `auto_compact_dispatch` / `extreme_auto_compress` 后，常规阈值区（`< max(92, threshold + 10)%`）不再向模型系统提示注入 `advise /compact`（避免模型在回答末尾反复催促手动执行 `/compact`，同时省去前缀污染），仅在极端未空闲超过 `92%` 时兜底提醒；
+    - 常驻的 `mcp_server.py` 主进程现内置基于 `data_dir` 非阻塞 OS 锁（`.watchdog_fallback.lock`）的**单实例兜底 Watchdog 线程**：当控制台面板未打开或 Antigravity 重启导致 `sidecar:watchdog` 心跳超时 `>45s` 时自动接管后台巡检（触发空闲自动 `/compact` 与续温），一旦打开面板恢复 `sidecar:watchdog` 即自动让位。
+  - 新增 `test_v40_extreme_auto_compress_closed_loop`、`test_chatbar_widget_low_cpu_optimizations`、`test_v40_windows_ps_security_and_cache_hardening`、`test_v40_loop_watch_resets_and_no_stale_oscillation` 与 `test_v40_auto_compact_suppresses_manual_nudge_and_mcp_watchdog_fallback`，全部 **20/20** 单元与端到端测试、语法校验与 Turn-0 前缀审计全绿通过。
 
 ---
 

@@ -1242,6 +1242,57 @@ def _maybe_request_roots_sync(stdin_stream: Any, msg: dict[str, Any], buffered_m
         buffered_msgs.append(reply)
 
 
+def _start_watchdog_fallback_thread(
+    store: ACPStore,
+    *,
+    interval_sec: float = 20.0,
+    initial_delay_sec: float = 2.0,
+    stale_sec: float = 45.0,
+) -> tuple[Any, Any] | None:
+    """Keep background Watchdog alive via always-on MCP server when UI Sidecar pane wasn't opened.
+
+    Uses a per-`data_dir` OS non-blocking lock (`.watchdog_fallback.lock`) so at most ONE
+    MCP server process acts as leader for a given `data_dir`, and yields immediately whenever
+    the primary `sidecar:watchdog` heartbeat is fresh (`< stale_sec`).
+    """
+    if os.environ.get("BILLION_CONTEXT_DISABLE_MCP_WATCHDOG") == "1":
+        return None
+    import threading
+    from core.guard_engine import acquire_nonblocking_file_lock, release_nonblocking_file_lock
+
+    stop_event = threading.Event()
+    lock_path = Path(store.data_dir) / ".watchdog_fallback.lock"
+    proc_lock = threading.Lock()
+    lock_holder: dict[str, Any] = {"fh": None}
+
+    def _loop() -> None:
+        try:
+            if stop_event.wait(max(0.1, initial_delay_sec)):
+                return
+            while not stop_event.is_set():
+                try:
+                    with proc_lock:
+                        if lock_holder["fh"] is None:
+                            lock_holder["fh"] = acquire_nonblocking_file_lock(lock_path)
+                        fh = lock_holder["fh"]
+                    if fh is not None:
+                        store.get_guard().run_watchdog_fallback_tick(
+                            stale_sec=stale_sec,
+                            worker_id="mcp:watchdog",
+                        )
+                except Exception:
+                    pass
+                stop_event.wait(max(5.0, interval_sec))
+        finally:
+            with proc_lock:
+                release_nonblocking_file_lock(lock_holder.get("fh"))
+                lock_holder["fh"] = None
+
+    thread = threading.Thread(target=_loop, name="acp-watchdog-fallback", daemon=True)
+    thread.start()
+    return stop_event, thread
+
+
 def main(argv: list[str] | None = None) -> None:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     # Direct CLI passthrough mode (`--cli <search|outline|slice|edit|check> ...`) for Subagents & Swarm workers
@@ -1271,28 +1322,35 @@ def main(argv: list[str] | None = None) -> None:
         _SERVER_STATE["schema_compat"] = parse_schema_compat_mode(os.environ.get("AGY_FAST_SCHEMA_COMPAT")) or "standard"
 
     store = ACPStore(data_dir=args.data_dir)
+    wd_handle = _start_watchdog_fallback_thread(store)
     stdin_stream = sys.stdin.buffer
     buffered: list[dict[str, Any]] = []
 
-    while True:
-        if buffered:
-            msg = buffered.pop(0)
-        else:
-            raw_line = stdin_stream.readline()
-            if not raw_line:
-                break
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError as exc:
-                _write_message(_error(None, -32700, f"Parse error: {exc}"))
-                continue
-        _maybe_request_roots_sync(stdin_stream, msg, buffered)
-        resp = dispatch_request(store, msg)
-        if resp is not None:
-            _write_message(resp)
+    try:
+        while True:
+            if buffered:
+                msg = buffered.pop(0)
+            else:
+                raw_line = stdin_stream.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    _write_message(_error(None, -32700, f"Parse error: {exc}"))
+                    continue
+            _maybe_request_roots_sync(stdin_stream, msg, buffered)
+            resp = dispatch_request(store, msg)
+            if resp is not None:
+                _write_message(resp)
+    finally:
+        if wd_handle is not None:
+            stop_ev, wd_thread = wd_handle
+            stop_ev.set()
+            wd_thread.join(timeout=1.5)
 
 
 if __name__ == "__main__":

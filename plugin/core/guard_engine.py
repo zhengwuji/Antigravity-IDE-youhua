@@ -2386,6 +2386,72 @@ class GuardEngine:
                 (worker_id, time.time(), has_api, stalled_count, detail[:160]),
             )
 
+    def run_watchdog_cycle(self, worker_id: str = "sidecar:watchdog") -> dict[str, int]:
+        """Run one complete Watchdog tick: keepalive + auto_compact + stalled rescue + heartbeat."""
+        ka_res = self.tick_auto_keepalive()
+        ac_res = self.tick_auto_compact()
+        sessions = self.list_watchdog_sessions()
+        stalled = [s for s in sessions if s.get("stalled")]
+        for st in stalled:
+            cid = st["conversation_id"]
+            sess = self.store.resolve_session(cid)
+            if sess and sess.get("artifact_dir"):
+                try:
+                    rb = self.build_rescue_brief(cid)
+                    out_path = Path(sess["artifact_dir"]) / "acp_rescue.md"
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_path.write_text(rb["rescue_markdown"], encoding="utf-8")
+                except Exception:
+                    pass
+        self.record_watchdog_heartbeat(
+            worker_id=worker_id,
+            stalled_count=len(stalled),
+            detail=(
+                f"pinged={len(ka_res.get('pinged', []))}, "
+                f"folded={len(ac_res.get('folded', []))}, "
+                f"compacted={len(ac_res.get('compacted', []))}, "
+                f"dispatched_compact={len(ac_res.get('dispatched_compact', []))}, "
+                f"sessions={len(sessions)}"
+            ),
+        )
+        return {
+            "evaluated": len(sessions),
+            "pinged": len(ka_res.get("pinged", [])),
+            "folded": len(ac_res.get("folded", [])),
+            "compacted": len(ac_res.get("compacted", [])),
+            "dispatched_compact": len(ac_res.get("dispatched_compact", [])),
+            "stalled": len(stalled),
+        }
+
+    def run_watchdog_fallback_tick(
+        self,
+        *,
+        stale_sec: float = 45.0,
+        worker_id: str = "mcp:watchdog",
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Fallback Watchdog runner for always-on MCP server when UI Sidecar is absent/inactive.
+
+        Yields cleanly whenever `sidecar:watchdog` has beaten within `stale_sec`, or when
+        the database has zero recorded sessions (e.g. an unused CLI data_dir).
+        """
+        now = float(now_ts if now_ts is not None else time.time())
+        with self.store._connect() as conn:
+            row = conn.execute(
+                "SELECT worker_id, last_beat_ts FROM watchdog_heartbeats WHERE worker_id = 'sidecar:watchdog'"
+            ).fetchone()
+            if row and (now - float(row["last_beat_ts"] or 0.0)) < float(stale_sec):
+                return {
+                    "status": "yielded_to_primary",
+                    "primary_age_sec": round(max(0.0, now - float(row["last_beat_ts"] or 0.0)), 1),
+                }
+            sess_cnt_row = conn.execute("SELECT COUNT(*) AS c FROM sessions").fetchone()
+            sess_cnt = int(sess_cnt_row["c"] if sess_cnt_row else 0)
+        if sess_cnt <= 0:
+            return {"status": "idle_no_sessions"}
+        cycle = self.run_watchdog_cycle(worker_id=worker_id)
+        return {"status": "executed", **cycle}
+
     def get_watchdog_health(self) -> dict[str, Any]:
         api_cmd = self.resolve_agentapi_executable()
         now = time.time()
@@ -3262,3 +3328,55 @@ class GuardEngine:
                 conn.execute("DELETE FROM cli_dedup_cache WHERE last_seen_at < ?", (cutoff,))
                 conn.execute("DELETE FROM watchdog_leases WHERE updated_wall_ts < ?", (cutoff,))
         return {"status": "PURGED", "scope": scope, "removed_records": c1}
+
+
+def acquire_nonblocking_file_lock(lock_path: Path) -> Any | None:
+    """Acquire an OS-level non-blocking exclusive byte/file lock; return handle or None if busy."""
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+b")
+        try:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"1")
+                fh.flush()
+            fh.seek(0)
+            if sys.platform == "win32":
+                import msvcrt
+
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except Exception:
+            try:
+                fh.close()
+            except Exception:
+                pass
+            return None
+    except Exception:
+        return None
+
+
+def release_nonblocking_file_lock(fh: Any | None) -> None:
+    """Release an exclusive file lock handle acquired via `acquire_nonblocking_file_lock`."""
+    if fh is None:
+        return
+    try:
+        fh.seek(0)
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        fh.close()
+    except Exception:
+        pass
