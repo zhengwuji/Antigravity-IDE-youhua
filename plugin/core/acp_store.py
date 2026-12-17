@@ -2931,6 +2931,21 @@ class ACPStore:
                     "bust_events": [],
                     "composition_tokens": {},
                     "loop_watch": {"oscillation_detected": False},
+                    "collapse_watch": {
+                        "mid_turn_collapse_count": 0,
+                        "pure_collapse_count": 0,
+                        "wasted_uncached_tokens": 0,
+                        "wasted_uncached_usd_est": 0.0,
+                        "error_events_total": 0,
+                        "error_events_3h": 0,
+                        "consecutive_error_streak": 0,
+                        "max_error_streak": 0,
+                        "error_retry_storm": False,
+                        "collapse_detected": False,
+                        "severe_collapse_mode": False,
+                        "recent_collapses": [],
+                        "recent_errors": [],
+                    },
                 },
                 "guard": {
                     "savings": {"session_by_kind": {}, "session_guard_saved_tokens": 0, "global_guard_saved_tokens": 0, "global_guard_saved_bytes": 0},
@@ -2979,6 +2994,21 @@ class ACPStore:
                 "bust_events": [],
                 "composition_tokens": {},
                 "loop_watch": {"oscillation_detected": False},
+                "collapse_watch": {
+                    "mid_turn_collapse_count": 0,
+                    "pure_collapse_count": 0,
+                    "wasted_uncached_tokens": 0,
+                    "wasted_uncached_usd_est": 0.0,
+                    "error_events_total": 0,
+                    "error_events_3h": 0,
+                    "consecutive_error_streak": 0,
+                    "max_error_streak": 0,
+                    "error_retry_storm": False,
+                    "collapse_detected": False,
+                    "severe_collapse_mode": False,
+                    "recent_collapses": [],
+                    "recent_errors": [],
+                },
             }
 
         logical_tok = int(tel.get("logical_working_tokens") or 0)

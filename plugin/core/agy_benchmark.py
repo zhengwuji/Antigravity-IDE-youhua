@@ -145,6 +145,15 @@ def stream_analyze_transcript(
     long_sse_60 = 0
     long_sse_120 = 0
     sse_errors = 0
+    total_errors = 0
+    mid_turn_collapses = 0
+    pure_mid_turn_collapses = 0
+    uncached_rebill_tokens = 0
+    turn0_overhead_tokens = 0
+    had_real_sys_msg = False
+    had_compact = False
+    had_err_since = False
+    prev_model = ""
     mm_tool_turns = 0
     mm_user_turns = 0
     rc_total = 0
@@ -189,7 +198,22 @@ def stream_analyze_transcript(
                         mm_user_turns += 1
                     continue
 
+                if stype == "CHECKPOINT":
+                    had_compact = True
+                    prev_total_ctx = 0
+                    prev_model = ""
+                    had_real_sys_msg = False
+                    had_err_since = False
+                    continue
+
+                if stype == "SYSTEM_MESSAGE":
+                    if str(st.get("content") or "").strip():
+                        had_real_sys_msg = True
+                    continue
+
                 if stype == "ERROR_MESSAGE":
+                    total_errors += 1
+                    had_err_since = True
                     err_txt = str(st.get("error") or st.get("message") or "").lower()
                     if any(k in err_txt for k in ("eof", "sse", "broken pipe", "stream", "timeout", "disconnect")):
                         sse_errors += 1
@@ -205,18 +229,41 @@ def stream_analyze_transcript(
                     in_t = int(st.get("input_tokens") or st.get("inputTokens") or 0)
                     cr_t = int(st.get("cache_read_tokens") or st.get("cacheReadTokens") or 0)
                     out_t = int(st.get("output_tokens") or st.get("outputTokens") or 0)
+                    cur_model = str(st.get("model") or "")
                     uncached_in += in_t
                     cache_read += cr_t
                     output_tok += out_t
                     cur_ctx = in_t + cr_t
+                    if turn0_overhead_tokens == 0 and in_t > 0 and cr_t == 0:
+                        turn0_overhead_tokens = in_t
                     if cur_ctx >= 150_000:
                         high_150k += 1
                     if cur_ctx >= 300_000:
                         high_300k += 1
 
+                    gap_s = (ts - prev_ts) if (prev_ts is not None and ts is not None) else None
+                    if (
+                        prev_total_ctx >= 8000
+                        and cur_model
+                        and cur_model == prev_model
+                        and not had_compact
+                        and not had_real_sys_msg
+                        and (cr_t == 0 or (cur_ctx > 0 and (cr_t / cur_ctx) < 0.05))
+                        and (gap_s is None or 0.0 <= gap_s <= 180.0)
+                    ):
+                        mid_turn_collapses += 1
+                        if not had_err_since:
+                            pure_mid_turn_collapses += 1
+                        uncached_rebill_tokens += min(in_t, prev_total_ctx)
+
                     if prev_total_ctx >= 10_000 and prev_ts is not None and ts is not None and 0 < (ts - prev_ts) <= 60.0:
                         prefix_aligned_num += min(cr_t, prev_total_ctx)
                         prefix_aligned_den += prev_total_ctx
+
+                    had_compact = False
+                    had_real_sys_msg = False
+                    had_err_since = False
+                    prev_model = cur_model
 
                     dur = st.get("durationSec") or st.get("duration_sec")
                     if dur is None and prev_ts is not None and ts is not None and 0 < (ts - prev_ts) < 600:
@@ -308,6 +355,11 @@ def stream_analyze_transcript(
         "long_sse_60_turns": long_sse_60,
         "long_sse_120_turns": long_sse_120,
         "sse_errors": sse_errors,
+        "total_errors": total_errors,
+        "mid_turn_collapses": mid_turn_collapses,
+        "pure_mid_turn_collapses": pure_mid_turn_collapses,
+        "uncached_rebill_tokens": uncached_rebill_tokens,
+        "turn0_overhead_tokens": turn0_overhead_tokens,
         "mm_tool_turns": mm_tool_turns,
         "mm_user_turns": mm_user_turns,
         "rc_total": rc_total,
@@ -393,6 +445,11 @@ def aggregate_sessions(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "long_sse_60_turns": 0,
             "long_sse_120_turns": 0,
             "sse_errors": 0,
+            "total_errors": 0,
+            "mid_turn_collapses": 0,
+            "pure_mid_turn_collapses": 0,
+            "uncached_rebill_tokens": 0,
+            "avg_turn0_overhead_tokens": 0,
             "mm_tool_turns": 0,
             "mm_user_turns": 0,
             "rc_total": 0,
@@ -436,6 +493,16 @@ def aggregate_sessions(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "long_sse_60_turns": sum(r["long_sse_60_turns"] for r in rows),
         "long_sse_120_turns": sum(r["long_sse_120_turns"] for r in rows),
         "sse_errors": sum(r["sse_errors"] for r in rows),
+        "total_errors": sum(r.get("total_errors", 0) for r in rows),
+        "mid_turn_collapses": sum(r.get("mid_turn_collapses", 0) for r in rows),
+        "pure_mid_turn_collapses": sum(r.get("pure_mid_turn_collapses", 0) for r in rows),
+        "uncached_rebill_tokens": sum(r.get("uncached_rebill_tokens", 0) for r in rows),
+        "avg_turn0_overhead_tokens": int(
+            round(
+                sum(r.get("turn0_overhead_tokens", 0) for r in rows if r.get("turn0_overhead_tokens", 0) > 0)
+                / max(1, sum(1 for r in rows if r.get("turn0_overhead_tokens", 0) > 0))
+            )
+        ),
         "mm_tool_turns": sum(r["mm_tool_turns"] for r in rows),
         "mm_user_turns": sum(r["mm_user_turns"] for r in rows),
         "rc_total": sum(r["rc_total"] for r in rows),
@@ -468,6 +535,18 @@ def evaluate_actionable_diagnostics(metrics: dict[str, Any]) -> list[str]:
     if metrics["mm_tool_turns"] >= 3 and metrics["high_150k_turns"] >= 3:
         diags.append(
             f"High-context image reads detected ({metrics['mm_tool_turns']} tool-image turns) — delegate bulk/high-context screenshots to text-only subagents."
+        )
+    if metrics.get("mid_turn_collapses", 0) >= 2:
+        diags.append(
+            f"Mid-turn KV cache collapses: {metrics['mid_turn_collapses']} same-model drops to 0 (~{metrics.get('uncached_rebill_tokens', 0):,} uncached re-billed tokens) — keep context <=100K-150K & run `bili.py kv-audit`."
+        )
+    if metrics.get("total_errors", 0) >= 10:
+        diags.append(
+            f"High ERROR_MESSAGE retry count: {metrics['total_errors']} error events across scanned sessions — inspect `bili.py kv-audit` for quota drain."
+        )
+    if metrics.get("avg_turn0_overhead_tokens", 0) >= 35000:
+        diags.append(
+            f"Heavy Turn-0 prefix overhead (~{metrics['avg_turn0_overhead_tokens']:,} cold input tokens) — run `bili.py audit` to trim unused MCP servers/rules/skills."
         )
     return diags
 
@@ -554,7 +633,7 @@ def format_benchmark_markdown(report: dict[str, Any], version: str) -> str:
         f"Overall             : turns={ov['turns']} | ops={ov['logical_ops']} | turns/10-ops={ov['turns_per_10_ops']} | packing={ov['packing_ratio']}x | eq/op={ov['weighted_eq_per_op']:,} | cache={ov['avg_cache_hit_pct']}% | prefix_align={ov['prefix_alignment_pct']}% | tps={ov['effective_tps']}",
         f"Accelerated Avg     : turns={acc['avg_turns']} | tools={acc['avg_tool_calls']} | turns/10-ops={acc['turns_per_10_ops']} | packing={acc['packing_ratio']}x | cache_hit={acc['avg_cache_hit_pct']}% | tok/turn={acc['avg_tokens_per_turn']:,}",
         f"Baseline Avg        : turns={base['avg_turns']} | tools={base['avg_tool_calls']} | turns/10-ops={base['turns_per_10_ops']} | cache_hit={base['avg_cache_hit_pct']}% | tok/turn={base['avg_tokens_per_turn']:,}",
-        f"Context & SSE       : >=150k={ov['high_150k_turns']} | >=300k={ov['high_300k_turns']} | SSE>=60s={ov['long_sse_60_turns']} | SSE>=120s={ov['long_sse_120_turns']} | errors={ov['sse_errors']}",
+        f"Context & SSE       : >=150k={ov['high_150k_turns']} | >=300k={ov['high_300k_turns']} | SSE>=60s={ov['long_sse_60_turns']} | SSE>=120s={ov['long_sse_120_turns']} | errors={ov.get('total_errors', ov['sse_errors'])} | collapses={ov.get('mid_turn_collapses', 0)} (rebill={ov.get('uncached_rebill_tokens', 0):,})",
         f"Total Guard Saved   : {report['global_guard_saved_tokens']:,} tokens",
     ]
     if report.get("diagnostics"):

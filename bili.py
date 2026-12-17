@@ -160,18 +160,87 @@ def cmd_doctor(store: ACPStore, as_json: bool = True, workspace: str | None = No
 
 
 def cmd_audit(store: ACPStore, args: argparse.Namespace) -> int:
-    report = store.get_guard().audit_prefix_and_skills(workspace_dir=args.workspace or os.getcwd())
+    report = store.get_guard().audit_prefix_and_skills(
+        workspace_dir=args.workspace or os.getcwd(),
+        conversation_id=getattr(args, "cid", None),
+    )
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
     print("=== Billion-Context Turn-0 Prefix & Skills Audit ===")
-    print(f"  MCP Server       : {report['mcp_server']} ({report['tool_count']} tools, sha256={report['mcp_sha256']})")
-    print(f"  MCP Turn-0 Budget: ~{report['mcp_turn0_tokens']:,} tokens")
+    print(
+        f"  MCP Server       : {report['mcp_server']} ({report['tool_count']} tools, sha256={report['mcp_sha256']})"
+    )
+    print(
+        f"  MCP Turn-0 Budget: ~{report['mcp_turn0_tokens']:,} tokens "
+        f"(minimal schema: ~{report.get('mcp_minimal_tokens', report['mcp_turn0_tokens']):,} tok)"
+    )
+    print(
+        f"  External MCPs    : {report.get('external_mcp_count', 0)} enabled server(s)"
+        + (
+            " [" + ", ".join(f"{s['source']}:{s['server']}" for s in report.get("external_mcp_servers", [])[:6]) + "]"
+            if report.get("external_mcp_servers")
+            else ""
+        )
+    )
+    print(f"  Always-On Rules  : {report.get('rules_scanned', 0)} file(s) (~{report.get('rules_tokens', 0):,} tokens)")
     print(f"  Skills Scanned   : {report['skills_scanned']} skills (~{report['skills_frontmatter_tokens']:,} frontmatter tokens)")
-    print(f"  Combined Turn-0  : ~{report['total_turn0_overhead_tokens']:,} tokens")
+    print(f"  Known Plugin Tax : ~{report['total_turn0_overhead_tokens']:,} tokens")
+    if report.get("measured_turn0_tokens", 0) > 0:
+        print(
+            f"  Measured Turn-0  : {report['measured_turn0_tokens']:,} tokens "
+            f"(model={report.get('measured_turn0_model') or 'auto'}, "
+            f"est. host built-in + ext MCPs ~{report.get('estimated_host_builtin_tokens', 0):,} tok)"
+        )
+    for w in report.get("bloat_warnings") or []:
+        print(f"  [!] {w}")
     for sk in report["skills"][:8]:
         flag = " [BLOATED >120]" if sk["bloated_frontmatter"] else ""
         print(f"    - {sk['name']}: {sk['frontmatter_tokens']} tok / {sk['total_lines']} lines{flag}")
+    return 0
+
+
+def cmd_kv_audit(store: ACPStore, args: argparse.Namespace) -> int:
+    report = store.get_guard().build_kv_quota_audit(
+        conversation_id=getattr(args, "cid", None),
+        limit=int(getattr(args, "limit", 12) or 12),
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+    hd = report.get("host_daemon") or {}
+    t0 = report.get("turn0_prefix_audit") or {}
+    print("=== Billion-Context KV-Cache Collapse & Quota Audit ===")
+    print(
+        f"  Host Client      : lsVersion={hd.get('primary_ls_version') or 'unknown'} "
+        f"(hubs={hd.get('hub_count', 0)}, versions={','.join(hd.get('ls_versions') or []) or 'n/a'})"
+    )
+    print(f"  Sessions Scanned : {report.get('sessions_scanned', 0)}")
+    print(
+        f"  Mid-Turn Drops   : {report.get('total_mid_turn_collapses', 0)} collapse(s) "
+        f"(pure same-model no-sys/no-err={report.get('total_pure_collapses', 0)})"
+    )
+    print(
+        f"  Uncached Re-Bill : ~{report.get('total_wasted_uncached_tokens', 0):,} tokens "
+        f"(~${report.get('total_wasted_uncached_usd_est', 0.0):.4f})"
+    )
+    print(f"  ERROR_MESSAGE    : {report.get('total_error_events', 0)} event(s)")
+    if t0.get("measured_turn0_tokens", 0) > 0:
+        print(
+            f"  Turn-0 Baseline  : {t0['measured_turn0_tokens']:,} cold tokens "
+            f"(host+ext ~{t0.get('estimated_host_builtin_tokens', 0):,}, rules ~{t0.get('rules_tokens', 0):,}, "
+            f"skills ~{t0.get('skills_frontmatter_tokens', 0):,}, acp ~{t0.get('mcp_turn0_tokens', 0):,})"
+        )
+    if report.get("sample_collapses"):
+        print("  Sample Collapse Traces:")
+        for ev in report["sample_collapses"][:8]:
+            print(
+                f"    - [{ev.get('conversation_id')}] step {ev.get('prev_step_index')}->{ev.get('step_index')} "
+                f"({ev.get('model')}, gap={ev.get('gap_sec')}s): "
+                f"uncached={ev.get('uncached_tokens'):,} tok (pure={ev.get('pure_no_sys_no_err')}, err={ev.get('had_error_before')})"
+            )
+    for rec in report.get("recommendations") or []:
+        print(f"  [>] {rec}")
     return 0
 
 
@@ -329,9 +398,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp_doc.add_argument("--json", action="store_true")
     sp_doc.add_argument("--workspace", default=None)
 
-    sp_au = sub.add_parser("audit", help="Audit Turn-0 MCP prefix budget & Skills frontmatter tax")
+    sp_au = sub.add_parser("audit", help="Audit Turn-0 MCP prefix budget, rules, & Skills frontmatter tax")
     sp_au.add_argument("--workspace", default=None)
+    sp_au.add_argument("--cid", default=None)
     sp_au.add_argument("--json", action="store_true")
+
+    sp_kva = sub.add_parser("kv-audit", help="Forensic audit of mid-turn KV-cache drops, ERROR_MESSAGE retries & Turn-0 bloat")
+    sp_kva.add_argument("--cid", default=None)
+    sp_kva.add_argument("--limit", type=int, default=12)
+    sp_kva.add_argument("--json", action="store_true")
 
     sp_bm = sub.add_parser("benchmark", help="Streaming offline benchmark of local transcripts (analyze/compare/surfaces)")
     sp_bm.add_argument("--limit", type=int, default=25)
@@ -475,6 +550,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_pack()
     if args.cmd == "audit":
         return cmd_audit(store, args)
+    if args.cmd == "kv-audit":
+        return cmd_kv_audit(store, args)
     if args.cmd == "benchmark":
         return cmd_benchmark(store, args)
     if args.cmd == "undo":
@@ -568,7 +645,7 @@ def main(argv: list[str] | None = None) -> int:
                 "extreme_auto_compress": True,
                 "auto_compress": True,
                 "auto_compact": True,
-                "auto_compact_dispatch": False,
+                "auto_compact_dispatch": True,
                 "auto_compact_idle_sec": 10,
                 "auto_extract_pins": True,
                 "target_context_budget": 0,

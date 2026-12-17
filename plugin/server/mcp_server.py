@@ -932,7 +932,7 @@ def _handle_tool_call(store: ACPStore, name: str, args: dict[str, Any]) -> dict[
         if bool(args.get("dispatch_compact", False)):
             from core.composer_dispatch import dispatch_composer_compact
 
-            sw_res["compact_dispatch"] = dispatch_composer_compact("/compact")
+            sw_res["compact_dispatch"] = dispatch_composer_compact("/compact", allow_hotkey_fallback=False)
         else:
             sw_res["compact_dispatch"] = {"dispatched": False, "method": "skipped", "reason": "未请求自动发送"}
         snap = store.get_estimator_snapshot(conversation_id=cid)
@@ -986,12 +986,23 @@ def _handle_tool_call(store: ACPStore, name: str, args: dict[str, Any]) -> dict[
         }
 
     if name == "app_audit_prefix":
-        sess = store.resolve_session(args.get("conversation_id"))
+        cid_arg = args.get("conversation_id")
+        sess = store.resolve_session(cid_arg)
         ws_dir = sess.get("cwd") if sess else None
-        audit = guard.audit_prefix_and_skills(workspace_dir=ws_dir)
+        audit = guard.audit_prefix_and_skills(workspace_dir=ws_dir, conversation_id=sess.get("conversation_id") if sess else cid_arg)
         return {
             "content": [{"type": "text", "text": json.dumps(audit, ensure_ascii=False)}],
             "structuredContent": audit,
+            "isError": False,
+        }
+
+    if name == "app_kv_audit":
+        cid_arg = args.get("conversation_id")
+        lim = int(args.get("limit") or 12)
+        ka = guard.build_kv_quota_audit(conversation_id=cid_arg, limit=lim)
+        return {
+            "content": [{"type": "text", "text": json.dumps(ka, ensure_ascii=False)}],
+            "structuredContent": ka,
             "isError": False,
         }
 

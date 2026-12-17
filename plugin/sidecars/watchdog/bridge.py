@@ -73,7 +73,11 @@ def handle_action(
     if action == "app_audit_prefix":
         sess = store.resolve_session(cid) if cid != "__empty__" else None
         ws_dir = sess.get("cwd") if sess else None
-        return guard.audit_prefix_and_skills(workspace_dir=ws_dir)
+        return guard.audit_prefix_and_skills(workspace_dir=ws_dir, conversation_id=sess.get("conversation_id") if sess else None)
+
+    if action == "app_kv_audit":
+        lim = int(args.get("limit") or 12)
+        return guard.build_kv_quota_audit(conversation_id=None if cid == "__empty__" else cid, limit=lim)
 
     if action == "app_auto_fold":
         fold_res = store.auto_fold_episode(
@@ -113,8 +117,10 @@ def handle_action(
         sw_res["rehydration_ready"] = True
         sw_res["compact_command"] = "/compact"
         if bool(args.get("dispatch_compact", False)):
-            fn = dispatch_fn if callable(dispatch_fn) else dispatch_composer_compact
-            sw_res["compact_dispatch"] = fn("/compact")
+            if callable(dispatch_fn):
+                sw_res["compact_dispatch"] = dispatch_fn("/compact")
+            else:
+                sw_res["compact_dispatch"] = dispatch_composer_compact("/compact", allow_hotkey_fallback=False)
         else:
             sw_res["compact_dispatch"] = {"dispatched": False, "method": "skipped", "reason": "未请求自动发送"}
         snap = store.get_estimator_snapshot(conversation_id=cid)

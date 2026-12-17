@@ -1384,10 +1384,10 @@
         </div>
         <div class="setting-row">
           <div class="setting-info">
-            <strong>空闲超阈值自动键入 /compact（实验性）</strong>
-            <span>默认关闭：Antigravity 面板已聚焦时后台发 Ctrl+L 会收起整个对话栏，建议用达阈值提醒 + 手动 /compact</span>
+            <strong>空闲超阈值自动压缩对话 (/compact)</strong>
+            <span>默认开启（UIA 直聚输入框，不发 Ctrl+L）：面板展开且输入栏无草稿时自动触发原生 /compact，保持对话栏原状不收起</span>
           </div>
-          <input id="swAutoCompactDispatch" class="switch" type="checkbox" />
+          <input id="swAutoCompactDispatch" class="switch" type="checkbox" checked />
         </div>
         <div class="setting-row">
           <div class="setting-info">
@@ -1985,9 +1985,22 @@
         document.getElementById("legOut").textContent = fmtCompact(cOut);
 
         const busts = kv.bust_events || [];
-        document.getElementById("bustList").innerHTML = busts.length === 0
+        const cw = kv.collapse_watch || {};
+        const bustHtml = busts.length === 0
           ? '<span style="color:var(--emerald);">近期无明显前缀缓存失效事件，前缀命中稳定。</span>'
-          : "近期缓存失效: " + busts.slice(-3).map((b) => '<span class="tag warn" style="margin-right:4px;">Step ' + esc(b.step_index ?? b.step ?? "?") + " · " + esc(b.label || b.cause || "") + "</span>").join(" ");
+          : "近期缓存失效: " + busts.slice(-3).map((b) => {
+              const cls = b.cause === "mid_turn_cache_collapse" ? "danger" : "warn";
+              return '<span class="tag ' + cls + '" style="margin-right:4px;">Step ' + esc(b.step_index ?? b.step ?? "?") + " · " + esc(b.label || b.cause || "") + "</span>";
+            }).join(" ");
+        const collapseBanner = cw.collapse_detected
+          ? '<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(239,68,68,0.10);border:1px solid rgba(239,68,68,0.28);color:var(--rose);font-size:11px;">' +
+            '⚠ 检测到中途 KV 掉零 <strong>' + Number(cw.mid_turn_collapse_count || 0) + '</strong> 次' +
+            (cw.error_events_total ? (' · ERROR_MESSAGE <strong>' + Number(cw.error_events_total) + '</strong> 次') : '') +
+            ' · 多计费约 <strong>' + fmtCompact(Number(cw.wasted_uncached_tokens || 0)) + '</strong> tok' +
+            (cw.host_ls_version ? (' (Client ' + esc(cw.host_ls_version) + ')') : '') +
+            '</div>'
+          : "";
+        document.getElementById("bustList").innerHTML = bustHtml + collapseBanner;
 
         // Keepalive active state & live per-model adaptive TTL indicator
         const ttlPill = document.getElementById("lblAdaptiveTtl");
@@ -2102,7 +2115,7 @@
         const extremeOn = cfg.extreme_auto_compress !== false;
         const autoCmpOn = cfg.auto_compress !== false;
         const autoCptOn = cfg.auto_compact !== false;
-        const autoDispatchOn = cfg.auto_compact_dispatch === true;
+        const autoDispatchOn = cfg.auto_compact_dispatch !== false;
         const autoBadge = document.getElementById("lblAutoCompressMode");
         if (autoBadge) {
           if (extremeOn) {
@@ -2431,6 +2444,7 @@
             extreme_auto_compress: true,
             auto_compress: true,
             auto_compact: true,
+            auto_compact_dispatch: true,
             auto_compact_idle_sec: 10,
             auto_extract_pins: true,
             auto_compact_threshold_pct: 80,
@@ -2456,14 +2470,21 @@
       document.getElementById("btnAuditPrefix").addEventListener("click", async () => {
         const wrap = document.getElementById("auditResultWrap");
         try {
-          const p = await callBackendAction("app_audit_prefix", {});
+          const p = await callBackendAction("app_audit_prefix", {
+            conversation_id: state && state.conversation_id ? state.conversation_id : undefined
+          });
           if (!p) throw new Error("体检返回为空");
           const shaShort = esc(String(p.mcp_sha256 || "").slice(0, 12));
           const skillTags = (p.skills || []).slice(0, 6).map((s) => '<span class="tag">' + esc(s.name) + ' · ' + (s.frontmatter_tokens ?? s.tokens ?? 0) + 't</span>').join(" ");
+          const warnHtml = (p.bloat_warnings || []).map((w) => '<div style="color:var(--amber);margin-top:3px;">⚠ ' + esc(w) + '</div>').join("");
+          const t0Line = p.measured_turn0_tokens
+            ? '<div><strong>Turn-0 实测冷输入</strong>: <strong>' + Number(p.measured_turn0_tokens).toLocaleString() + '</strong> tok (客户端内置+外部 MCP 约 <strong>' + Number(p.estimated_host_builtin_tokens || 0).toLocaleString() + '</strong> tok)</div>'
+            : '';
           wrap.style.display = "block";
           wrap.innerHTML =
-            '<div><strong>MCP Server</strong>: <span class="mono">' + esc(p.mcp_server) + '</span> (' + (p.tool_count || 0) + ' 工具 · <strong>' + (p.mcp_turn0_tokens || 0) + '</strong> tok · <span class="mono">' + shaShort + '…</span>)</div>' +
-            '<div><strong>Skills 扫描</strong>: ' + (p.skills_scanned || 0) + ' 个 · Frontmatter <strong>' + (p.skills_frontmatter_tokens || 0) + '</strong> tok · Turn-0 合计 <strong>' + (p.total_turn0_overhead_tokens || 0) + '</strong> tok</div>' +
+            '<div><strong>MCP Server</strong>: <span class="mono">' + esc(p.mcp_server) + '</span> (' + (p.tool_count || 0) + ' 工具 · <strong>' + (p.mcp_turn0_tokens || 0) + '</strong> tok · minimal <strong>' + (p.mcp_minimal_tokens || p.mcp_turn0_tokens || 0) + '</strong> tok · <span class="mono">' + shaShort + '…</span>)</div>' +
+            '<div><strong>外部 MCP / Rules / Skills</strong>: 外部MCP <strong>' + (p.external_mcp_count || 0) + '</strong> · Rules <strong>' + (p.rules_tokens || 0) + '</strong> tok (' + (p.rules_scanned || 0) + ') · Skills <strong>' + (p.skills_frontmatter_tokens || 0) + '</strong> tok (' + (p.skills_scanned || 0) + ')</div>' +
+            t0Line + warnHtml +
             (skillTags ? '<div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:5px;">' + skillTags + '</div>' : '');
           reportSize();
           showToast("已完成 Turn-0 前缀与技能体检", false);

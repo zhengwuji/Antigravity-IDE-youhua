@@ -6,21 +6,26 @@ Empirically in Google Antigravity App, backend & sidecar programmatic message AP
 plain prompt rather than invoking the interactive `/compact` slash-command handler
 (`CHECKPOINT` compaction).
 
-When the user explicitly clicks the **Manual Compress** button inside Antigravity's
-UI, this module safely verifies that Antigravity is the active foreground window
-and triggers Antigravity's own documented keyboard workflow:
-  1. Focus the message box (`Ctrl+L` on Windows/Linux, `Cmd+L` on macOS)
-  2. Type `/compact` (no trailing space) via `KEYEVENTF_UNICODE` so CJK IMEs never
-     garble it, user clipboard is never touched, and Antigravity's `/` slash-command
-     autocomplete menu opens with `/compact` highlighted
-  3. Press `Enter` (accepts `/compact` slash-command pill) -> pause -> press `Enter`
-     (submits native `/compact` compaction; harmless no-op if already submitted).
+In Antigravity IDE (`extensions/agy/package.json`), `Ctrl+L` (`Cmd+L` on macOS) is
+bound to `antigravity.toggleChatFocus` which **CLOSES/COLLAPSES** the entire Agent
+chat sidebar whenever `antigravity.chatFocused` is already true!
+
+To avoid EVER toggling or collapsing the chat panel, this module uses **Windows UI
+Automation (`UIAutomationClient`)** to:
+  1. Verify Antigravity is the active foreground window (and optionally user idle)
+  2. Locate the visible `Message input` composer element inside the Agent panel
+     (aborting cleanly if the sidebar is collapsed/hidden, so sidebar state never changes!)
+  3. Verify the composer has no unsent user draft (`ValuePattern`)
+  4. Focus `Message input` directly via `AutomationElement.SetFocus()` (**ZERO `Ctrl+L`!**)
+  5. Type `/compact` via `KEYEVENTF_UNICODE` -> `Enter` -> `Enter` to trigger native
+     `CHECKPOINT` compaction while leaving the chat sidebar untouched.
 
 Zero external dependencies (Python 3.12 stdlib `ctypes` / `subprocess` only).
 """
 
 from __future__ import annotations
 
+import base64
 import os
 import subprocess
 import sys
@@ -89,6 +94,12 @@ if sys.platform == "win32":
             ("u", _INPUT_UNION),
         ]
 
+    class _LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.UINT),
+            ("dwTime", wintypes.DWORD),
+        ]
+
     _INPUT_KEYBOARD = 1
     _KEYEVENTF_KEYUP = 0x0002
     _KEYEVENTF_UNICODE = 0x0004
@@ -118,6 +129,10 @@ if sys.platform == "win32":
     _user32.GetAsyncKeyState.restype = ctypes.c_short
     _user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
     _user32.SendInput.restype = wintypes.UINT
+    _user32.GetLastInputInfo.argtypes = [ctypes.POINTER(_LASTINPUTINFO)]
+    _user32.GetLastInputInfo.restype = wintypes.BOOL
+    _kernel32.GetTickCount.argtypes = []
+    _kernel32.GetTickCount.restype = wintypes.DWORD
 
     _user32.OpenClipboard.argtypes = [wintypes.HWND]
     _user32.OpenClipboard.restype = wintypes.BOOL
@@ -154,10 +169,19 @@ if sys.platform == "win32":
     _kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
     _kernel32.GlobalFree.restype = ctypes.c_void_p
 
-    def _win32_foreground_info() -> tuple[str, str]:
+    def _win32_last_input_idle_sec() -> float:
+        lii = _LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if not _user32.GetLastInputInfo(ctypes.byref(lii)):
+            return 0.0
+        now_tick = int(_kernel32.GetTickCount())
+        elapsed_ms = (now_tick - int(lii.dwTime)) & 0xFFFFFFFF
+        return elapsed_ms / 1000.0
+
+    def _win32_foreground_hwnd_info() -> tuple[int, str, str]:
         hwnd = _user32.GetForegroundWindow()
         if not hwnd:
-            return "", ""
+            return 0, "", ""
         tlen = _user32.GetWindowTextLengthW(hwnd)
         title = ""
         if tlen > 0:
@@ -178,7 +202,89 @@ if sys.platform == "win32":
                         exe_path = ebuf.value
                 finally:
                     _kernel32.CloseHandle(hproc)
+        return int(hwnd), exe_path, title
+
+    def _win32_foreground_info() -> tuple[str, str]:
+        _, exe_path, title = _win32_foreground_hwnd_info()
         return exe_path, title
+
+    def _win32_uia_focus_composer(hwnd: int) -> dict[str, Any]:
+        """Locate and directly focus Antigravity's `Message input` via Windows UIA without EVER sending Ctrl+L.
+
+        Checks:
+          1. `Message input` exists and is visible (`!IsOffscreen`, `IsEnabled`, `Width>=40`, `Height>=15`)
+             — if collapsed/hidden, aborts so the sidebar state is NEVER altered.
+          2. `ValuePattern.Current.Value` is empty — never overwrites an unsent user draft.
+          3. If not already focused (`!HasKeyboardFocus`), calls `AutomationElement.SetFocus()` directly
+             and verifies `HasKeyboardFocus` becomes `True` (zero `Ctrl+L` toggle risk).
+        """
+        if not hwnd:
+            return {"ok": False, "reason": "无效的前台窗口句柄"}
+        ps_script = (
+            "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes\n"
+            f"$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{int(hwnd)})\n"
+            "if (-not $root) { Write-Output 'ERR|NO_ROOT'; exit 0 }\n"
+            "$cName = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, 'Message input')\n"
+            "$cCombo = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)\n"
+            "$cond = [System.Windows.Automation.AndCondition]::new(@($cName, $cCombo))\n"
+            "$el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)\n"
+            "if (-not $el) {\n"
+            "  $cAgent = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, 'Agent')\n"
+            "  $agentDoc = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cAgent)\n"
+            "  if ($agentDoc) {\n"
+            "    $cboxes = $agentDoc.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cCombo)\n"
+            "    for ($i = $cboxes.Count - 1; $i -ge 0; $i--) {\n"
+            "      $cand = $cboxes[$i]\n"
+            "      $cc = $cand.Current\n"
+            "      if (-not $cc.IsOffscreen -and $cc.IsEnabled -and $cc.IsKeyboardFocusable -and $cc.BoundingRectangle.Width -ge 100) { $el = $cand; break }\n"
+            "    }\n"
+            "  }\n"
+            "}\n"
+            "if (-not $el) { Write-Output 'ERR|NO_COMPOSER'; exit 0 }\n"
+            "$cur = $el.Current\n"
+            "$rect = $cur.BoundingRectangle\n"
+            "if ($cur.IsOffscreen -or (-not $cur.IsEnabled) -or $rect.Width -lt 40 -or $rect.Height -lt 15) {\n"
+            "  Write-Output 'ERR|HIDDEN'; exit 0\n"
+            "}\n"
+            "$vp = $null\n"
+            "if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {\n"
+            "  $val = [string]$vp.Current.Value\n"
+            "  if ($val.Trim().Length -gt 0) { Write-Output 'ERR|DRAFT_PRESENT'; exit 0 }\n"
+            "}\n"
+            "if ($cur.HasKeyboardFocus) { Write-Output 'OK|ALREADY_FOCUSED'; exit 0 }\n"
+            "$el.SetFocus()\n"
+            "Start-Sleep -Milliseconds 70\n"
+            "if ($el.Current.HasKeyboardFocus) { Write-Output 'OK|UIA_SET_FOCUS'; exit 0 }\n"
+            "$foc = [System.Windows.Automation.AutomationElement]::FocusedElement\n"
+            "if ($foc -and $foc.Current.Name -eq 'Message input') { Write-Output 'OK|UIA_SET_FOCUS'; exit 0 }\n"
+            "Write-Output 'ERR|FOCUS_FAILED'\n"
+        )
+        enc = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+        try:
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                check=False,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except Exception as exc:
+            return {"ok": False, "reason": f"UIA 检测失败: {str(exc)[:100]}"}
+        out_lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+        status_line = out_lines[-1] if out_lines else ""
+        if status_line == "OK|ALREADY_FOCUSED":
+            return {"ok": True, "focus_method": "uia_already_focused"}
+        if status_line == "OK|UIA_SET_FOCUS":
+            return {"ok": True, "focus_method": "uia_set_focus"}
+        reason_map = {
+            "ERR|NO_COMPOSER": "对话栏未展开或未找到输入框，保持对话栏原状（未使用 Ctrl+L）",
+            "ERR|HIDDEN": "对话输入框当前隐藏或不可用，保持对话栏原状（未使用 Ctrl+L）",
+            "ERR|DRAFT_PRESENT": "对话输入框已有未发送草稿，已跳过自动 /compact",
+            "ERR|FOCUS_FAILED": "UIA 未能直接聚焦输入框，为防收起对话栏已跳过（未使用 Ctrl+L）",
+            "ERR|NO_ROOT": "未能读取 Antigravity 窗口 UIA 树",
+        }
+        return {"ok": False, "reason": reason_map.get(status_line, f"UIA 校验未通过 ({status_line or 'empty'})")}
 
     def _win32_wait_keys_released(timeout_sec: float = 0.35) -> None:
         deadline = time.monotonic() + timeout_sec
@@ -297,35 +403,68 @@ if sys.platform == "win32":
         finally:
             _user32.CloseClipboard()
 
-    def _dispatch_windows(command_text: str) -> dict[str, Any]:
-        exe_path, title = _win32_foreground_info()
+    def _dispatch_windows(
+        command_text: str,
+        *,
+        allow_hotkey_fallback: bool = False,
+        require_idle_input_sec: float = 0.0,
+    ) -> dict[str, Any]:
+        hwnd, exe_path, title = _win32_foreground_hwnd_info()
         if not is_antigravity_window(exe_path, title):
             return {
                 "dispatched": False,
-                "method": "win32_composer",
+                "method": "win32_composer_uia",
                 "reason": "前台窗口不是 Antigravity，已取消自动键入以防误触",
             }
 
-        time.sleep(0.055)
+        if require_idle_input_sec > 0 and _win32_last_input_idle_sec() < float(require_idle_input_sec):
+            return {
+                "dispatched": False,
+                "method": "win32_composer_uia",
+                "reason": "用户正在键鼠操作，跳过本次自动 /compact",
+            }
+
+        time.sleep(0.04)
         _win32_wait_keys_released(timeout_sec=0.35)
 
-        # Re-verify foreground right before sending keys
-        exe2, title2 = _win32_foreground_info()
+        # Re-verify foreground right before focusing/sending keys
+        hwnd2, exe2, title2 = _win32_foreground_hwnd_info()
         if not is_antigravity_window(exe2, title2):
             return {
                 "dispatched": False,
-                "method": "win32_composer",
+                "method": "win32_composer_uia",
                 "reason": "焦点已离开 Antigravity 窗口",
             }
 
-        # Step 1: Focus Antigravity message box (`Ctrl + L`)
-        if not _win32_send_combo(_VK_CONTROL, _VK_L):
+        # Focus Message input strictly via UIA (ZERO Ctrl+L so the chat panel NEVER toggles/collapses!)
+        uia_res = _win32_uia_focus_composer(hwnd2)
+        if not uia_res.get("ok"):
+            if not allow_hotkey_fallback:
+                return {
+                    "dispatched": False,
+                    "method": "win32_composer_uia",
+                    "reason": str(uia_res.get("reason") or "未能安全聚焦输入框"),
+                }
+            if not _win32_send_combo(_VK_CONTROL, _VK_L):
+                return {
+                    "dispatched": False,
+                    "method": "win32_composer",
+                    "reason": "发送 Ctrl+L 失败",
+                }
+            time.sleep(0.16)
+            focus_method = "win32_hotkey_fallback"
+        else:
+            focus_method = str(uia_res.get("focus_method") or "uia_set_focus")
+            time.sleep(0.08)
+
+        # Re-verify foreground right before typing
+        _, exe3, title3 = _win32_foreground_hwnd_info()
+        if not is_antigravity_window(exe3, title3):
             return {
                 "dispatched": False,
-                "method": "win32_composer",
-                "reason": "发送 Ctrl+L 失败",
+                "method": focus_method,
+                "reason": "键入前焦点已离开 Antigravity 窗口",
             }
-        time.sleep(0.16)
 
         # Step 2: Type `/compact` char-by-char via `KEYEVENTF_UNICODE` (immune to CJK IME,
         # never touches clipboard, and triggers Antigravity's `/` slash-command popup menu!)
@@ -333,7 +472,7 @@ if sys.platform == "win32":
         if not ok_insert:
             return {
                 "dispatched": False,
-                "method": "win32_composer_slash",
+                "method": focus_method,
                 "reason": "键入 /compact 指令失败",
             }
 
@@ -343,24 +482,30 @@ if sys.platform == "win32":
         if not _win32_send_key(_VK_RETURN):
             return {
                 "dispatched": False,
-                "method": "win32_composer_slash",
+                "method": focus_method,
                 "reason": "确认 /compact 斜杠命令失败",
             }
         time.sleep(0.24)
         if not _win32_send_key(_VK_RETURN):
             return {
                 "dispatched": False,
-                "method": "win32_composer_slash",
+                "method": focus_method,
                 "reason": "提交 /compact 指令失败",
             }
         return {
             "dispatched": True,
-            "method": "win32_composer_slash",
+            "method": focus_method,
             "command": command_text,
         }
 
 
-def _dispatch_macos(command_text: str) -> dict[str, Any]:
+def _dispatch_macos(command_text: str, *, allow_hotkey_fallback: bool = False) -> dict[str, Any]:
+    if not allow_hotkey_fallback:
+        return {
+            "dispatched": False,
+            "method": "macos_safe_skip",
+            "reason": "macOS 为防止 Cmd+L 收起已聚焦的对话栏，请使用面板按钮或手动 /compact",
+        }
     script = (
         'tell application "System Events"\n'
         '  set frontApp to name of first application process whose frontmost is true\n'
@@ -395,13 +540,16 @@ def _dispatch_macos(command_text: str) -> dict[str, Any]:
         return {"dispatched": False, "method": "macos_osascript", "reason": str(exc)[:120]}
 
 
-def dispatch_composer_compact(command_text: str = "/compact") -> dict[str, Any]:
-    """Dispatch `/compact` into Antigravity's active chat composer via its slash-command menu.
+def dispatch_composer_compact(
+    command_text: str = "/compact",
+    *,
+    allow_hotkey_fallback: bool = False,
+    require_idle_input_sec: float = 0.0,
+) -> dict[str, Any]:
+    """Dispatch `/compact` into Antigravity's active chat composer via safe UIA direct focus.
 
-    Types bare `"/compact"` (without trailing space) via `KEYEVENTF_UNICODE`, waits for the
-    slash-command autocomplete menu to highlight `/compact`, presses `Enter` once to convert
-    it into Antigravity's structured `/compact` command pill, and presses `Enter` a second
-    time to submit real `CHECKPOINT` compaction.
+    Never sends `Ctrl+L` by default (`allow_hotkey_fallback=False`), preventing Antigravity's
+    `toggleChatFocus` shortcut from closing/collapsing an already-focused chat sidebar.
     """
     if os.environ.get("BILLION_CONTEXT_NO_GUI_SEND") == "1":
         return {"dispatched": False, "method": "disabled_env", "reason": "测试/无头环境已禁用自动键入"}
@@ -410,9 +558,13 @@ def dispatch_composer_compact(command_text: str = "/compact") -> dict[str, Any]:
 
     if sys.platform == "win32":
         try:
-            return _dispatch_windows(cmd)
+            return _dispatch_windows(
+                cmd,
+                allow_hotkey_fallback=allow_hotkey_fallback,
+                require_idle_input_sec=require_idle_input_sec,
+            )
         except Exception as exc:
-            return {"dispatched": False, "method": "win32_composer_slash", "reason": str(exc)[:120]}
+            return {"dispatched": False, "method": "win32_composer_uia", "reason": str(exc)[:120]}
     if sys.platform == "darwin":
-        return _dispatch_macos(cmd)
+        return _dispatch_macos(cmd, allow_hotkey_fallback=allow_hotkey_fallback)
     return {"dispatched": False, "method": "unsupported_os", "reason": f"当前系统 ({sys.platform}) 请手动粘贴发送 /compact"}

@@ -51,12 +51,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "keepalive_orchestrator_target": "planner",  # planner (follow 4n/frontier) | shortest (follow shortest TTL)
     "auto_compress": True,              # Auto real-time tool-gate compression + zero-LLM T1->T2->T3 LSM folding
     "auto_compact": True,               # Auto seal LSM + checkpoint on idle threshold breach for lossless /compact
-    "auto_compact_dispatch": False,     # Opt-in experimental Ctrl+L composer dispatch (off by default: Antigravity toggles/closes chat if already focused)
+    "auto_compact_dispatch": True,      # Safe UIA direct-focus idle /compact dispatch (never sends Ctrl+L; preserves chat sidebar state)
     "extreme_auto_compress": True,      # Extreme closed-loop mode: adaptive budget (or custom) + 18-lang skeleton guard (12KB + burst) + 2.4KB CLI cap + pre-compact seal + auto Pins
     "auto_compact_threshold_pct": 80,   # Trigger % for pre-compact seal & alert (75 | 80 | 82 | 88)
     "auto_compact_idle_sec": 10,        # Idle wait seconds before dispatching auto `/compact` (8..120; auto-tightens to 8s at >=88%)
     "auto_extract_pins": True,          # Zero-LLM auto-extraction of explicit user constraints/invariants into persistent Pins
     "target_context_budget": 0,         # 0 = model physical window, or 100000 (100K small-window mode) / 200000 / 512000
+    "collapse_auto_shrink": True,       # Auto-warn & early-seal LSM checkpoint when mid-turn KV collapse / error storm strikes
 }
 
 READ_PRESET_LIMITS: dict[str, dict[str, int]] = {
@@ -304,6 +305,47 @@ def _parse_iso_epoch(raw: str | None) -> float | None:
         return None
 
 
+def detect_host_daemon_versions(app_data_dir: Path | None = None) -> dict[str, Any]:
+    """Read local Antigravity `daemon/hub_*.json` metadata to detect desktop `lsVersion`."""
+    try:
+        from core.acp_store import default_app_data_dir
+
+        base_dir = Path(app_data_dir) if app_data_dir else default_app_data_dir()
+    except Exception:
+        base_dir = Path.home() / ".gemini" / "antigravity"
+    daemon_dir = base_dir / "daemon"
+    versions: list[str] = []
+    hubs: list[dict[str, Any]] = []
+    if daemon_dir.is_dir():
+        for hub_file in sorted(daemon_dir.glob("hub_*.json"))[:16]:
+            try:
+                data = json.loads(hub_file.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            ver = str(data.get("lsVersion") or data.get("version") or "").strip()
+            if ver:
+                versions.append(ver)
+            hubs.append(
+                {
+                    "file": hub_file.name,
+                    "ls_version": ver or None,
+                    "pid": data.get("pid"),
+                    "http_port": data.get("httpPort"),
+                    "subclient_type": data.get("subclientType"),
+                }
+            )
+    uniq_versions = sorted(set(versions))
+    return {
+        "daemon_dir": str(daemon_dir).replace("\\", "/"),
+        "hub_count": len(hubs),
+        "ls_versions": uniq_versions,
+        "primary_ls_version": uniq_versions[-1] if uniq_versions else None,
+        "hubs": hubs[:6],
+    }
+
+
 # ------------------------------------------------------------------
 # Compact Code & Patch Outliner (Multi-language AST/Regex)
 # ------------------------------------------------------------------
@@ -521,7 +563,18 @@ def analyze_kv_cache_and_loops(
     prev_prompt_tok = 0
     prev_model = ""
     prev_ts: float | None = None
+    prev_measured_step_idx: int | None = None
     saw_compact = False
+    had_error_since_last = False
+    had_real_sys_msg_since_last = False
+    had_settings_change_since_last = False
+    error_events_total = 0
+    error_timestamps: list[float] = []
+    consecutive_error_streak = 0
+    max_error_streak = 0
+    recent_errors: list[dict[str, Any]] = []
+    collapse_events: list[dict[str, Any]] = []
+    wasted_uncached_tokens = 0
 
     # Loop watch: detect *active* consecutive command failures paired with repeated edits
     # in a bounded recent window (reset on CHECKPOINT, /compact, or any passing command exit 0).
@@ -548,6 +601,12 @@ def analyze_kv_cache_and_loops(
             consecutive_failures.clear()
             edit_events.clear()
             last_cmd_exit_code = None
+            prev_prompt_tok = 0
+            prev_measured_step_idx = None
+            had_error_since_last = False
+            had_real_sys_msg_since_last = False
+            had_settings_change_since_last = False
+            consecutive_error_streak = 0
             _mark_boundary_on_all_models()
             for st in per_model.values():
                 st["turns_in_epoch"] = 0
@@ -572,13 +631,36 @@ def analyze_kv_cache_and_loops(
                 loop_turn_id += 1
             if "<USER_SETTINGS_CHANGE>" in content:
                 _mark_boundary_on_all_models()
+                had_settings_change_since_last = True
 
         if stype == "SYSTEM_MESSAGE":
+            if content.strip():
+                had_real_sys_msg_since_last = True
             if any(
                 marker in content
                 for marker in ("server restart", "<acp-session", "<acp-memory-rehydration", "SessionStart")
             ):
                 _mark_boundary_on_all_models()
+
+        if stype == "ERROR_MESSAGE":
+            error_events_total += 1
+            consecutive_error_streak += 1
+            max_error_streak = max(max_error_streak, consecutive_error_streak)
+            had_error_since_last = True
+            err_ts = _parse_iso_epoch(s.get("created_at"))
+            if err_ts is not None:
+                error_timestamps.append(err_ts)
+            err_msg = str(s.get("error") or s.get("message") or content or "").strip()
+            recent_errors.append(
+                {
+                    "step_index": s.get("step_index"),
+                    "created_at": s.get("created_at"),
+                    "message": err_msg[:160],
+                }
+            )
+            if len(recent_errors) > 10:
+                recent_errors = recent_errors[-10:]
+            continue
 
         tcs = s.get("tool_calls") or []
         if isinstance(tcs, list):
@@ -636,6 +718,7 @@ def analyze_kv_cache_and_loops(
         if total_in <= 0:
             continue
 
+        consecutive_error_streak = 0
         comp_buckets["model_output"] += max(out_tok, est)
         ts = _parse_iso_epoch(s.get("created_at"))
         cur_model = str(s.get("model") or model_name or "")
@@ -688,7 +771,7 @@ def analyze_kv_cache_and_loops(
         # Bust attribution for UI diagnostics
         prev_key = normalize_model_ttl_key(prev_model) if prev_model else ""
         if prev_prompt_tok >= 8000 and hit_ratio < 0.35:
-            gap_s = (ts - prev_ts) if (ts and prev_ts) else 0
+            gap_s = (ts - prev_ts) if (ts is not None and prev_ts is not None) else 0.0
             if saw_compact:
                 cause = "slash_compact"
                 label = "/compact 压缩重置前缀"
@@ -696,9 +779,38 @@ def analyze_kv_cache_and_loops(
             elif prev_key and cur_key and prev_key != cur_key:
                 cause = "model_switch"
                 label = f"模型切换 ({prev_model} → {cur_model})"
-            elif gap_s >= 300 and hit_ratio < 0.12 and not mst["had_boundary_since_last"]:
+            elif gap_s >= 300 and hit_ratio < 0.12 and not mst["had_boundary_since_last"] and not had_real_sys_msg_since_last:
                 cause = "ttl_expired"
                 label = f"空闲超过缓存 TTL ({int(gap_s)}s)"
+            elif (
+                prev_key
+                and cur_key
+                and prev_key == cur_key
+                and not saw_compact
+                and not had_settings_change_since_last
+                and not had_real_sys_msg_since_last
+                and 0.0 <= gap_s <= 180.0
+                and (cache_tok == 0 or hit_ratio < 0.05)
+            ):
+                cause = "mid_turn_cache_collapse"
+                err_tag = "+错误重试" if had_error_since_last else ""
+                label = f"同模型中途 KV 缓存掉零 ({int(round(gap_s))}s, {hit_ratio * 100:.0f}% 命中{err_tag})"
+                wasted_tok = min(in_tok, prev_prompt_tok)
+                wasted_uncached_tokens += wasted_tok
+                collapse_events.append(
+                    {
+                        "step_index": s.get("step_index"),
+                        "prev_step_index": prev_measured_step_idx,
+                        "model": cur_model,
+                        "gap_sec": round(gap_s, 1),
+                        "uncached_tokens": in_tok,
+                        "prev_prompt_tokens": prev_prompt_tok,
+                        "wasted_tokens": wasted_tok,
+                        "had_error_before": had_error_since_last,
+                        "pure_no_sys_no_err": not had_error_since_last and not had_real_sys_msg_since_last,
+                        "created_at": s.get("created_at"),
+                    }
+                )
             else:
                 cause = "prefix_mutation"
                 label = "工具/系统前缀变动导致重预填"
@@ -723,6 +835,10 @@ def analyze_kv_cache_and_loops(
         mst["max_prompt_in_epoch"] = max(mst["max_prompt_in_epoch"], total_in)
         mst["total_cached"] += cache_tok
         mst["had_boundary_since_last"] = False
+        had_error_since_last = False
+        had_real_sys_msg_since_last = False
+        had_settings_change_since_last = False
+        prev_measured_step_idx = s.get("step_index")
         if ts is not None:
             mst["prev_ts"] = ts
             mst["last_ts"] = ts
@@ -947,6 +1063,30 @@ def analyze_kv_cache_and_loops(
         "per_model_ttls": per_model_summary,
     }
 
+    ref_err_ts = max(error_timestamps + ([prev_ts] if prev_ts is not None else [])) if (error_timestamps or prev_ts is not None) else now
+    error_events_3h = sum(1 for t_err in error_timestamps if (ref_err_ts - t_err) <= 10800.0)
+    pure_collapse_cnt = sum(1 for c in collapse_events if c.get("pure_no_sys_no_err"))
+    error_storm = bool(consecutive_error_streak >= 3 or max_error_streak >= 3 or error_events_3h >= 15)
+    wasted_usd_est = round(
+        (wasted_uncached_tokens / 1_000_000.0) * float(prof["input_price_1m"]) * float(prof["discount"]),
+        4,
+    )
+    collapse_watch = {
+        "mid_turn_collapse_count": len(collapse_events),
+        "pure_collapse_count": pure_collapse_cnt,
+        "wasted_uncached_tokens": wasted_uncached_tokens,
+        "wasted_uncached_usd_est": wasted_usd_est,
+        "error_events_total": error_events_total,
+        "error_events_3h": error_events_3h,
+        "consecutive_error_streak": consecutive_error_streak,
+        "max_error_streak": max_error_streak,
+        "error_retry_storm": error_storm,
+        "collapse_detected": bool(len(collapse_events) >= 1 or error_storm),
+        "severe_collapse_mode": bool(len(collapse_events) >= 2 or error_storm),
+        "recent_collapses": collapse_events[-5:],
+        "recent_errors": recent_errors[-5:],
+    }
+
     return {
         "profile_id": prof["id"],
         "model_ttl_key": target_model_key,
@@ -972,6 +1112,7 @@ def analyze_kv_cache_and_loops(
             "recent_command_failures": len(active_failures),
             "repeated_edit_files": hot_edit_files[:3],
         },
+        "collapse_watch": collapse_watch,
     }
 
 
@@ -1906,6 +2047,12 @@ class GuardEngine:
             stored_ttl_map=ttl_map,
             orchestrator_target=target_policy,
         )
+        try:
+            daemon_info = detect_host_daemon_versions()
+            if isinstance(kv.get("collapse_watch"), dict):
+                kv["collapse_watch"]["host_ls_version"] = daemon_info.get("primary_ls_version")
+        except Exception:
+            pass
 
         # Persist learned TTL bounds independently for EVERY model family observed in this transcript
         per_model_list = (kv.get("orchestrator") or {}).get("per_model_ttls") or []
@@ -2148,7 +2295,7 @@ class GuardEngine:
         cfg = self.get_settings()
         auto_compress_on = bool(cfg.get("auto_compress", True))
         auto_compact_on = bool(cfg.get("auto_compact", True))
-        dispatch_compact_on = bool(cfg.get("auto_compact_dispatch", False))
+        dispatch_compact_on = bool(cfg.get("auto_compact_dispatch", True))
         if not auto_compress_on and not auto_compact_on and not dispatch_compact_on:
             return {"evaluated": 0, "folded": [], "compacted": [], "dispatched_compact": []}
 
@@ -2227,10 +2374,24 @@ class GuardEngine:
                     pass
 
             # 2) Threshold-based silent pre-compact LSM & handoff checkpoint sealing (10-min anti-loop cooldown)
+            # When mid-turn KV-cache collapse or error-retry storm strikes, shrink early (>=55%) to cut uncached re-bill loss!
+            eff_thresh_pct = float(thresh_pct)
+            min_seal_tokens = 16000
+            if cfg.get("collapse_auto_shrink", True):
+                try:
+                    sess_row = self.store.resolve_session(cid)
+                    if sess_row and sess_row.get("transcript_path"):
+                        cw_steps = self.store.read_transcript_steps(sess_row.get("transcript_path"), prefer_full=False)
+                        cw_kv = analyze_kv_cache_and_loops(cw_steps, sess_row.get("model_name"), now_ts=now)
+                        if (cw_kv.get("collapse_watch") or {}).get("severe_collapse_mode"):
+                            eff_thresh_pct = min(eff_thresh_pct, 55.0)
+                            min_seal_tokens = 12000
+                except Exception:
+                    pass
             if (
                 (not auto_compact_on and not dispatch_compact_on)
-                or phys_tokens < 16000
-                or occ_pct < float(thresh_pct)
+                or phys_tokens < min_seal_tokens
+                or occ_pct < eff_thresh_pct
                 or ws_sess["age_sec"] < min(15, eff_idle_sec)
             ):
                 continue
@@ -2286,7 +2447,11 @@ class GuardEngine:
                     else:
                         from core.composer_dispatch import dispatch_composer_compact
 
-                        dres = dispatch_composer_compact("/compact")
+                        dres = dispatch_composer_compact(
+                            "/compact",
+                            allow_hotkey_fallback=False,
+                            require_idle_input_sec=3.0,
+                        )
                     if isinstance(dres, dict) and dres.get("dispatched"):
                         dispatch_state[cid] = now
                         # Keep only the 20 most recent entries to bound state size
@@ -2477,7 +2642,7 @@ class GuardEngine:
     def get_auto_compact_countdown(self, conversation_id: str | None, now_ts: float | None = None) -> dict[str, Any]:
         """Compute live auto-compact eligibility & countdown seconds for Studio UI & HUD widget."""
         cfg = self.get_settings()
-        enabled = bool(cfg.get("auto_compact_dispatch", False))
+        enabled = bool(cfg.get("auto_compact_dispatch", True))
         thresh_pct = max(55, min(95, int(cfg.get("auto_compact_threshold_pct") or 80)))
         cfg_idle_sec = max(8, min(120, int(cfg.get("auto_compact_idle_sec") or 10)))
         if not enabled or not conversation_id:
@@ -2618,22 +2783,50 @@ class GuardEngine:
             "detail": str(row["detail"] or "") if row else "",
         }
 
-    def audit_prefix_and_skills(self, workspace_dir: str | None = None) -> dict[str, Any]:
-        """Audit Turn-0 MCP tools budget, canonical SHA-256 fingerprint, & installed Skills frontmatter tax."""
-        from core.acp_store import estimate_tokens
+    def audit_prefix_and_skills(
+        self,
+        workspace_dir: str | None = None,
+        conversation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Audit Turn-0 MCP tools budget, external MCP configs, rules, skills frontmatter tax,
+        and actual cold Turn-0 baseline from local transcripts."""
+        from core.acp_store import default_app_data_dir, estimate_tokens
+        from core.agy_compat import sanitize_schema_to_minimal_subset
         from server.mcp_server import TOOLS_SPEC
 
         canonical_json = json.dumps(TOOLS_SPEC, sort_keys=True, ensure_ascii=False)
         tools_sha = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()[:16]
         mcp_tokens = estimate_tokens(canonical_json)
+        min_spec = [
+            {**t, "inputSchema": sanitize_schema_to_minimal_subset(t.get("inputSchema") or {})}
+            for t in TOOLS_SPEC
+        ]
+        mcp_minimal_tokens = estimate_tokens(json.dumps(min_spec, sort_keys=True, ensure_ascii=False))
+
+        home = Path.home()
+        app_data = default_app_data_dir()
+        plugins_dir = home / ".gemini" / "config" / "plugins"
+
+        disabled_plugins: set[str] = set()
+        plugins_meta = home / ".gemini" / "config" / "plugins.json"
+        if plugins_meta.is_file():
+            try:
+                pm = json.loads(plugins_meta.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(pm, dict):
+                    for pname, pinfo in pm.items():
+                        if isinstance(pinfo, dict) and pinfo.get("enabled") is False:
+                            disabled_plugins.add(str(pname))
+            except Exception:
+                pass
 
         skill_roots: list[Path] = [
-            Path.home() / ".gemini" / "config" / "skills",
+            home / ".gemini" / "config" / "skills",
+            home / ".agents" / "skills",
+            app_data / "builtin" / "skills",
         ]
-        plugins_dir = Path.home() / ".gemini" / "config" / "plugins"
         if plugins_dir.exists():
             for pdir in plugins_dir.iterdir():
-                if pdir.is_dir() and (pdir / "skills").exists():
+                if pdir.is_dir() and pdir.name not in disabled_plugins and (pdir / "skills").exists():
                     skill_roots.append(pdir / "skills")
         if workspace_dir:
             for cand in (".agents/skills", ".agent/skills"):
@@ -2670,17 +2863,217 @@ class GuardEngine:
                         "path": str(sk_file).replace("\\", "/"),
                     }
                 )
-
         skills_report.sort(key=lambda s: -s["frontmatter_tokens"])
+
+        # Always-on rules audit (~/.gemini/config/rules, enabled plugins' rules, workspace rules)
+        rule_files: list[Path] = []
+        global_rules_dir = home / ".gemini" / "config" / "rules"
+        if global_rules_dir.is_dir():
+            rule_files.extend(sorted(global_rules_dir.glob("*.md")))
+        if plugins_dir.exists():
+            for pdir in sorted(plugins_dir.iterdir()):
+                if pdir.is_dir() and pdir.name not in disabled_plugins and (pdir / "rules").is_dir():
+                    rule_files.extend(sorted((pdir / "rules").glob("*.md")))
+        if workspace_dir:
+            for cand in (".agents/rules", ".agent/rules"):
+                rp = Path(workspace_dir) / cand
+                if rp.is_dir():
+                    rule_files.extend(sorted(rp.glob("*.md")))
+
+        rules_report: list[dict[str, Any]] = []
+        seen_rules: set[str] = set()
+        total_rules_tok = 0
+        for rf in rule_files:
+            res_r = str(rf.resolve())
+            if res_r in seen_rules:
+                continue
+            seen_rules.add(res_r)
+            try:
+                rtxt = rf.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            rtok = estimate_tokens(rtxt)
+            total_rules_tok += rtok
+            rules_report.append(
+                {
+                    "name": f"{rf.parent.parent.name}/{rf.name}",
+                    "tokens": rtok,
+                    "bytes": len(rtxt.encode("utf-8")),
+                    "path": str(rf).replace("\\", "/"),
+                }
+            )
+        rules_report.sort(key=lambda r: -r["tokens"])
+
+        # External MCP configs audit
+        ext_mcps: list[dict[str, Any]] = []
+        mcp_candidates: list[tuple[str, Path]] = [("user_global", app_data / "mcp_config.json")]
+        if plugins_dir.exists():
+            for pdir in sorted(plugins_dir.iterdir()):
+                if pdir.is_dir() and pdir.name not in disabled_plugins and pdir.name != "billion-context":
+                    mc = pdir / "mcp_config.json"
+                    if mc.is_file():
+                        mcp_candidates.append((pdir.name, mc))
+        for src_name, mc_path in mcp_candidates:
+            if not mc_path.is_file():
+                continue
+            try:
+                mc_obj = json.loads(mc_path.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                continue
+            srvs = mc_obj.get("mcpServers") if isinstance(mc_obj, dict) else None
+            if isinstance(srvs, dict):
+                for sname, sdef in srvs.items():
+                    if isinstance(sdef, dict) and sdef.get("disabled"):
+                        continue
+                    ext_mcps.append({"source": src_name, "server": str(sname)})
+
+        # Actual measured cold Turn-0 baseline from active/latest transcript
+        measured_turn0_tokens = 0
+        measured_turn0_model = None
+        sess = self.store.resolve_session(conversation_id)
+        if sess and sess.get("transcript_path"):
+            steps = self.store.read_transcript_steps(sess.get("transcript_path"), prefer_full=False)
+            for st in steps:
+                in_t = int(st.get("input_tokens") or 0)
+                cr_t = int(st.get("cache_read_tokens") or 0)
+                if st.get("type") == "PLANNER_RESPONSE" and in_t > 0 and cr_t == 0:
+                    measured_turn0_tokens = in_t
+                    measured_turn0_model = str(st.get("model") or "") or None
+                    break
+
+        known_overhead = mcp_tokens + total_frontmatter_tok + total_rules_tok
+        est_host_builtin = max(0, measured_turn0_tokens - known_overhead) if measured_turn0_tokens > 0 else 0
+
+        bloat_warnings: list[str] = []
+        if measured_turn0_tokens >= 35000:
+            bloat_warnings.append(
+                f"Turn-0 实测冷输入达 {measured_turn0_tokens:,} tok（其中客户端内置/外部 MCP 约占 {est_host_builtin:,} tok），"
+                "建议停用闲置 MCP 插件或精简全局 Rules/Skills。"
+            )
+        if total_rules_tok >= 6000:
+            bloat_warnings.append(f"常驻 Rules 合计 {total_rules_tok:,} tok（{len(rules_report)} 个文件），建议清理冗余规则。")
+        if total_frontmatter_tok >= 2500:
+            bloat_warnings.append(f"Skills 列表头开销 {total_frontmatter_tok:,} tok（{len(skills_report)} 个），可精简 >120 tok 描述。")
+        if len(ext_mcps) >= 3:
+            bloat_warnings.append(f"同时启用了 {len(ext_mcps)} 个外部 MCP Server，会叠加 Turn-0 工具定义膨胀。")
+
         return {
             "mcp_server": "billion-context_acp",
             "tool_count": len(TOOLS_SPEC),
             "mcp_turn0_tokens": mcp_tokens,
+            "mcp_minimal_tokens": mcp_minimal_tokens,
             "mcp_sha256": tools_sha,
             "skills_scanned": len(skills_report),
             "skills_frontmatter_tokens": total_frontmatter_tok,
-            "total_turn0_overhead_tokens": mcp_tokens + total_frontmatter_tok,
+            "rules_scanned": len(rules_report),
+            "rules_tokens": total_rules_tok,
+            "external_mcp_count": len(ext_mcps),
+            "external_mcp_servers": ext_mcps[:20],
+            "measured_turn0_tokens": measured_turn0_tokens,
+            "measured_turn0_model": measured_turn0_model,
+            "estimated_host_builtin_tokens": est_host_builtin,
+            "total_turn0_overhead_tokens": known_overhead,
+            "bloat_warnings": bloat_warnings,
+            "rules": rules_report[:15],
             "skills": skills_report[:20],
+        }
+
+    def build_kv_quota_audit(
+        self,
+        conversation_id: str | None = None,
+        limit: int = 12,
+    ) -> dict[str, Any]:
+        """Generate a forensic KV-Cache Collapse, ERROR_MESSAGE Retry, & Turn-0 Bloat audit."""
+        from core.agy_benchmark import collect_local_transcripts
+
+        daemon_info = detect_host_daemon_versions()
+        sess = self.store.resolve_session(conversation_id)
+        ws_dir = sess.get("cwd") if sess else None
+        prefix_audit = self.audit_prefix_and_skills(workspace_dir=ws_dir, conversation_id=conversation_id)
+
+        tx_paths, skipped = collect_local_transcripts(store=self.store, limit=max(1, min(30, int(limit))))
+        if sess and sess.get("transcript_path"):
+            active_p = Path(sess["transcript_path"])
+            if active_p.is_file() and all(str(p.resolve()) != str(active_p.resolve()) for p in tx_paths):
+                tx_paths.insert(0, active_p)
+
+        total_collapses = 0
+        total_pure_collapses = 0
+        total_errors = 0
+        total_wasted_tokens = 0
+        total_wasted_usd = 0.0
+        affected_sessions: list[dict[str, Any]] = []
+        sample_collapses: list[dict[str, Any]] = []
+
+        seen_cids: set[str] = set()
+        for tp in tx_paths:
+            cid_name = tp.parent.parent.parent.name
+            if cid_name in seen_cids:
+                continue
+            seen_cids.add(cid_name)
+            steps = self.store.read_transcript_steps(str(tp), prefer_full=False)
+            if not steps:
+                continue
+            model_guess = None
+            for st in steps:
+                if st.get("model"):
+                    model_guess = str(st["model"])
+            kv = analyze_kv_cache_and_loops(steps, model_guess)
+            cw = kv.get("collapse_watch") or {}
+            c_cnt = int(cw.get("mid_turn_collapse_count") or 0)
+            p_cnt = int(cw.get("pure_collapse_count") or 0)
+            e_cnt = int(cw.get("error_events_total") or 0)
+            w_tok = int(cw.get("wasted_uncached_tokens") or 0)
+            w_usd = float(cw.get("wasted_uncached_usd_est") or 0.0)
+
+            total_collapses += c_cnt
+            total_pure_collapses += p_cnt
+            total_errors += e_cnt
+            total_wasted_tokens += w_tok
+            total_wasted_usd += w_usd
+
+            cid_name = tp.parent.parent.parent.name
+            if c_cnt > 0 or e_cnt > 0:
+                affected_sessions.append(
+                    {
+                        "conversation_id": cid_name,
+                        "model": model_guess or "auto",
+                        "mid_turn_collapses": c_cnt,
+                        "pure_collapses": p_cnt,
+                        "error_events": e_cnt,
+                        "max_error_streak": int(cw.get("max_error_streak") or 0),
+                        "wasted_uncached_tokens": w_tok,
+                        "wasted_uncached_usd_est": round(w_usd, 4),
+                    }
+                )
+                for ev in cw.get("recent_collapses") or []:
+                    if len(sample_collapses) < 15:
+                        sample_collapses.append({"conversation_id": cid_name[:12], **ev})
+
+        recommendations: list[str] = []
+        if total_collapses > 0 or total_errors >= 5:
+            recommendations.append(
+                "检测到同模型中途 KV 缓存掉零/错误重试消耗：开启 `collapse_auto_shrink` 并设置 `target_context_budget=100000`（尽早 `/compact` 将单次重计费面压缩 3–5 倍）。"
+            )
+        recommendations.extend(prefix_audit.get("bloat_warnings") or [])
+        if daemon_info.get("primary_ls_version"):
+            recommendations.append(
+                f"本机 Antigravity 客户端版本：`{daemon_info['primary_ls_version']}`（可在 Google AI 论坛附带以下 Trace 步号反馈服务端 KV 掉零问题）。"
+            )
+
+        return {
+            "host_daemon": daemon_info,
+            "sessions_scanned": len(seen_cids),
+            "skipped_count": len(skipped),
+            "total_mid_turn_collapses": total_collapses,
+            "total_pure_collapses": total_pure_collapses,
+            "total_error_events": total_errors,
+            "total_wasted_uncached_tokens": total_wasted_tokens,
+            "total_wasted_uncached_usd_est": round(total_wasted_usd, 4),
+            "affected_sessions": affected_sessions,
+            "sample_collapses": sample_collapses,
+            "turn0_prefix_audit": prefix_audit,
+            "recommendations": recommendations,
         }
 
     def build_rescue_brief(self, conversation_id: str | None = None) -> dict[str, Any]:

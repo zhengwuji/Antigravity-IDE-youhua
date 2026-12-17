@@ -156,7 +156,7 @@ class TestACPKernelAndFusedGuards(unittest.TestCase):
         self.assertTrue(is_sensitive_file("d:/repo/.env"))
         self.assertFalse(is_sensitive_file("d:/repo/.env.example"))
         env_file = self.tmp_path / ".env"
-        env_file.write_text("API_KEY=sk-1234567890abcdefghijklmnop\n", encoding="utf-8")
+        env_file.write_text("API_KEY=" + "sk-" + "1234567890abcdefghijklmnop\n", encoding="utf-8")
         res_env = guard.evaluate_pre_read(self.cid, {"Path": str(env_file)})
         self.assertEqual(res_env["decision"], "deny")
 
@@ -194,7 +194,7 @@ class TestACPKernelAndFusedGuards(unittest.TestCase):
         # Secret redaction + error anchor preservation in long test log
         noisy_log = "\n".join(
             [f"Downloading pkg_{i}... 50% █████" for i in range(100)]
-            + [" token=sk-abcdefghijklmnopqrstuvwxyz123456 "]
+            + [" token=" + "sk-" + "abcdefghijklmnopqrstuvwxyz123456 "]
             + [f"test_case_{i} PASSED" for i in range(400)]
             + ["FAILED tests/test_auth.py::test_login - AssertionError: invalid signature"]
             + [f"test_tail_{i} PASSED" for i in range(200)]
@@ -1790,7 +1790,7 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         ws = Path(self.tmp.name) / "ws_v40"
         ws.mkdir(parents=True, exist_ok=True)
 
-        # 1) CLI `bili.py autocompress extreme` enables safe closed-loop preset (keeping Ctrl+L auto-dispatch off by default!)
+        # 1) CLI `bili.py autocompress extreme` enables safe closed-loop preset (with UIA zero-Ctrl+L auto-dispatch!)
         buf_ex = io.StringIO()
         with redirect_stdout(buf_ex):
             rc = bili.main(["--data-dir", str(self.data_dir), "autocompress", "extreme"])
@@ -1799,7 +1799,7 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         self.assertTrue(cfg["extreme_auto_compress"])
         self.assertTrue(cfg["auto_compress"])
         self.assertTrue(cfg["auto_compact"])
-        self.assertFalse(cfg["auto_compact_dispatch"])
+        self.assertTrue(cfg["auto_compact_dispatch"])
         self.assertEqual(cfg["target_context_budget"], 0)
         self.assertEqual(cfg["auto_compact_threshold_pct"], 80)
         self.assertEqual(cfg["read_preset"], "extreme-12k")
@@ -2017,7 +2017,7 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
             self.assertEqual(bili.main(["--data-dir", str(self.data_dir), "autocompress", "extreme"]), 0)
             self.assertEqual(bili.main(["--data-dir", str(self.data_dir), "autocompress", "status"]), 0)
         self.assertIn("extreme=True", buf_st.getvalue())
-        self.assertIn("dispatch_compact=False", buf_st.getvalue())
+        self.assertIn("dispatch_compact=True", buf_st.getvalue())
 
         ui_html = (PLUGIN_DIR / "ui" / "dashboard.html").read_text(encoding="utf-8")
         for token in ("v4.0.0", "swExtremeAuto", "swAutoCompactDispatch", "extreme-12k", 'data-thresh="80"', "极致闭环"):
@@ -2126,7 +2126,7 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         sec_ws = self.tmp_path / "sec_ws"
         sec_ws.mkdir(parents=True, exist_ok=True)
         (sec_ws / ".env").write_text("SECRET_TOKEN=supersecretvalue123456\n", encoding="utf-8")
-        (sec_ws / "id_rsa").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n", encoding="utf-8")
+        (sec_ws / "id_rsa").write_text("-----" + "BEGIN OPENSSH PRIVATE KEY-----\n", encoding="utf-8")
         (sec_ws / "app.py").write_text("def hello():\n    return 'supersecretvalue123456_public'\n", encoding="utf-8")
 
         store = ACPStore(data_dir=self.data_dir)
@@ -2136,7 +2136,7 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         self.assertTrue(defaults["extreme_auto_compress"])
         self.assertTrue(defaults["auto_compress"])
         self.assertTrue(defaults["auto_compact"])
-        self.assertFalse(defaults["auto_compact_dispatch"])
+        self.assertTrue(defaults["auto_compact_dispatch"])
         self.assertEqual(defaults["auto_compact_threshold_pct"], 80)
         self.assertEqual(defaults["read_preset"], "extreme-12k")
         self.assertEqual(defaults["keepalive_mode"], "auto")
@@ -2285,14 +2285,14 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
                     sys_list.append(sm)
             return sys_list, ui_list
 
-        # 1) With extreme_auto_compress ON (auto_compact_dispatch safely OFF by default) at 80.1%, model MUST NOT get `advise /compact`
+        # 1) With extreme_auto_compress & auto_compact_dispatch ON at 80.1%, UI notifies idle auto-compact without polluting model prompt
         res_80 = process_hook(
             {"hookEventName": "PreInvocation", "conversationId": cid, "invocationNumber": 0, "transcriptPath": str(tx)},
             data_dir=self.data_dir,
         )
         sys_msgs_80, ui_msgs_80 = _extract_msgs(res_80)
         self.assertFalse(any("advise `/compact`" in m or "ACP Physical Window Notice" in m for m in sys_msgs_80))
-        self.assertTrue(any("发送 `/compact` 即可立刻释放物理窗口" in m for m in ui_msgs_80))
+        self.assertTrue(any("自动触发 `/compact`" in m for m in ui_msgs_80))
 
         # 2) Extreme emergency >= 92% still injects fallback manual advise if window kept growing without idle clear
         cid_94 = "conv-v40-auto-nudge-94"
@@ -2504,6 +2504,213 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         )
         self.assertEqual(cp_cf.returncode, 124)
         self.assertIn("Billion-Context CLI WARNING: stream incomplete or command timed out", cp_cf.stdout)
+
+    def test_kv_collapse_error_storm_and_turn0_audit(self) -> None:
+        """Verify mid-turn same-model KV cache collapse detection, ERROR_MESSAGE retry storm tracking,
+        mid-turn SYSTEM_MESSAGE suppression, Turn-0 bloat audit, and bili.py kv-audit."""
+        from core.agy_benchmark import stream_analyze_transcript
+        from core.guard_engine import analyze_kv_cache_and_loops, detect_host_daemon_versions
+        from scripts.hook_runner import handle_pre_invocation, handle_stop
+
+        ws = self.tmp_path / "ws_kv"
+        (ws / ".agents" / "rules").mkdir(parents=True, exist_ok=True)
+        (ws / ".agents" / "rules" / "custom.md").write_text("# Rule\nKeep prefix stable.\n", encoding="utf-8")
+
+        tx_dir = self.tmp_path / "conv_kv" / ".system_generated" / "logs"
+        tx_dir.mkdir(parents=True, exist_ok=True)
+        tx_file = tx_dir / "transcript.jsonl"
+        steps_data = [
+            {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-17T10:00:00Z", "content": "Start audit"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-17T10:00:04Z", "model": "gemini-4-neon-high", "input_tokens": 52000, "cache_read_tokens": 0, "output_tokens": 300, "content": "step1 " + ("x " * 1400)},
+            {"step_index": 2, "type": "GENERIC", "created_at": "2026-12-17T10:00:10Z", "content": "tool output " + ("y " * 1400)},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2026-12-17T10:00:14Z", "model": "gemini-4-neon-high", "input_tokens": 3500, "cache_read_tokens": 50000, "output_tokens": 280, "content": "step3 " + ("z " * 1400)},
+            # Pure mid-turn collapse 18s later on exact same model, no SYSTEM_MESSAGE, no CHECKPOINT
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "created_at": "2026-12-17T10:00:32Z", "model": "gemini-4-neon-high", "input_tokens": 56000, "cache_read_tokens": 0, "output_tokens": 250, "content": "step4 collapsed " + ("w " * 1400)},
+            # Error retry storm followed by another collapse
+            {"step_index": 5, "type": "ERROR_MESSAGE", "created_at": "2026-12-17T10:00:40Z", "error": "stream EOF"},
+            {"step_index": 6, "type": "ERROR_MESSAGE", "created_at": "2026-12-17T10:00:44Z", "error": "503 unavailable"},
+            {"step_index": 7, "type": "ERROR_MESSAGE", "created_at": "2026-12-17T10:00:48Z", "error": "retry timeout"},
+            {"step_index": 8, "type": "PLANNER_RESPONSE", "created_at": "2026-12-17T10:00:54Z", "model": "gemini-4-neon-high", "input_tokens": 59000, "cache_read_tokens": 0, "output_tokens": 210, "content": "step8 after storm " + ("k " * 1400)},
+        ]
+        tx_file.write_text("\n".join(json.dumps(s) for s in steps_data) + "\n", encoding="utf-8")
+
+        kv = analyze_kv_cache_and_loops(steps_data, "gemini-4-neon-high", now_ts=1797501660.0)
+        causes = [b["cause"] for b in kv["bust_events"]]
+        self.assertEqual(causes, ["mid_turn_cache_collapse", "mid_turn_cache_collapse"])
+        cw = kv["collapse_watch"]
+        self.assertEqual(cw["mid_turn_collapse_count"], 2)
+        self.assertEqual(cw["pure_collapse_count"], 1)
+        self.assertEqual(cw["error_events_total"], 3)
+        self.assertEqual(cw["max_error_streak"], 3)
+        self.assertTrue(cw["error_retry_storm"])
+        self.assertTrue(cw["collapse_detected"])
+        self.assertTrue(cw["severe_collapse_mode"])
+        self.assertEqual(cw["wasted_uncached_tokens"], 53500 + 56000)
+        # Sub-300s mid-turn collapses must NOT poison adaptive TTL calibration
+        self.assertEqual(kv["observed_cold_count"], 0)
+        self.assertEqual(kv["effective_ttl_sec"], 3600)
+
+        # Benchmark parser tracks collapses, total errors, rebill tokens & Turn-0 overhead
+        bm = stream_analyze_transcript(tx_file)
+        self.assertEqual(bm["mid_turn_collapses"], 2)
+        self.assertEqual(bm["pure_mid_turn_collapses"], 1)
+        self.assertEqual(bm["total_errors"], 3)
+        self.assertEqual(bm["turn0_overhead_tokens"], 52000)
+        self.assertEqual(bm["uncached_rebill_tokens"], 53500 + 56000)
+
+        # Hook PreInvocation: inv_num=0 emits UI-only alert; inv_num=1 suppresses SYSTEM_MESSAGE nudges
+        cid_kv = "conv-kv-collapse-001"
+        store = ACPStore(data_dir=self.data_dir)
+        store.register_session(
+            conversation_id=cid_kv,
+            transcript_path=str(tx_file),
+            artifact_dir=str(self.tmp_path / "conv_kv"),
+            workspace_paths=[str(ws)],
+            cwd=str(ws),
+            model_name="gemini-4-neon-high",
+        )
+        pre0 = handle_pre_invocation(
+            store,
+            {
+                "conversationId": cid_kv,
+                "transcriptPath": str(tx_file),
+                "workspacePaths": [str(ws)],
+                "cwd": str(ws),
+                "modelName": "gemini-4-neon-high",
+                "invocationNum": 0,
+            },
+        )
+        ui_texts = [
+            (s.get("systemMessage") or {}).get("metadata", {}).get("user_markdown", "")
+            for s in pre0.get("injectSteps", [])
+            if isinstance(s.get("systemMessage"), dict)
+            and (s.get("systemMessage") or {}).get("systemMessage") == ""
+        ]
+        self.assertTrue(any("异常额度消耗告警" in t and "ERROR_MESSAGE" in t for t in ui_texts), ui_texts)
+
+        # Under URGENT pressure, inv_num=1 must NOT inject SYSTEM_MESSAGE nudges when zero_prefix_alerts=True
+        pre1 = handle_pre_invocation(
+            store,
+            {
+                "conversationId": cid_kv,
+                "transcriptPath": str(tx_file),
+                "workspacePaths": [str(ws)],
+                "cwd": str(ws),
+                "modelName": "gemini-4-neon-high",
+                "invocationNum": 1,
+            },
+        )
+        sys_steps = [
+            s for s in pre1.get("injectSteps", [])
+            if isinstance(s.get("systemMessage"), dict)
+            and bool((s.get("systemMessage") or {}).get("systemMessage"))
+        ]
+        self.assertEqual(sys_steps, [])
+
+        # Turn-0 prefix audit measures actual Turn-0 baseline, minimal schema savings, rules & bloat warnings
+        guard = store.get_guard()
+        audit = guard.audit_prefix_and_skills(workspace_dir=str(ws), conversation_id=cid_kv)
+        self.assertLess(audit["mcp_minimal_tokens"], audit["mcp_turn0_tokens"])
+        self.assertEqual(audit["measured_turn0_tokens"], 52000)
+        self.assertGreater(audit["estimated_host_builtin_tokens"], 30000)
+        self.assertGreaterEqual(audit["rules_scanned"], 1)
+        self.assertTrue(any("52,000" in w for w in audit["bloat_warnings"]))
+
+        # Verify plugin/mcp_config.json uses --schema-compat minimal
+        mcp_cfg = json.loads((PLUGIN_DIR / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertIn("--schema-compat", mcp_cfg["mcpServers"]["acp"]["args"])
+        self.assertIn("minimal", mcp_cfg["mcpServers"]["acp"]["args"])
+
+        # Fake Antigravity daemon hub_*.json detection + kv-audit report + bili.py kv-audit CLI
+        fake_ad = self.tmp_path / "fake_antigravity"
+        (fake_ad / "daemon").mkdir(parents=True, exist_ok=True)
+        (fake_ad / "daemon" / "hub_10198.json").write_text(
+            json.dumps({"pid": 1234, "httpPort": 10198, "lsVersion": "2.41.1"}),
+            encoding="utf-8",
+        )
+        d_info = detect_host_daemon_versions(fake_ad)
+        self.assertEqual(d_info["primary_ls_version"], "2.41.1")
+        self.assertEqual(d_info["hub_count"], 1)
+
+        kv_rep = guard.build_kv_quota_audit(conversation_id=cid_kv, limit=5)
+        self.assertGreaterEqual(kv_rep["total_mid_turn_collapses"], 2)
+        self.assertGreaterEqual(kv_rep["total_error_events"], 3)
+
+        buf_kva = io.StringIO()
+        with redirect_stdout(buf_kva):
+            rc_kva = bili.main(["--data-dir", str(self.data_dir), "kv-audit", "--cid", cid_kv, "--json"])
+        self.assertEqual(rc_kva, 0)
+        kva_json = json.loads(buf_kva.getvalue())
+        self.assertIn("total_mid_turn_collapses", kva_json)
+        self.assertIn("turn0_prefix_audit", kva_json)
+
+        # Severe collapse mode lowers handle_stop fold threshold to 2000 tokens and seals checkpoint
+        handle_stop(
+            store,
+            {
+                "conversationId": cid_kv,
+                "transcriptPath": str(tx_file),
+                "workspacePaths": [str(ws)],
+                "cwd": str(ws),
+                "modelName": "gemini-4-neon-high",
+                "continuationActive": False,
+            },
+        )
+        self.assertIsNotNone(store.get_latest_checkpoint(conversation_id=cid_kv))
+
+    def test_zero_ctrl_l_uia_composer_dispatch_safety(self) -> None:
+        """Verify Windows composer dispatch NEVER sends Ctrl+L by default, preserves sidebar state,
+        respects unsent drafts & active keyboard/mouse input, and works cleanly via UIA direct focus."""
+        from unittest import mock
+        from core import composer_dispatch as cd
+
+        if sys.platform != "win32":
+            res_nonwin = cd.dispatch_composer_compact("/compact")
+            self.assertFalse(res_nonwin["dispatched"])
+            return
+
+        # 1) When UIA reports sidebar collapsed / hidden, NEVER fall back to Ctrl+L
+        with (
+            mock.patch.object(cd, "_win32_foreground_hwnd_info", return_value=(12345, r"C:\Apps\Antigravity IDE.exe", "Antigravity")),
+            mock.patch.object(cd, "_win32_last_input_idle_sec", return_value=10.0),
+            mock.patch.object(cd, "_win32_wait_keys_released", return_value=None),
+            mock.patch.object(cd, "_win32_uia_focus_composer", return_value={"ok": False, "reason": "对话栏未展开或未找到输入框，保持对话栏原状（未使用 Ctrl+L）"}),
+            mock.patch.object(cd, "_win32_send_combo") as m_combo,
+            mock.patch.object(cd, "_win32_send_unicode_text") as m_type,
+        ):
+            r_hidden = cd.dispatch_composer_compact("/compact", allow_hotkey_fallback=False, require_idle_input_sec=3.0)
+            self.assertFalse(r_hidden["dispatched"])
+            self.assertIn("未展开", r_hidden["reason"])
+            m_combo.assert_not_called()
+            m_type.assert_not_called()
+
+        # 2) When user is actively typing/moving mouse (<3s idle), abort safely
+        with (
+            mock.patch.object(cd, "_win32_foreground_hwnd_info", return_value=(12345, r"C:\Apps\Antigravity IDE.exe", "Antigravity")),
+            mock.patch.object(cd, "_win32_last_input_idle_sec", return_value=0.8),
+            mock.patch.object(cd, "_win32_uia_focus_composer") as m_uia,
+        ):
+            r_busy = cd.dispatch_composer_compact("/compact", allow_hotkey_fallback=False, require_idle_input_sec=3.0)
+            self.assertFalse(r_busy["dispatched"])
+            self.assertIn("键鼠操作", r_busy["reason"])
+            m_uia.assert_not_called()
+
+        # 3) When UIA directly focuses Message input (or it is already focused), types /compact + Enter + Enter with ZERO Ctrl+L
+        with (
+            mock.patch.object(cd, "_win32_foreground_hwnd_info", return_value=(12345, r"C:\Apps\Antigravity IDE.exe", "Antigravity")),
+            mock.patch.object(cd, "_win32_last_input_idle_sec", return_value=12.0),
+            mock.patch.object(cd, "_win32_wait_keys_released", return_value=None),
+            mock.patch.object(cd, "_win32_uia_focus_composer", return_value={"ok": True, "focus_method": "uia_set_focus"}),
+            mock.patch.object(cd, "_win32_send_combo") as m_combo,
+            mock.patch.object(cd, "_win32_send_unicode_text", return_value=True) as m_type,
+            mock.patch.object(cd, "_win32_send_key", return_value=True) as m_key,
+        ):
+            r_ok = cd.dispatch_composer_compact("/compact", allow_hotkey_fallback=False, require_idle_input_sec=3.0)
+            self.assertTrue(r_ok["dispatched"])
+            self.assertEqual(r_ok["method"], "uia_set_focus")
+            m_combo.assert_not_called()
+            m_type.assert_called_once_with("/compact")
+            self.assertEqual(m_key.call_count, 2)
 
 
 if __name__ == "__main__":

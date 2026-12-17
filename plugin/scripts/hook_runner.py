@@ -494,8 +494,8 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
                 cfg_idle = max(8, min(120, int(settings.get("auto_compact_idle_sec") or 10)))
                 eff_idle = min(cfg_idle, 8) if occ_pct >= 88.0 else cfg_idle
                 auto_dispatch_note = (
-                    f"。已开启空闲自动清窗：对话空闲 {eff_idle} 秒且 Antigravity 在前台时将自动发送 `/compact` 并无损回注。"
-                    if settings.get("auto_compact_dispatch", False)
+                    f"。已开启空闲自动压缩（UIA 直聚输入框，不发 Ctrl+L）：对话空闲 {eff_idle} 秒且面板展开时将自动触发 `/compact` 并无损回注。"
+                    if settings.get("auto_compact_dispatch", True)
                     else "。发送 `/compact` 即可立刻释放物理窗口并自动无损回注。"
                 )
                 injected.append(
@@ -508,11 +508,14 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
         except Exception:
             pass
 
-    # Check Loop Watch via UI-only zero-prefix-pollution alert (strictly on turn start `inv_num == 0`)
+    # Check Loop Watch & Mid-Turn KV-Cache Collapse / Error-Retry Storm via UI-only zero-prefix-pollution alert
+    # Strictly on turn start `inv_num == 0` so we never mutate prompt mid-turn!
+    cw: dict[str, Any] = {}
     if settings.get("zero_prefix_alerts", True) and inv_num == 0:
         raw_steps = store.read_transcript_steps(tx_path, prefer_full=False)
         kv = guard.analyze_session_kv_cache(raw_steps, payload.get("modelName"))
         lw = kv.get("loop_watch", {})
+        cw = kv.get("collapse_watch", {}) or {}
         if lw.get("oscillation_detected"):
             files_list = [Path(str(f).strip().strip('"')).name for f in lw.get("repeated_edit_files", []) if str(f).strip()]
             files_str = ", ".join(dict.fromkeys(files_list))
@@ -543,6 +546,44 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
                         )
                     )
 
+        if cw.get("collapse_detected"):
+            col_cnt = int(cw.get("mid_turn_collapse_count") or 0)
+            err_cnt = int(cw.get("error_events_total") or 0)
+            wasted_tok = int(cw.get("wasted_uncached_tokens") or 0)
+            host_ver = cw.get("host_ls_version") or ""
+            col_sig = f"c={col_cnt}:e={err_cnt // 3}"
+            col_key = f"last_collapse_alert:{cid}"
+            now_wall = time.time()
+            should_emit_col = True
+            try:
+                with store._connect() as conn:
+                    crow = conn.execute("SELECT value_json FROM plugin_settings WHERE key = ?", (col_key,)).fetchone()
+                    if crow:
+                        prev_c = json.loads(crow["value_json"])
+                        if prev_c.get("sig") == col_sig and (now_wall - float(prev_c.get("ts") or 0)) < 600.0:
+                            should_emit_col = False
+                    if should_emit_col:
+                        conn.execute(
+                            "INSERT INTO plugin_settings (key, value_json, updated_at) VALUES (?, ?, ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                            (col_key, json.dumps({"sig": col_sig, "ts": now_wall}), str(now_wall)),
+                        )
+            except Exception:
+                pass
+            if should_emit_col:
+                ver_tag = f"（客户端 `{host_ver}`）" if host_ver else ""
+                parts_c: list[str] = []
+                if col_cnt > 0:
+                    parts_c.append(f"同模型中途 KV 缓存掉零 **{col_cnt} 次**（多计费约 `{wasted_tok:,}` uncached tokens）")
+                if err_cnt >= 3:
+                    parts_c.append(f"`ERROR_MESSAGE` 重试 **{err_cnt} 次**")
+                injected.append(
+                    _make_ui_only_step(
+                        f"> 🚨 **Billion-Context 异常额度消耗告警**{ver_tag}：检测到{' · '.join(parts_c)}。"
+                        "建议执行 `/compact` 或切换 `100K` 小窗模式以降低每次掉缓存时的全量重计费损失；运行 `python bili.py kv-audit` 可导出排查报告（零上下文污染）。"
+                    )
+                )
+
     should_nudge, urgent_count = store.check_and_update_nudge(
         cid,
         level,
@@ -564,7 +605,7 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
     tier_hints = [h for h in (status.get("hints") or []) if h.startswith(("[distill -> T2]", "[condense -> T3]"))]
     tier_note = (" " + " ".join(tier_hints)) if tier_hints else ""
 
-    auto_dispatch_on = bool(settings.get("auto_compact_dispatch", False))
+    auto_dispatch_on = bool(settings.get("auto_compact_dispatch", True))
     auto_seal_only = bool(settings.get("auto_compact", True) and settings.get("extreme_auto_compress", False))
     hard_ceiling_pct = max(92.0, float(thresh_pct) + 10.0)
     need_manual_advise = (not auto_dispatch_on and not auto_seal_only) or (occ_pct >= hard_ceiling_pct)
@@ -588,6 +629,10 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
         return {"injectSteps": injected}
 
     if not settings.get("model_compress_nudge", True):
+        return {"injectSteps": injected} if injected else {}
+
+    # Protect active KV-cache prefix: never inject dynamic SYSTEM_MESSAGE nudges mid-turn (`inv_num > 0`) when zero_prefix_alerts is active!
+    if inv_num > 0 and settings.get("zero_prefix_alerts", True):
         return {"injectSteps": injected} if injected else {}
 
     if level == "SOFT":
@@ -641,23 +686,36 @@ def handle_stop(store: ACPStore, payload: dict[str, Any]) -> dict[str, Any]:
     settings = guard.get_settings()
 
     if not payload.get("continuationActive"):
+        severe_collapse = False
+        if settings.get("collapse_auto_shrink", True):
+            try:
+                raw_steps = store.read_transcript_steps(payload.get("transcriptPath"), prefer_full=False)
+                kv_stop = guard.analyze_session_kv_cache(raw_steps, payload.get("modelName"))
+                severe_collapse = bool((kv_stop.get("collapse_watch") or {}).get("severe_collapse_mode"))
+            except Exception:
+                severe_collapse = False
+
+        unfolded_tok_stop = int(lsm.get("unfolded_compressible_tokens") or 0)
+        fold_min_tok = 2000 if severe_collapse else 4000
+        need_ckpt_stop = bool(level in ("RECOMMEND", "URGENT") or phys_compact or severe_collapse)
+
         # Automatic zero-LLM T1->T2->T3 LSM sweep on idle turn completion (0 Token, <20ms)
-        if settings.get("auto_compress", True) and int(lsm.get("unfolded_compressible_tokens") or 0) >= 4000:
+        if settings.get("auto_compress", True) and unfolded_tok_stop >= fold_min_tok:
             try:
                 store.auto_compress_sweep(
                     conversation_id=cid,
                     max_folds=4,
-                    create_checkpoint=(level in ("RECOMMEND", "URGENT") or phys_compact),
+                    create_checkpoint=need_ckpt_stop,
                     include_prior_epochs=True,
-                    reason=f"auto_stop_{level.lower()}",
+                    reason=f"auto_stop_{'collapse' if severe_collapse else level.lower()}",
                 )
             except Exception:
                 pass
-        elif level in ("RECOMMEND", "URGENT") or phys_compact:
+        elif need_ckpt_stop:
             try:
                 store.create_checkpoint(
                     conversation_id=cid,
-                    reason=f"auto_stop_{level.lower()}",
+                    reason=f"auto_stop_{'collapse' if severe_collapse else level.lower()}",
                     write_artifact=True,
                 )
             except Exception:

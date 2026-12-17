@@ -10,6 +10,7 @@ __pycache__/
 *.db-wal
 *.db-shm
 plugin/data/
+Backups/
 
 # Release build artifacts
 dist/
