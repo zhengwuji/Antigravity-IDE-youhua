@@ -1384,10 +1384,10 @@
         </div>
         <div class="setting-row">
           <div class="setting-info">
-            <strong>空闲超阈值自动发送 /compact（真清窗）</strong>
-            <span>仅在对话空闲达设定时间、无活跃任务且 Antigravity 在前台时自动触发（≥88% 自动 8s 加速），10 分钟防循环冷却</span>
+            <strong>空闲超阈值自动键入 /compact（实验性）</strong>
+            <span>默认关闭：Antigravity 面板已聚焦时后台发 Ctrl+L 会收起整个对话栏，建议用达阈值提醒 + 手动 /compact</span>
           </div>
-          <input id="swAutoCompactDispatch" class="switch" type="checkbox" checked />
+          <input id="swAutoCompactDispatch" class="switch" type="checkbox" />
         </div>
         <div class="setting-row">
           <div class="setting-info">
@@ -2102,7 +2102,7 @@
         const extremeOn = cfg.extreme_auto_compress !== false;
         const autoCmpOn = cfg.auto_compress !== false;
         const autoCptOn = cfg.auto_compact !== false;
-        const autoDispatchOn = cfg.auto_compact_dispatch !== false || extremeOn;
+        const autoDispatchOn = cfg.auto_compact_dispatch === true;
         const autoBadge = document.getElementById("lblAutoCompressMode");
         if (autoBadge) {
           if (extremeOn) {
@@ -2431,7 +2431,6 @@
             extreme_auto_compress: true,
             auto_compress: true,
             auto_compact: true,
-            auto_compact_dispatch: true,
             auto_compact_idle_sec: 10,
             auto_extract_pins: true,
             auto_compact_threshold_pct: 80,

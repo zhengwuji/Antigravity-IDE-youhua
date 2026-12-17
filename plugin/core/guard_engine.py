@@ -51,8 +51,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "keepalive_orchestrator_target": "planner",  # planner (follow 4n/frontier) | shortest (follow shortest TTL)
     "auto_compress": True,              # Auto real-time tool-gate compression + zero-LLM T1->T2->T3 LSM folding
     "auto_compact": True,               # Auto seal LSM + checkpoint on idle threshold breach for lossless /compact
-    "auto_compact_dispatch": True,      # Auto-send real `/compact` via Antigravity composer when IDLE & over threshold (foreground-only)
-    "extreme_auto_compress": True,      # Extreme closed-loop mode: adaptive budget (or custom) + 18-lang skeleton guard (12KB + burst) + 2.4KB CLI cap + idle auto /compact
+    "auto_compact_dispatch": False,     # Opt-in experimental Ctrl+L composer dispatch (off by default: Antigravity toggles/closes chat if already focused)
+    "extreme_auto_compress": True,      # Extreme closed-loop mode: adaptive budget (or custom) + 18-lang skeleton guard (12KB + burst) + 2.4KB CLI cap + pre-compact seal + auto Pins
     "auto_compact_threshold_pct": 80,   # Trigger % for pre-compact seal & alert (75 | 80 | 82 | 88)
     "auto_compact_idle_sec": 10,        # Idle wait seconds before dispatching auto `/compact` (8..120; auto-tightens to 8s at >=88%)
     "auto_extract_pins": True,          # Zero-LLM auto-extraction of explicit user constraints/invariants into persistent Pins
@@ -2148,7 +2148,7 @@ class GuardEngine:
         cfg = self.get_settings()
         auto_compress_on = bool(cfg.get("auto_compress", True))
         auto_compact_on = bool(cfg.get("auto_compact", True))
-        dispatch_compact_on = bool(cfg.get("auto_compact_dispatch", False) or cfg.get("extreme_auto_compress", False))
+        dispatch_compact_on = bool(cfg.get("auto_compact_dispatch", False))
         if not auto_compress_on and not auto_compact_on and not dispatch_compact_on:
             return {"evaluated": 0, "folded": [], "compacted": [], "dispatched_compact": []}
 
@@ -2477,7 +2477,7 @@ class GuardEngine:
     def get_auto_compact_countdown(self, conversation_id: str | None, now_ts: float | None = None) -> dict[str, Any]:
         """Compute live auto-compact eligibility & countdown seconds for Studio UI & HUD widget."""
         cfg = self.get_settings()
-        enabled = bool(cfg.get("auto_compact_dispatch", False) or cfg.get("extreme_auto_compress", False))
+        enabled = bool(cfg.get("auto_compact_dispatch", False))
         thresh_pct = max(55, min(95, int(cfg.get("auto_compact_threshold_pct") or 80)))
         cfg_idle_sec = max(8, min(120, int(cfg.get("auto_compact_idle_sec") or 10)))
         if not enabled or not conversation_id:

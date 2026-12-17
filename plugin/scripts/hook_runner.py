@@ -495,7 +495,7 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
                 eff_idle = min(cfg_idle, 8) if occ_pct >= 88.0 else cfg_idle
                 auto_dispatch_note = (
                     f"。已开启空闲自动清窗：对话空闲 {eff_idle} 秒且 Antigravity 在前台时将自动发送 `/compact` 并无损回注。"
-                    if (settings.get("auto_compact_dispatch", False) or settings.get("extreme_auto_compress", False))
+                    if settings.get("auto_compact_dispatch", False)
                     else "。发送 `/compact` 即可立刻释放物理窗口并自动无损回注。"
                 )
                 injected.append(
@@ -564,11 +564,10 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
     tier_hints = [h for h in (status.get("hints") or []) if h.startswith(("[distill -> T2]", "[condense -> T3]"))]
     tier_note = (" " + " ".join(tier_hints)) if tier_hints else ""
 
-    auto_dispatch_on = bool(
-        settings.get("auto_compact_dispatch", False) or settings.get("extreme_auto_compress", False)
-    )
+    auto_dispatch_on = bool(settings.get("auto_compact_dispatch", False))
+    auto_seal_only = bool(settings.get("auto_compact", True) and settings.get("extreme_auto_compress", False))
     hard_ceiling_pct = max(92.0, float(thresh_pct) + 10.0)
-    need_manual_advise = (not auto_dispatch_on) or (occ_pct >= hard_ceiling_pct)
+    need_manual_advise = (not auto_dispatch_on and not auto_seal_only) or (occ_pct >= hard_ceiling_pct)
 
     phys_note = ""
     if phys_compact and need_manual_advise:

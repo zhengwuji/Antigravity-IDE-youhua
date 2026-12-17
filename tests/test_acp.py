@@ -1790,7 +1790,7 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         ws = Path(self.tmp.name) / "ws_v40"
         ws.mkdir(parents=True, exist_ok=True)
 
-        # 1) CLI `bili.py autocompress extreme` enables full closed-loop preset
+        # 1) CLI `bili.py autocompress extreme` enables safe closed-loop preset (keeping Ctrl+L auto-dispatch off by default!)
         buf_ex = io.StringIO()
         with redirect_stdout(buf_ex):
             rc = bili.main(["--data-dir", str(self.data_dir), "autocompress", "extreme"])
@@ -1799,7 +1799,7 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         self.assertTrue(cfg["extreme_auto_compress"])
         self.assertTrue(cfg["auto_compress"])
         self.assertTrue(cfg["auto_compact"])
-        self.assertTrue(cfg["auto_compact_dispatch"])
+        self.assertFalse(cfg["auto_compact_dispatch"])
         self.assertEqual(cfg["target_context_budget"], 0)
         self.assertEqual(cfg["auto_compact_threshold_pct"], 80)
         self.assertEqual(cfg["read_preset"], "extreme-12k")
@@ -1932,7 +1932,8 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
             conn.execute("UPDATE watchdog_leases SET updated_wall_ts = ? WHERE conversation_id = 'conv-v40-main'", (now_t - 5,))
             conn.execute("UPDATE watchdog_leases SET updated_wall_ts = ? WHERE conversation_id = 'conv-v40-sub'", (now_t - 40,))
 
-        # Gate A & B: Busy interactive session blocks dispatch; subagent is always skipped
+        # Gate A & B: Enable opt-in auto_compact_dispatch, verify busy session blocks & subagent is skipped
+        guard.update_settings({"auto_compact_dispatch": True})
         dispatched_cmds: list[str] = []
         r_busy = guard.tick_auto_compact(
             now_ts=now_t,
@@ -2013,9 +2014,10 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         buf_st = io.StringIO()
         with redirect_stdout(buf_st):
             self.assertEqual(bili.main(["--data-dir", str(self.data_dir), "mode", "extreme-12k"]), 0)
+            self.assertEqual(bili.main(["--data-dir", str(self.data_dir), "autocompress", "extreme"]), 0)
             self.assertEqual(bili.main(["--data-dir", str(self.data_dir), "autocompress", "status"]), 0)
         self.assertIn("extreme=True", buf_st.getvalue())
-        self.assertIn("dispatch_compact=True", buf_st.getvalue())
+        self.assertIn("dispatch_compact=False", buf_st.getvalue())
 
         ui_html = (PLUGIN_DIR / "ui" / "dashboard.html").read_text(encoding="utf-8")
         for token in ("v4.0.0", "swExtremeAuto", "swAutoCompactDispatch", "extreme-12k", 'data-thresh="80"', "极致闭环"):
@@ -2134,7 +2136,7 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         self.assertTrue(defaults["extreme_auto_compress"])
         self.assertTrue(defaults["auto_compress"])
         self.assertTrue(defaults["auto_compact"])
-        self.assertTrue(defaults["auto_compact_dispatch"])
+        self.assertFalse(defaults["auto_compact_dispatch"])
         self.assertEqual(defaults["auto_compact_threshold_pct"], 80)
         self.assertEqual(defaults["read_preset"], "extreme-12k")
         self.assertEqual(defaults["keepalive_mode"], "auto")
@@ -2283,14 +2285,14 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
                     sys_list.append(sm)
             return sys_list, ui_list
 
-        # 1) With extreme/auto_compact_dispatch ON and 80.1% occupancy (< 92% emergency), model MUST NOT get `advise /compact`
+        # 1) With extreme_auto_compress ON (auto_compact_dispatch safely OFF by default) at 80.1%, model MUST NOT get `advise /compact`
         res_80 = process_hook(
             {"hookEventName": "PreInvocation", "conversationId": cid, "invocationNumber": 0, "transcriptPath": str(tx)},
             data_dir=self.data_dir,
         )
         sys_msgs_80, ui_msgs_80 = _extract_msgs(res_80)
         self.assertFalse(any("advise `/compact`" in m or "ACP Physical Window Notice" in m for m in sys_msgs_80))
-        self.assertTrue(any("已开启空闲自动清窗" in m for m in ui_msgs_80))
+        self.assertTrue(any("发送 `/compact` 即可立刻释放物理窗口" in m for m in ui_msgs_80))
 
         # 2) Extreme emergency >= 92% still injects fallback manual advise if window kept growing without idle clear
         cid_94 = "conv-v40-auto-nudge-94"
@@ -2445,8 +2447,9 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         self.assertIn("CLI Output & Incomplete Stream Warnings", cp_inf["packet_markdown"])
         self.assertIn("INCOMPLETE/TIMEOUT", cp_inf["packet_markdown"])
 
-        # 4) Default idle is 10s; high-watermark >=88% accelerates idle auto `/compact` to 8s + countdown telemetry
+        # 4) Default idle is 10s; high-watermark >=88% accelerates opt-in auto `/compact` to 8s + countdown telemetry
         self.assertEqual(guard.get_settings().get("auto_compact_idle_sec"), 10)
+        guard.update_settings({"auto_compact_dispatch": True})
         now_t = time.time()
         guard.update_lease(cid_inf, phase="IDLE")
         with store._connect() as conn:

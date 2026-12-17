@@ -568,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
                 "extreme_auto_compress": True,
                 "auto_compress": True,
                 "auto_compact": True,
-                "auto_compact_dispatch": True,
+                "auto_compact_dispatch": False,
                 "auto_compact_idle_sec": 10,
                 "auto_extract_pins": True,
                 "target_context_budget": 0,
