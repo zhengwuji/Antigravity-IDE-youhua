@@ -578,6 +578,13 @@ def analyze_kv_cache_and_loops(
     recent_errors: list[dict[str, Any]] = []
     collapse_events: list[dict[str, Any]] = []
     wasted_uncached_tokens = 0
+    # Current post-CHECKPOINT / post-`/compact` epoch counters so alerts & early-shrink
+    # never replay stale pre-compact history right after compaction.
+    epoch_collapse_events: list[dict[str, Any]] = []
+    epoch_wasted_uncached_tokens = 0
+    epoch_error_events_total = 0
+    epoch_error_timestamps: list[float] = []
+    epoch_max_error_streak = 0
 
     # Loop watch: detect *active* consecutive command failures paired with repeated edits
     # in a bounded recent window (reset on CHECKPOINT, /compact, or any passing command exit 0).
@@ -610,6 +617,11 @@ def analyze_kv_cache_and_loops(
             had_real_sys_msg_since_last = False
             had_settings_change_since_last = False
             consecutive_error_streak = 0
+            epoch_collapse_events.clear()
+            epoch_wasted_uncached_tokens = 0
+            epoch_error_events_total = 0
+            epoch_error_timestamps.clear()
+            epoch_max_error_streak = 0
             _mark_boundary_on_all_models()
             for st in per_model.values():
                 st["turns_in_epoch"] = 0
@@ -629,6 +641,12 @@ def analyze_kv_cache_and_loops(
                 consecutive_failures.clear()
                 edit_events.clear()
                 last_cmd_exit_code = None
+                consecutive_error_streak = 0
+                epoch_collapse_events.clear()
+                epoch_wasted_uncached_tokens = 0
+                epoch_error_events_total = 0
+                epoch_error_timestamps.clear()
+                epoch_max_error_streak = 0
                 _mark_boundary_on_all_models()
             else:
                 loop_turn_id += 1
@@ -647,12 +665,15 @@ def analyze_kv_cache_and_loops(
 
         if stype == "ERROR_MESSAGE":
             error_events_total += 1
+            epoch_error_events_total += 1
             consecutive_error_streak += 1
             max_error_streak = max(max_error_streak, consecutive_error_streak)
+            epoch_max_error_streak = max(epoch_max_error_streak, consecutive_error_streak)
             had_error_since_last = True
             err_ts = _parse_iso_epoch(s.get("created_at"))
             if err_ts is not None:
                 error_timestamps.append(err_ts)
+                epoch_error_timestamps.append(err_ts)
             err_msg = str(s.get("error") or s.get("message") or content or "").strip()
             recent_errors.append(
                 {
@@ -800,20 +821,21 @@ def analyze_kv_cache_and_loops(
                 label = f"同模型中途 KV 缓存掉零 ({int(round(gap_s))}s, {hit_ratio * 100:.0f}% 命中{err_tag})"
                 wasted_tok = min(in_tok, prev_prompt_tok)
                 wasted_uncached_tokens += wasted_tok
-                collapse_events.append(
-                    {
-                        "step_index": s.get("step_index"),
-                        "prev_step_index": prev_measured_step_idx,
-                        "model": cur_model,
-                        "gap_sec": round(gap_s, 1),
-                        "uncached_tokens": in_tok,
-                        "prev_prompt_tokens": prev_prompt_tok,
-                        "wasted_tokens": wasted_tok,
-                        "had_error_before": had_error_since_last,
-                        "pure_no_sys_no_err": not had_error_since_last and not had_real_sys_msg_since_last,
-                        "created_at": s.get("created_at"),
-                    }
-                )
+                epoch_wasted_uncached_tokens += wasted_tok
+                ev_col = {
+                    "step_index": s.get("step_index"),
+                    "prev_step_index": prev_measured_step_idx,
+                    "model": cur_model,
+                    "gap_sec": round(gap_s, 1),
+                    "uncached_tokens": in_tok,
+                    "prev_prompt_tokens": prev_prompt_tok,
+                    "wasted_tokens": wasted_tok,
+                    "had_error_before": had_error_since_last,
+                    "pure_no_sys_no_err": not had_error_since_last and not had_real_sys_msg_since_last,
+                    "created_at": s.get("created_at"),
+                }
+                collapse_events.append(ev_col)
+                epoch_collapse_events.append(ev_col)
             else:
                 cause = "prefix_mutation"
                 label = "工具/系统前缀变动导致重预填"
@@ -1068,25 +1090,37 @@ def analyze_kv_cache_and_loops(
 
     ref_err_ts = max(error_timestamps + ([prev_ts] if prev_ts is not None else [])) if (error_timestamps or prev_ts is not None) else now
     error_events_3h = sum(1 for t_err in error_timestamps if (ref_err_ts - t_err) <= 10800.0)
+    epoch_error_events_3h = sum(1 for t_err in epoch_error_timestamps if (ref_err_ts - t_err) <= 10800.0)
     pure_collapse_cnt = sum(1 for c in collapse_events if c.get("pure_no_sys_no_err"))
     error_storm = bool(consecutive_error_streak >= 3 or max_error_streak >= 3 or error_events_3h >= 15)
+    epoch_error_storm = bool(consecutive_error_streak >= 3 or epoch_max_error_streak >= 3 or epoch_error_events_3h >= 15)
     wasted_usd_est = round(
         (wasted_uncached_tokens / 1_000_000.0) * float(prof["input_price_1m"]) * float(prof["discount"]),
         4,
     )
+    epoch_wasted_usd_est = round(
+        (epoch_wasted_uncached_tokens / 1_000_000.0) * float(prof["input_price_1m"]) * float(prof["discount"]),
+        4,
+    )
     collapse_watch = {
         "mid_turn_collapse_count": len(collapse_events),
+        "epoch_collapse_count": len(epoch_collapse_events),
         "pure_collapse_count": pure_collapse_cnt,
         "wasted_uncached_tokens": wasted_uncached_tokens,
+        "epoch_wasted_uncached_tokens": epoch_wasted_uncached_tokens,
         "wasted_uncached_usd_est": wasted_usd_est,
+        "epoch_wasted_uncached_usd_est": epoch_wasted_usd_est,
         "error_events_total": error_events_total,
+        "epoch_error_events_total": epoch_error_events_total,
         "error_events_3h": error_events_3h,
         "consecutive_error_streak": consecutive_error_streak,
         "max_error_streak": max_error_streak,
         "error_retry_storm": error_storm,
-        "collapse_detected": bool(len(collapse_events) >= 1 or error_storm),
-        "severe_collapse_mode": bool(len(collapse_events) >= 2 or error_storm),
-        "recent_collapses": collapse_events[-5:],
+        "epoch_error_retry_storm": epoch_error_storm,
+        "collapse_detected": bool(len(epoch_collapse_events) >= 1 or epoch_error_storm),
+        "severe_collapse_mode": bool(len(epoch_collapse_events) >= 2 or epoch_error_storm),
+        "recent_collapses": epoch_collapse_events[-5:],
+        "lifetime_recent_collapses": collapse_events[-5:],
         "recent_errors": recent_errors[-5:],
     }
 

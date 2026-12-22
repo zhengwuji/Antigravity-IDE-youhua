@@ -635,10 +635,10 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
                         )
                     )
 
-        if cw.get("collapse_detected"):
-            col_cnt = int(cw.get("mid_turn_collapse_count") or 0)
-            err_cnt = int(cw.get("error_events_total") or 0)
-            wasted_tok = int(cw.get("wasted_uncached_tokens") or 0)
+        if not is_manual_compact and cw.get("collapse_detected") and phys_tokens >= 16000:
+            col_cnt = int(cw.get("epoch_collapse_count", cw.get("mid_turn_collapse_count")) or 0)
+            err_cnt = int(cw.get("epoch_error_events_total", cw.get("error_events_total")) or 0)
+            wasted_tok = int(cw.get("epoch_wasted_uncached_tokens", cw.get("wasted_uncached_tokens")) or 0)
             host_ver = cw.get("host_ls_version") or ""
             col_sig = f"c={col_cnt}:e={err_cnt // 3}"
             col_key = f"last_collapse_alert:{cid}"
@@ -663,13 +663,18 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
                 ver_tag = f"（客户端 `{host_ver}`）" if host_ver else ""
                 parts_c: list[str] = []
                 if col_cnt > 0:
-                    parts_c.append(f"同模型中途 KV 缓存掉零 **{col_cnt} 次**（多计费约 `{wasted_tok:,}` uncached tokens）")
+                    parts_c.append(f"本轮周期同模型中途 KV 缓存掉零 **{col_cnt} 次**（多计费约 `{wasted_tok:,}` uncached tokens）")
                 if err_cnt >= 3:
                     parts_c.append(f"`ERROR_MESSAGE` 重试 **{err_cnt} 次**")
+                advice_c = (
+                    "建议执行 `/compact` 或切换 `100K` 小窗模式以降低每次掉缓存时的全量重计费损失；"
+                    if phys_tokens >= 32000
+                    else "当前上下文仍较小，暂无需执行 `/compact`；"
+                )
                 injected.append(
                     _make_ui_only_step(
                         f"> 🚨 **Billion-Context 异常额度消耗告警**{ver_tag}：检测到{' · '.join(parts_c)}。"
-                        "建议执行 `/compact` 或切换 `100K` 小窗模式以降低每次掉缓存时的全量重计费损失；运行 `python bili.py kv-audit` 可导出排查报告（零上下文污染）。"
+                        f"{advice_c}运行 `python bili.py kv-audit` 可导出排查报告（零上下文污染）。"
                     )
                 )
 

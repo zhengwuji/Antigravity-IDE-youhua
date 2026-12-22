@@ -2607,6 +2607,40 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         ]
         self.assertEqual(sys_steps, [])
 
+        # Post-CHECKPOINT / post-`/compact` epoch resets collapse alerts while preserving lifetime diagnostics
+        compacted_steps = steps_data + [
+            {"step_index": 99, "type": "USER_INPUT", "content": "<USER_REQUEST>\n/compact\n</USER_REQUEST>"},
+            {"step_index": 100, "type": "CHECKPOINT", "content": "# Resuming from a compaction"},
+        ]
+        kv_after_cp = analyze_kv_cache_and_loops(compacted_steps, "gemini-4-neon-high", now_ts=1797501700.0)
+        cw_cp = kv_after_cp["collapse_watch"]
+        self.assertEqual(cw_cp["mid_turn_collapse_count"], 2)  # lifetime preserved for kv-audit
+        self.assertEqual(cw_cp["epoch_collapse_count"], 0)
+        self.assertEqual(cw_cp["epoch_wasted_uncached_tokens"], 0)
+        self.assertFalse(cw_cp["collapse_detected"])
+        self.assertFalse(cw_cp["severe_collapse_mode"])
+        tx_cp = self.tmp_path / "tx_kv_after_cp.jsonl"
+        tx_cp.write_text("\n".join(json.dumps(s) for s in compacted_steps) + "\n", encoding="utf-8")
+        pre_after_cp = handle_pre_invocation(
+            store,
+            {
+                "conversationId": cid_kv,
+                "transcriptPath": str(tx_cp),
+                "workspacePaths": [str(ws)],
+                "cwd": str(ws),
+                "modelName": "gemini-4-neon-high",
+                "invocationNum": 0,
+                "lastUserInput": "Continue after compact",
+            },
+        )
+        ui_cp_texts = [
+            (s.get("systemMessage") or {}).get("metadata", {}).get("user_markdown", "")
+            for s in pre_after_cp.get("injectSteps", [])
+            if isinstance(s.get("systemMessage"), dict)
+            and (s.get("systemMessage") or {}).get("systemMessage") == ""
+        ]
+        self.assertFalse(any("异常额度消耗告警" in t or "建议执行 `/compact`" in t for t in ui_cp_texts), ui_cp_texts)
+
         # Turn-0 prefix audit measures actual Turn-0 baseline, minimal schema savings, rules & bloat warnings
         guard = store.get_guard()
         audit = guard.audit_prefix_and_skills(workspace_dir=str(ws), conversation_id=cid_kv)

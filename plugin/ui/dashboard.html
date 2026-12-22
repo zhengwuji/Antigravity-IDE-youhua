@@ -2035,9 +2035,9 @@
             }).join(" ");
         const collapseBanner = cw.collapse_detected
           ? '<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(239,68,68,0.10);border:1px solid rgba(239,68,68,0.28);color:var(--rose);font-size:11px;">' +
-            '⚠ 检测到中途 KV 掉零 <strong>' + Number(cw.mid_turn_collapse_count || 0) + '</strong> 次' +
-            (cw.error_events_total ? (' · ERROR_MESSAGE <strong>' + Number(cw.error_events_total) + '</strong> 次') : '') +
-            ' · 多计费约 <strong>' + fmtCompact(Number(cw.wasted_uncached_tokens || 0)) + '</strong> tok' +
+            '⚠ 本轮周期检测到中途 KV 掉零 <strong>' + Number((cw.epoch_collapse_count != null ? cw.epoch_collapse_count : cw.mid_turn_collapse_count) || 0) + '</strong> 次' +
+            ((cw.epoch_error_events_total != null ? cw.epoch_error_events_total : cw.error_events_total) ? (' · ERROR_MESSAGE <strong>' + Number(cw.epoch_error_events_total != null ? cw.epoch_error_events_total : cw.error_events_total) + '</strong> 次') : '') +
+            ' · 多计费约 <strong>' + fmtCompact(Number((cw.epoch_wasted_uncached_tokens != null ? cw.epoch_wasted_uncached_tokens : cw.wasted_uncached_tokens) || 0)) + '</strong> tok' +
             (cw.host_ls_version ? (' (Client ' + esc(cw.host_ls_version) + ')') : '') +
             '</div>'
           : "";
