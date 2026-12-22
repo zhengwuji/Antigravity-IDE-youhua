@@ -58,6 +58,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_extract_pins": True,          # Zero-LLM auto-extraction of explicit user constraints/invariants into persistent Pins
     "target_context_budget": 0,         # 0 = model physical window, or 100000 (100K small-window mode) / 200000 / 512000
     "collapse_auto_shrink": True,       # Auto-warn & early-seal LSM checkpoint when mid-turn KV collapse / error storm strikes
+    "force_skeleton_paths": [],         # User-pinned paths/prefixes forced to 18-lang skeleton on first read
+    "auto_lessons": True,               # Zero-LLM "fail -> fix -> exit 0" lesson capture into FTS5 vault
+    "image_highwater_warn": True,       # Non-blocking UI warning when reading images above 150k tokens
 }
 
 READ_PRESET_LIMITS: dict[str, dict[str, int]] = {
@@ -1240,6 +1243,18 @@ class GuardEngine:
                     rolled_back INTEGER DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS auto_lessons (
+                    lesson_id TEXT PRIMARY KEY,
+                    workspace_key TEXT DEFAULT '',
+                    signature TEXT NOT NULL,
+                    symptom TEXT NOT NULL,
+                    fix_hint TEXT NOT NULL,
+                    file_hint TEXT DEFAULT '',
+                    hit_count INTEGER DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             # Safe additive column migrations for existing databases
@@ -1488,8 +1503,27 @@ class GuardEngine:
         if not p.exists() or not p.is_file():
             return {"decision": "allow"}
 
-        # Binary media/images/PDFs bypass text-based outlining completely
+        # Binary media/images/PDFs bypass text-based outlining completely,
+        # with an optional non-blocking warning hint for raster images above 150k tokens.
         if is_binary_media_file(p):
+            img_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+            if cfg.get("image_highwater_warn", True) and conversation_id and p.suffix.lower() in img_exts:
+                try:
+                    with self.store._connect() as conn_img:
+                        s_row = conn_img.execute(
+                            "SELECT last_input_tokens, last_cache_read_tokens FROM sessions WHERE conversation_id = ?",
+                            (conversation_id,),
+                        ).fetchone()
+                    if s_row:
+                        cur_tok = int(s_row["last_input_tokens"] or 0) + int(s_row["last_cache_read_tokens"] or 0)
+                        if cur_tok >= 150_000:
+                            warn_msg = (
+                                f"[Billion-Context 高水位读图提醒] 当前会话约 {cur_tok:,} tokens（>150k），"
+                                f"直接读取 `{p.name}` 可能触发缓存失效与 TTFT 飙升；建议先 `/compact` 或交给子代理转文字。"
+                            )
+                            return {"decision": "allow", "warning": warn_msg, "image_highwater": True, "tokens": cur_tok}
+                except Exception:
+                    pass
             return {"decision": "allow"}
 
         stat = p.stat()
@@ -1500,6 +1534,55 @@ class GuardEngine:
         e_line = int(tool_args.get("EndLine") or (s_line + 800)) if has_range else 0
         line_span = max(0, e_line - s_line + 1) if has_range else 0
         range_key = f"{norm}#L{s_line}-{e_line}" if has_range else norm
+
+        # User-pinned `force_skeleton_paths` (added from Bloat Top 5 panel or config)
+        force_sk_list = cfg.get("force_skeleton_paths") or []
+        if isinstance(force_sk_list, list) and force_sk_list and not has_range:
+            norm_low = norm.lower()
+            matched_rule = next(
+                (str(r).replace("\\", "/").strip() for r in force_sk_list if str(r).strip() and (norm_low == str(r).replace("\\", "/").strip().lower() or norm_low.endswith("/" + str(r).replace("\\", "/").strip().lower()) or str(r).replace("\\", "/").strip().lower() in norm_low)),
+                None,
+            )
+            if matched_rule:
+                now_f = time.time()
+                pinned_hit = False
+                with self.store._connect() as conn_f:
+                    prev_f = conn_f.execute(
+                        "SELECT mtime_ns, size_bytes, strike_count FROM file_reads WHERE conversation_id = ? AND file_path = ?",
+                        (conversation_id, norm),
+                    ).fetchone()
+                    already_warned = (
+                        prev_f is not None
+                        and int(prev_f["mtime_ns"]) == mtime_ns
+                        and int(prev_f["size_bytes"]) == size_b
+                        and int(prev_f["strike_count"]) == 1
+                    )
+                    if not already_warned:
+                        conn_f.execute(
+                            """
+                            INSERT INTO file_reads (conversation_id, file_path, mtime_ns, size_bytes, strike_count, last_read_at, content_sha256)
+                            VALUES (?, ?, ?, ?, 1, ?, '')
+                            ON CONFLICT(conversation_id, file_path) DO UPDATE SET
+                                mtime_ns = excluded.mtime_ns, size_bytes = excluded.size_bytes,
+                                strike_count = 1, last_read_at = excluded.last_read_at
+                            """,
+                            (conversation_id, norm, mtime_ns, size_b, now_f),
+                        )
+                        pinned_hit = True
+                if pinned_hit:
+                    preview_f, _ = _build_read_guard_skeleton(p, max_chars=2400)
+                    saved_b = max(0, size_b - len(preview_f.encode("utf-8", errors="ignore")))
+                    if saved_b > 0:
+                        self.record_saving(conversation_id, "force_skeleton_rule", saved_b, norm)
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"[Billion-Context Pinned Skeleton Rule] `{p.name}` matched `{matched_rule}`. "
+                            "Use `read_slices(symbols=...)` or targeted `StartLine`..`EndLine`, "
+                            "or re-call `read_file` once more to force full read:\n"
+                            f"{preview_f}"
+                        ),
+                    }
 
         # Pressure-adaptive tightening & Extreme Auto-Compress 18-lang Skeleton Guard
         extreme_on = bool(cfg.get("extreme_auto_compress", False))
@@ -2451,8 +2534,14 @@ class GuardEngine:
                             "/compact",
                             allow_hotkey_fallback=False,
                             require_idle_input_sec=3.0,
+                            transcript_path=ws_sess.get("transcript_path"),
+                            verify_checkpoint_sec=4.5,
                         )
                     if isinstance(dres, dict) and dres.get("dispatched"):
+                        cp_verify = dres.get("checkpoint_verify") if isinstance(dres.get("checkpoint_verify"), dict) else None
+                        verify_suffix = ""
+                        if cp_verify is not None:
+                            verify_suffix = " (checkpoint verified)" if cp_verify.get("verified") else " (checkpoint pending)"
                         dispatch_state[cid] = now
                         # Keep only the 20 most recent entries to bound state size
                         trimmed_ds = dict(sorted(dispatch_state.items(), key=lambda kv: kv[1], reverse=True)[:20])
@@ -2470,7 +2559,7 @@ class GuardEngine:
                             cid,
                             "auto_compact_dispatch",
                             max(4000, int(phys_tokens * 2)),
-                            f"auto real /compact dispatched at {occ_pct:.1f}%",
+                            f"auto real /compact dispatched at {occ_pct:.1f}%{verify_suffix}",
                         )
                         dispatched_compact.append(cid)
                 except Exception:
@@ -3398,6 +3487,250 @@ class GuardEngine:
                 """
             )
         return wal_id
+
+    def list_edit_wal(
+        self,
+        conversation_id: str | None = None,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """List recent `apply_edits` WAL snapshots for one-click undo UI."""
+        lim = max(1, min(25, int(limit)))
+        with self.store._connect() as conn:
+            if conversation_id and conversation_id not in ("__empty__", "__none__", "__new__"):
+                rows = conn.execute(
+                    """
+                    SELECT wal_id, conversation_id, workspace_root, files_json, rolled_back, created_at
+                    FROM edit_wal
+                    WHERE conversation_id = ?
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (conversation_id, lim),
+                ).fetchall()
+                if not rows:
+                    rows = conn.execute(
+                        """
+                        SELECT wal_id, conversation_id, workspace_root, files_json, rolled_back, created_at
+                        FROM edit_wal
+                        ORDER BY created_at DESC LIMIT ?
+                        """,
+                        (lim,),
+                    ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT wal_id, conversation_id, workspace_root, files_json, rolled_back, created_at
+                    FROM edit_wal
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (lim,),
+                ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                files = json.loads(r["files_json"] or "[]")
+            except Exception:
+                files = []
+            if not isinstance(files, list):
+                files = []
+            out.append(
+                {
+                    "wal_id": str(r["wal_id"]),
+                    "conversation_id": str(r["conversation_id"] or ""),
+                    "workspace_root": str(r["workspace_root"] or ""),
+                    "files": [str(f) for f in files[:8]],
+                    "file_count": len(files),
+                    "rolled_back": bool(int(r["rolled_back"] or 0)),
+                    "created_at": str(r["created_at"] or ""),
+                }
+            )
+        return out
+
+    def add_force_skeleton_path(self, raw_path: str) -> dict[str, Any]:
+        """Add a file path/suffix to `force_skeleton_paths` (capped at 30 entries)."""
+        norm = str(raw_path or "").replace("\\", "/").strip()
+        if not norm:
+            return {"ok": False, "error": "empty path"}
+        cfg = self.get_settings()
+        cur = [str(x).replace("\\", "/").strip() for x in (cfg.get("force_skeleton_paths") or []) if str(x).strip()]
+        if norm not in cur:
+            cur.append(norm)
+        cur = cur[-30:]
+        self.update_settings({"force_skeleton_paths": cur})
+        return {"ok": True, "path": norm, "force_skeleton_paths": cur}
+
+    def remove_force_skeleton_path(self, raw_path: str) -> dict[str, Any]:
+        norm = str(raw_path or "").replace("\\", "/").strip()
+        cfg = self.get_settings()
+        cur = [str(x).replace("\\", "/").strip() for x in (cfg.get("force_skeleton_paths") or []) if str(x).strip() and str(x).replace("\\", "/").strip() != norm]
+        self.update_settings({"force_skeleton_paths": cur})
+        return {"ok": True, "path": norm, "force_skeleton_paths": cur}
+
+    def record_auto_lesson(
+        self,
+        *,
+        conversation_id: str,
+        workspace_key: str,
+        symptom: str,
+        fix_hint: str,
+        file_hint: str = "",
+    ) -> dict[str, Any] | None:
+        """Persist a deduplicated 1-line fail->fix lesson card and index it into FTS5 vault."""
+        sym = " ".join(str(symptom or "").split())[:180]
+        fix = " ".join(str(fix_hint or "").split())[:180]
+        fhint = str(file_hint or "").replace("\\", "/").strip()[:160]
+        if not sym or not fix:
+            return None
+        sig = content_sha256(f"{workspace_key}|{sym.lower()}|{fhint.lower()}")[:16]
+        now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        with self.store._connect() as conn:
+            row = conn.execute(
+                "SELECT lesson_id, hit_count FROM auto_lessons WHERE signature = ?",
+                (sig,),
+            ).fetchone()
+            if row:
+                lid = str(row["lesson_id"])
+                hits = int(row["hit_count"] or 1) + 1
+                conn.execute(
+                    "UPDATE auto_lessons SET fix_hint = ?, hit_count = ?, updated_at = ? WHERE lesson_id = ?",
+                    (fix, hits, now, lid),
+                )
+            else:
+                lid = f"lsn_{sig[:10]}"
+                hits = 1
+                conn.execute(
+                    """
+                    INSERT INTO auto_lessons (lesson_id, workspace_key, signature, symptom, fix_hint, file_hint, hit_count, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    """,
+                    (lid, workspace_key or "", sig, sym, fix, fhint, now, now),
+                )
+                # Keep table bounded to 80 newest lessons
+                conn.execute(
+                    """
+                    DELETE FROM auto_lessons WHERE lesson_id NOT IN (
+                        SELECT lesson_id FROM auto_lessons ORDER BY updated_at DESC LIMIT 80
+                    )
+                    """
+                )
+        try:
+            self.ctx_index(
+                text=f"[Lesson {lid}] {sym} -> {fix}" + (f" (file: {fhint})" if fhint else ""),
+                label="lesson",
+                conversation_id=conversation_id,
+                workspace_key=workspace_key,
+            )
+        except Exception:
+            pass
+        return {"lesson_id": lid, "symptom": sym, "fix_hint": fix, "file_hint": fhint, "hit_count": hits}
+
+    def list_auto_lessons(self, workspace_key: str = "", limit: int = 5) -> list[dict[str, Any]]:
+        lim = max(1, min(20, int(limit)))
+        with self.store._connect() as conn:
+            if workspace_key:
+                rows = conn.execute(
+                    """
+                    SELECT lesson_id, workspace_key, symptom, fix_hint, file_hint, hit_count, updated_at
+                    FROM auto_lessons
+                    WHERE workspace_key = ? OR workspace_key = ''
+                    ORDER BY updated_at DESC LIMIT ?
+                    """,
+                    (workspace_key, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT lesson_id, workspace_key, symptom, fix_hint, file_hint, hit_count, updated_at
+                    FROM auto_lessons
+                    ORDER BY updated_at DESC LIMIT ?
+                    """,
+                    (lim,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_bloat_top5(self, conversation_id: str | None) -> list[dict[str, Any]]:
+        """Aggregate Top-5 token consumers (files / commands / heavy tool calls) for the active session."""
+        if not conversation_id or conversation_id in ("__empty__", "__none__", "__new__"):
+            return []
+        cfg = self.get_settings()
+        pinned_set = {str(x).replace("\\", "/").strip() for x in (cfg.get("force_skeleton_paths") or []) if str(x).strip()}
+        buckets: dict[str, dict[str, Any]] = {}
+        with self.store._connect() as conn:
+            tel_rows = conn.execute(
+                """
+                SELECT tool_name, approx_tokens, summary
+                FROM tool_telemetry
+                WHERE conversation_id = ?
+                ORDER BY id DESC LIMIT 400
+                """,
+                (conversation_id,),
+            ).fetchall()
+            fr_rows = conn.execute(
+                """
+                SELECT file_path, size_bytes, strike_count
+                FROM file_reads
+                WHERE conversation_id = ?
+                ORDER BY size_bytes DESC LIMIT 40
+                """,
+                (conversation_id,),
+            ).fetchall()
+
+        for r in tel_rows:
+            tname = str(r["tool_name"] or "tool")
+            tok = int(r["approx_tokens"] or 0)
+            summary = str(r["summary"] or "")
+            target = ""
+            try:
+                parsed = json.loads(summary) if summary.startswith("{") else {}
+                if isinstance(parsed, dict):
+                    target = str(parsed.get("Path") or parsed.get("TargetFile") or parsed.get("CommandLine") or parsed.get("pattern") or "")
+            except Exception:
+                target = ""
+            if not target:
+                m_path = re.search(r'"(?:Path|TargetFile)"\s*:\s*"([^"]+)"', summary)
+                m_cmd = re.search(r'"CommandLine"\s*:\s*"([^"]+)"', summary)
+                target = m_path.group(1) if m_path else (m_cmd.group(1) if m_cmd else summary[:60])
+            target_norm = target.replace("\\", "/").strip()
+            short_lbl = Path(target_norm).name if tname in ("read_file", "view_file", "edit_file", "write_file") and target_norm else (target_norm[:48] or tname)
+            key = f"{tname}|{short_lbl}"
+            ent = buckets.setdefault(
+                key,
+                {
+                    "tool_name": tname,
+                    "label": short_lbl,
+                    "path": target_norm if tname in ("read_file", "view_file") else "",
+                    "approx_tokens": 0,
+                    "hits": 0,
+                    "can_skeleton": tname in ("read_file", "view_file") and bool(target_norm),
+                    "pinned": any(p in target_norm for p in pinned_set) if target_norm else False,
+                },
+            )
+            ent["approx_tokens"] += tok
+            ent["hits"] += 1
+
+        for r in fr_rows:
+            fp = str(r["file_path"] or "").replace("\\", "/")
+            sz_tok = max(1, int(round(int(r["size_bytes"] or 0) / 3.8)))
+            strikes = max(1, int(r["strike_count"] or 1))
+            short_lbl = Path(fp).name or fp[-40:]
+            key = f"read_file|{short_lbl}"
+            if key not in buckets:
+                buckets[key] = {
+                    "tool_name": "read_file",
+                    "label": short_lbl,
+                    "path": fp,
+                    "approx_tokens": sz_tok * strikes,
+                    "hits": strikes,
+                    "can_skeleton": True,
+                    "pinned": any(p in fp for p in pinned_set) if fp else False,
+                }
+            else:
+                buckets[key]["path"] = buckets[key]["path"] or fp
+                buckets[key]["can_skeleton"] = True
+                buckets[key]["pinned"] = any(p in fp for p in pinned_set) if fp else False
+                buckets[key]["approx_tokens"] = max(buckets[key]["approx_tokens"], sz_tok)
+
+        ranked = sorted(buckets.values(), key=lambda x: (-int(x["approx_tokens"]), -int(x["hits"]), x["label"]))
+        return ranked[:5]
 
     def rollback_apply_edits(
         self,

@@ -26,11 +26,75 @@ Zero external dependencies (Python 3.12 stdlib `ctypes` / `subprocess` only).
 from __future__ import annotations
 
 import base64
+import json
 import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Any
+
+_LAST_GOOD_HWND: int = 0
+_COMPOSER_NAME_CANDIDATES = (
+    "Message input",
+    "消息输入",
+    "输入消息",
+    "Type a message",
+    "Ask anything",
+    "输入指令",
+)
+_AGENT_CONTAINER_CANDIDATES = (
+    "Agent",
+    "智能体",
+    "Chat",
+    "对话",
+)
+
+
+def count_transcript_checkpoints(transcript_path: str | Path | None) -> int:
+    """Count `CHECKPOINT` entries in a conversation transcript.jsonl (fast bounded tail/scan)."""
+    if not transcript_path:
+        return 0
+    p = Path(transcript_path)
+    if not p.is_file():
+        return 0
+    count = 0
+    try:
+        with p.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if "CHECKPOINT" not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(obj, dict) and str(obj.get("type") or "").upper() == "CHECKPOINT":
+                    count += 1
+    except OSError:
+        return 0
+    return count
+
+
+def verify_compact_checkpoint(
+    transcript_path: str | Path | None,
+    before_count: int,
+    *,
+    wait_sec: float = 4.5,
+    poll_sec: float = 0.4,
+) -> dict[str, Any]:
+    """Poll transcript.jsonl briefly after dispatching `/compact` to confirm a new CHECKPOINT appeared."""
+    if not transcript_path or not Path(transcript_path).is_file():
+        return {"verified": False, "before": before_count, "after": before_count, "reason": "no_transcript"}
+    deadline = time.monotonic() + max(0.0, float(wait_sec))
+    after = before_count
+    while True:
+        after = count_transcript_checkpoints(transcript_path)
+        if after > before_count:
+            return {"verified": True, "before": before_count, "after": after}
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(max(0.1, float(poll_sec)))
+    return {"verified": False, "before": before_count, "after": after, "reason": "checkpoint_not_observed"}
 
 
 def is_antigravity_window(exe_path: str, title: str) -> bool:
@@ -208,35 +272,53 @@ if sys.platform == "win32":
         _, exe_path, title = _win32_foreground_hwnd_info()
         return exe_path, title
 
-    def _win32_uia_focus_composer(hwnd: int) -> dict[str, Any]:
-        """Locate and directly focus Antigravity's `Message input` via Windows UIA without EVER sending Ctrl+L.
+    def _win32_uia_focus_composer(hwnd: int, *, focus: bool = True) -> dict[str, Any]:
+        """Locate and optionally focus Antigravity's composer via Windows UIA without EVER sending Ctrl+L.
 
+        Supports English and Chinese composer names (`Message input`, `消息输入`, `Ask anything`, etc.)
+        and falls back to visible focusable ComboBox/Edit elements inside the Agent/Chat container.
         Checks:
-          1. `Message input` exists and is visible (`!IsOffscreen`, `IsEnabled`, `Width>=40`, `Height>=15`)
+          1. Composer exists and is visible (`!IsOffscreen`, `IsEnabled`, `Width>=40`, `Height>=15`)
              — if collapsed/hidden, aborts so the sidebar state is NEVER altered.
-          2. `ValuePattern.Current.Value` is empty — never overwrites an unsent user draft.
+          2. `ValuePattern.Current.Value` is empty — never overwrites an unsent user draft (when focusing).
           3. If not already focused (`!HasKeyboardFocus`), calls `AutomationElement.SetFocus()` directly
              and verifies `HasKeyboardFocus` becomes `True` (zero `Ctrl+L` toggle risk).
         """
+        global _LAST_GOOD_HWND
         if not hwnd:
             return {"ok": False, "reason": "无效的前台窗口句柄"}
+        name_ps = ",".join(f"'{n}'" for n in _COMPOSER_NAME_CANDIDATES)
+        cont_ps = ",".join(f"'{c}'" for c in _AGENT_CONTAINER_CANDIDATES)
+        focus_flag = "$true" if focus else "$false"
         ps_script = (
             "Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes\n"
             f"$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{int(hwnd)})\n"
             "if (-not $root) { Write-Output 'ERR|NO_ROOT'; exit 0 }\n"
-            "$cName = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, 'Message input')\n"
+            f"$names = @({name_ps})\n"
+            f"$containers = @({cont_ps})\n"
             "$cCombo = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ComboBox)\n"
-            "$cond = [System.Windows.Automation.AndCondition]::new(@($cName, $cCombo))\n"
-            "$el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)\n"
+            "$cEdit = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)\n"
+            "$cInput = [System.Windows.Automation.OrCondition]::new(@($cCombo, $cEdit))\n"
+            "$el = $null\n"
+            "$matchedName = ''\n"
+            "foreach ($nm in $names) {\n"
+            "  $cName = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $nm)\n"
+            "  $cond = [System.Windows.Automation.AndCondition]::new(@($cName, $cInput))\n"
+            "  $cand = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)\n"
+            "  if ($cand) { $el = $cand; $matchedName = $nm; break }\n"
+            "}\n"
             "if (-not $el) {\n"
-            "  $cAgent = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, 'Agent')\n"
-            "  $agentDoc = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cAgent)\n"
-            "  if ($agentDoc) {\n"
-            "    $cboxes = $agentDoc.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cCombo)\n"
-            "    for ($i = $cboxes.Count - 1; $i -ge 0; $i--) {\n"
-            "      $cand = $cboxes[$i]\n"
-            "      $cc = $cand.Current\n"
-            "      if (-not $cc.IsOffscreen -and $cc.IsEnabled -and $cc.IsKeyboardFocusable -and $cc.BoundingRectangle.Width -ge 100) { $el = $cand; break }\n"
+            "  foreach ($cn in $containers) {\n"
+            "    $cAgent = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $cn)\n"
+            "    $agentDoc = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cAgent)\n"
+            "    if ($agentDoc) {\n"
+            "      $cands = $agentDoc.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cInput)\n"
+            "      for ($i = $cands.Count - 1; $i -ge 0; $i--) {\n"
+            "        $cand = $cands[$i]\n"
+            "        $cc = $cand.Current\n"
+            "        if (-not $cc.IsOffscreen -and $cc.IsEnabled -and $cc.IsKeyboardFocusable -and $cc.BoundingRectangle.Width -ge 100 -and $cc.BoundingRectangle.Height -ge 18) { $el = $cand; $matchedName = [string]$cc.Name; break }\n"
+            "      }\n"
+            "      if ($el) { break }\n"
             "    }\n"
             "  }\n"
             "}\n"
@@ -246,17 +328,18 @@ if sys.platform == "win32":
             "if ($cur.IsOffscreen -or (-not $cur.IsEnabled) -or $rect.Width -lt 40 -or $rect.Height -lt 15) {\n"
             "  Write-Output 'ERR|HIDDEN'; exit 0\n"
             "}\n"
+            f"if (-not {focus_flag}) {{ Write-Output ('OK|FOUND|' + $matchedName); exit 0 }}\n"
             "$vp = $null\n"
             "if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {\n"
             "  $val = [string]$vp.Current.Value\n"
             "  if ($val.Trim().Length -gt 0) { Write-Output 'ERR|DRAFT_PRESENT'; exit 0 }\n"
             "}\n"
-            "if ($cur.HasKeyboardFocus) { Write-Output 'OK|ALREADY_FOCUSED'; exit 0 }\n"
+            "if ($cur.HasKeyboardFocus) { Write-Output ('OK|ALREADY_FOCUSED|' + $matchedName); exit 0 }\n"
             "$el.SetFocus()\n"
             "Start-Sleep -Milliseconds 70\n"
-            "if ($el.Current.HasKeyboardFocus) { Write-Output 'OK|UIA_SET_FOCUS'; exit 0 }\n"
+            "if ($el.Current.HasKeyboardFocus) { Write-Output ('OK|UIA_SET_FOCUS|' + $matchedName); exit 0 }\n"
             "$foc = [System.Windows.Automation.AutomationElement]::FocusedElement\n"
-            "if ($foc -and $foc.Current.Name -eq 'Message input') { Write-Output 'OK|UIA_SET_FOCUS'; exit 0 }\n"
+            "if ($foc -and ($names -contains [string]$foc.Current.Name)) { Write-Output ('OK|UIA_SET_FOCUS|' + [string]$foc.Current.Name); exit 0 }\n"
             "Write-Output 'ERR|FOCUS_FAILED'\n"
         )
         enc = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
@@ -273,10 +356,18 @@ if sys.platform == "win32":
             return {"ok": False, "reason": f"UIA 检测失败: {str(exc)[:100]}"}
         out_lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
         status_line = out_lines[-1] if out_lines else ""
-        if status_line == "OK|ALREADY_FOCUSED":
-            return {"ok": True, "focus_method": "uia_already_focused"}
-        if status_line == "OK|UIA_SET_FOCUS":
-            return {"ok": True, "focus_method": "uia_set_focus"}
+        if status_line.startswith("OK|ALREADY_FOCUSED"):
+            _LAST_GOOD_HWND = int(hwnd)
+            matched = status_line.split("|", 2)[2] if status_line.count("|") >= 2 else ""
+            return {"ok": True, "focus_method": "uia_already_focused", "matched_name": matched}
+        if status_line.startswith("OK|UIA_SET_FOCUS"):
+            _LAST_GOOD_HWND = int(hwnd)
+            matched = status_line.split("|", 2)[2] if status_line.count("|") >= 2 else ""
+            return {"ok": True, "focus_method": "uia_set_focus", "matched_name": matched}
+        if status_line.startswith("OK|FOUND"):
+            _LAST_GOOD_HWND = int(hwnd)
+            matched = status_line.split("|", 2)[2] if status_line.count("|") >= 2 else ""
+            return {"ok": True, "focus_method": "uia_probe", "matched_name": matched}
         reason_map = {
             "ERR|NO_COMPOSER": "对话栏未展开或未找到输入框，保持对话栏原状（未使用 Ctrl+L）",
             "ERR|HIDDEN": "对话输入框当前隐藏或不可用，保持对话栏原状（未使用 Ctrl+L）",
@@ -540,31 +631,57 @@ def _dispatch_macos(command_text: str, *, allow_hotkey_fallback: bool = False) -
         return {"dispatched": False, "method": "macos_osascript", "reason": str(exc)[:120]}
 
 
+def probe_composer_uia() -> dict[str, Any]:
+    """Non-intrusive health probe checking whether an Antigravity composer input is discoverable via UIA."""
+    if sys.platform != "win32":
+        return {"supported": False, "ok": False, "reason": f"os={sys.platform}"}
+    hwnd, exe_path, title = _win32_foreground_hwnd_info()
+    target_hwnd = hwnd if is_antigravity_window(exe_path, title) else _LAST_GOOD_HWND
+    if not target_hwnd:
+        return {"supported": True, "ok": False, "reason": "no_foreground_antigravity_window"}
+    res = _win32_uia_focus_composer(target_hwnd, focus=False)
+    return {"supported": True, "hwnd": target_hwnd, **res}
+
+
 def dispatch_composer_compact(
     command_text: str = "/compact",
     *,
     allow_hotkey_fallback: bool = False,
     require_idle_input_sec: float = 0.0,
+    transcript_path: str | Path | None = None,
+    verify_checkpoint_sec: float = 0.0,
 ) -> dict[str, Any]:
     """Dispatch `/compact` into Antigravity's active chat composer via safe UIA direct focus.
 
     Never sends `Ctrl+L` by default (`allow_hotkey_fallback=False`), preventing Antigravity's
     `toggleChatFocus` shortcut from closing/collapsing an already-focused chat sidebar.
+    When `transcript_path` and `verify_checkpoint_sec > 0` are provided, polls transcript.jsonl
+    after sending to confirm that a new `CHECKPOINT` compaction step was actually created.
     """
     if os.environ.get("BILLION_CONTEXT_NO_GUI_SEND") == "1":
         return {"dispatched": False, "method": "disabled_env", "reason": "测试/无头环境已禁用自动键入"}
 
     cmd = str(command_text or "/compact").strip() or "/compact"
+    before_cp = count_transcript_checkpoints(transcript_path) if (transcript_path and verify_checkpoint_sec > 0) else 0
 
     if sys.platform == "win32":
         try:
-            return _dispatch_windows(
+            res = _dispatch_windows(
                 cmd,
                 allow_hotkey_fallback=allow_hotkey_fallback,
                 require_idle_input_sec=require_idle_input_sec,
             )
         except Exception as exc:
             return {"dispatched": False, "method": "win32_composer_uia", "reason": str(exc)[:120]}
-    if sys.platform == "darwin":
-        return _dispatch_macos(cmd, allow_hotkey_fallback=allow_hotkey_fallback)
-    return {"dispatched": False, "method": "unsupported_os", "reason": f"当前系统 ({sys.platform}) 请手动粘贴发送 /compact"}
+    elif sys.platform == "darwin":
+        res = _dispatch_macos(cmd, allow_hotkey_fallback=allow_hotkey_fallback)
+    else:
+        return {"dispatched": False, "method": "unsupported_os", "reason": f"当前系统 ({sys.platform}) 请手动粘贴发送 /compact"}
+
+    if res.get("dispatched") and transcript_path and verify_checkpoint_sec > 0:
+        res["checkpoint_verify"] = verify_compact_checkpoint(
+            transcript_path,
+            before_cp,
+            wait_sec=verify_checkpoint_sec,
+        )
+    return res

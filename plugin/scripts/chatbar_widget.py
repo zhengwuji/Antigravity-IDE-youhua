@@ -591,8 +591,44 @@ _BRAIN_SCAN_STATE: dict[str, Any] = {
 }
 
 
+_EXE_TO_SURFACE_DIR: dict[str, str] = {
+    "antigravity.exe": "antigravity",
+    "antigravity ide.exe": "antigravity-ide",
+}
+
+
+def resolve_app_data_dir_for_exe(exe_name: str) -> Path | None:
+    """Map an active Antigravity host executable name to its matching `~/.gemini/<surface>` dir if active."""
+    surface = _EXE_TO_SURFACE_DIR.get((exe_name or "").strip().lower())
+    if not surface:
+        return None
+    cand = Path.home() / ".gemini" / surface
+    if (cand / "brain").exists() or (cand / "plugin_data" / "billion-context").exists():
+        return cand
+    return None
+
+
+def get_foreground_surface_app_data_dir() -> Path | None:
+    """Return matching app_data_dir for the currently focused Antigravity window (if multi-surface)."""
+    if sys.platform != "win32" or os.environ.get("ANTIGRAVITY_APP_DATA_DIR"):
+        return None
+    if not _init_win32_api():
+        return None
+    try:
+        fg_hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        if not fg_hwnd:
+            return None
+        return resolve_app_data_dir_for_exe(_get_hwnd_process_name(fg_hwnd))
+    except Exception:
+        return None
+
+
 def _resolve_brain_dirs() -> list[Path]:
-    """Resolve all active Antigravity brain directories (single dir when ANTIGRAVITY_APP_DATA_DIR is set)."""
+    """Resolve active Antigravity brain directories (preferring foreground window's surface when dual-running)."""
+    if not os.environ.get("ANTIGRAVITY_APP_DATA_DIR"):
+        fg_app = get_foreground_surface_app_data_dir()
+        if fg_app is not None and (fg_app / "brain").exists():
+            return [fg_app / "brain"]
     return [d / "brain" for d in candidate_app_data_dirs() if (d / "brain").exists()]
 
 
@@ -1510,14 +1546,22 @@ class ContextEstimatorApp:
             self._show_toast(f"生成失败: {exc}", is_err=True)
 
     def _compute_live_data_sig(self) -> tuple[Any, ...]:
-        """Cheap stat signature of ACP SQLite DB + current transcript + brain root to skip unchanged full polls."""
-        db_path = getattr(self.store, "db_path", None)
+        """Cheap stat signature of ACP SQLite DB + current transcript + active brain root(s)."""
+        fg_app = get_foreground_surface_app_data_dir()
+        target_store = self.store
+        if fg_app is not None and not os.environ.get("ANTIGRAVITY_APP_DATA_DIR"):
+            fg_data = fg_app / "plugin_data" / "billion-context"
+            if fg_data.exists() and fg_data.resolve() != self.store.data_dir.resolve():
+                if self.data_dir.resolve() == default_data_dir().resolve():
+                    self.store = ACPStore(data_dir=fg_data)
+                    target_store = self.store
+        db_path = getattr(target_store, "db_path", None)
         db_sig = _stat_sig(Path(db_path)) if db_path else None
         wal_sig = _stat_sig(Path(f"{db_path}-wal")) if db_path else None
         tpath = _BRAIN_SCAN_STATE.get("newest_tpath")
         tx_sig = _stat_sig(tpath) if isinstance(tpath, Path) else None
         brain_sigs = tuple((str(d), _stat_sig(d)) for d in _resolve_brain_dirs())
-        return (db_sig, wal_sig, tx_sig, brain_sigs)
+        return (str(target_store.data_dir), db_sig, wal_sig, tx_sig, brain_sigs)
 
     def _poll_once(self, *, force: bool = False) -> bool:
         """Poll snapshot with hidden-state pause and mtime signature gating. Returns True if refreshed."""

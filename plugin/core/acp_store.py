@@ -2991,6 +2991,10 @@ class ACPStore:
                 "pins": [],
                 "unfolded_compressible_ranges": [],
                 "hints": [],
+                "bloat_top5": [],
+                "wal_history": guard.list_edit_wal(conversation_id=None, limit=5),
+                "lessons": guard.list_auto_lessons(workspace_key="", limit=5),
+                "force_skeleton_paths": list(settings.get("force_skeleton_paths") or []),
             }
 
         cid = status["conversation_id"]
@@ -3158,6 +3162,10 @@ class ACPStore:
             "pins": status.get("pins", [])[:15],
             "unfolded_compressible_ranges": status.get("unfolded_compressible_ranges", []),
             "hints": status.get("hints", []),
+            "bloat_top5": guard.get_bloat_top5(cid),
+            "wal_history": guard.list_edit_wal(conversation_id=cid, limit=5),
+            "lessons": guard.list_auto_lessons(workspace_key=str((sess or {}).get("workspace_key") or ""), limit=5),
+            "force_skeleton_paths": list(settings.get("force_skeleton_paths") or []),
         }
 
     def build_memory_rehydration_block(self, conversation_id: str, max_chars: int = 6000) -> str:

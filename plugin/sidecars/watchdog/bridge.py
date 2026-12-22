@@ -117,25 +117,90 @@ def handle_action(
         sw_res["rehydration_ready"] = True
         sw_res["compact_command"] = "/compact"
         if bool(args.get("dispatch_compact", False)):
+            sess = store.resolve_session(cid) if cid != "__empty__" else None
+            tx_path = sess.get("transcript_path") if sess else None
             if callable(dispatch_fn):
                 sw_res["compact_dispatch"] = dispatch_fn("/compact")
             else:
-                sw_res["compact_dispatch"] = dispatch_composer_compact("/compact", allow_hotkey_fallback=False)
+                sw_res["compact_dispatch"] = dispatch_composer_compact(
+                    "/compact",
+                    allow_hotkey_fallback=False,
+                    transcript_path=tx_path,
+                    verify_checkpoint_sec=float(args.get("verify_checkpoint_sec") or 0.0),
+                )
         else:
             sw_res["compact_dispatch"] = {"dispatched": False, "method": "skipped", "reason": "未请求自动发送"}
         snap = store.get_estimator_snapshot(conversation_id=cid)
         snap["action_result"] = sw_res
         return snap
 
+    if action == "app_rollback_edit":
+        wal_id = args.get("wal_id") or None
+        rb_res = guard.rollback_apply_edits(wal_id=wal_id, conversation_id=None if cid == "__empty__" else cid)
+        snap = store.get_estimator_snapshot(conversation_id=cid)
+        snap["action_result"] = rb_res
+        return snap
+
+    if action == "app_add_skeleton_rule":
+        raw_path = str(args.get("path") or "").strip()
+        if not raw_path:
+            raise ValueError("Missing path for app_add_skeleton_rule")
+        rule_res = guard.add_force_skeleton_path(raw_path)
+        snap = store.get_estimator_snapshot(conversation_id=cid)
+        snap["action_result"] = rule_res
+        return snap
+
+    if action == "app_remove_skeleton_rule":
+        raw_path = str(args.get("path") or "").strip()
+        rule_res = guard.remove_force_skeleton_path(raw_path)
+        snap = store.get_estimator_snapshot(conversation_id=cid)
+        snap["action_result"] = rule_res
+        return snap
+
     raise ValueError(f"Unknown action: {action}")
 
 
-def main() -> None:
-    if hasattr(sys.stdout, "reconfigure"):
+def _serve_loop() -> None:
+    """Persistent JSON-Lines worker loop reusing ACPStore instances across Sidecar polls."""
+    stores: dict[str, ACPStore] = {}
+    for line in sys.stdin:
+        raw = line.strip()
+        if not raw:
+            continue
+        req_id: Any = None
         try:
-            sys.stdout.reconfigure(encoding="utf-8")
-        except Exception:
-            pass
+            req = json.loads(raw)
+            if not isinstance(req, dict):
+                raise ValueError("Request must be a JSON object")
+            req_id = req.get("id")
+            action = str(req.get("action") or "snapshot")
+            args = req.get("args") or {}
+            if not isinstance(args, dict):
+                args = {}
+            data_dir = req.get("data_dir") or None
+            store_key = str(data_dir or "__default__")
+            store = stores.get(store_key)
+            if store is None:
+                store = ACPStore(data_dir=data_dir)
+                stores[store_key] = store
+            res = handle_action(store, action, args)
+            out_obj = {"id": req_id, "ok": True, "result": res}
+        except Exception as exc:
+            out_obj = {"id": req_id, "ok": False, "error": str(exc)}
+        sys.stdout.write(json.dumps(out_obj, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+
+def main() -> None:
+    for stream in (sys.stdin, sys.stdout):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8")
+            except Exception:
+                pass
+    if "--serve" in sys.argv[1:]:
+        _serve_loop()
+        return
     raw = sys.stdin.read().strip()
     req = json.loads(raw) if raw else {}
     action = str(req.get("action") or "snapshot")

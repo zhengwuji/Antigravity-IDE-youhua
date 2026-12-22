@@ -1,5 +1,17 @@
 # 更新日志 (Changelog)
 
+## v4.0.1 (2026-12-22)
+
+### Sidecar 常驻 Worker + 多客户端联合体检 + 膨胀 Top 5 / WAL 回退 / 自动经验沉淀
+- **Sidecar 常驻 Python JSON-Lines Worker（`sidecars/watchdog/main.mjs`、`bridge.py`）**：将 1.5s 轮询与操作由每次冷启动 `spawn(python)` 改为复用单常驻子进程（保留旧一次性 stdin 兼容，异常/超时自动重启）。
+- **UIA 自动 `/compact` 多语言兼容与 `CHECKPOINT` 闭环确认（`composer_dispatch.py`、`guard_engine.py`）**：扩展中英文输入框与容器特征兜底，缓存上次命中 `hwnd`，新增 `probe_composer_uia()` 与 `verify_compact_checkpoint()` 确认真实生成新 `CHECKPOINT`。
+- **多客户端目录修复与挂件按前台窗口切换数据源（`acp_store.py`、`chatbar_widget.py`）**：新增 `candidate_app_data_dirs()`、优化 `default_app_data_dir()` 优先级，移除挂件环境变量污染，新增 `--app-data-dir`，双开时自动跟随前台窗口 `exe` 切换目录。
+- **控制台新增「本轮膨胀 Top 5」「WAL 一键回退」「Auto-Lessons 自动经验沉淀」与 `>150k` 读图软提醒（`dashboard.html`、`guard_engine.py`、`hook_runner.py`、`acp_store.py`）**。
+- **`bili.py doctor` 升级为多客户端联合体检**：同步检查 `antigravity` / `antigravity-ide` / `antigravity-cli` 三目录、`agentapi` 与 UIA 探测状态。
+- 对齐 `README.md` 18+ 语言骨架及悬浮挂件相关说明（注：v3.7 曾短暂移除的悬浮挂件已在后续版本恢复并持续维护）。
+
+---
+
 ## v4.0.0 (2026-12-09)
 
 ### 极致自动压缩闭环：18 语言源头 Skeleton 强控 + 空闲超阈值自动真 `/compact`

@@ -185,6 +185,10 @@ def handle_session_start(store: ACPStore, payload: dict[str, Any]) -> dict[str, 
             f"from `{latest_cp['conversation_id']}`{goal_hint}. "
             "Call `handoff_checkpoint(action='latest')` or `ctx_rescue` if resuming earlier work."
         )
+    recent_lessons = guard.list_auto_lessons(workspace_key=ws_key, limit=3) if settings.get("auto_lessons", True) else []
+    if recent_lessons:
+        lsn_txt = "; ".join(f"{l['symptom'][:60]} -> {l['fix_hint'][:60]}" for l in recent_lessons)
+        lines.append(f"Auto-Lessons (recent fixes): {lsn_txt}")
     lines.append("</acp-session>")
     return {"injectSteps": [_make_system_step("\n".join(lines))]}
 
@@ -258,7 +262,27 @@ def handle_pre_tool_use(store: ACPStore, payload: dict[str, Any]) -> dict[str, A
         guard.update_lease(cid, phase="TOOL_RUNNING", detail=tname, workspace_key=ws_key)
 
     if tname in ("read_file", "view_file") and cid:
-        return guard.evaluate_pre_read(cid, targs)
+        res = guard.evaluate_pre_read(cid, targs)
+        if isinstance(res, dict) and res.get("image_highwater") and res.get("warning"):
+            try:
+                now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                with store._connect() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO plugin_settings (key, value_json, updated_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                        """,
+                        (
+                            f"_img_warn_{cid}",
+                            json.dumps({"ts": time.time(), "msg": str(res["warning"])}, ensure_ascii=False),
+                            now_iso,
+                        ),
+                    )
+            except Exception:
+                pass
+            return {"decision": "allow"}
+        return res
 
     if tname == "run_command":
         settings = guard.get_settings()
@@ -311,6 +335,57 @@ def handle_post_tool_use(store: ACPStore, payload: dict[str, Any]) -> dict[str, 
         cmd_s = str(targs.get("CommandLine") or "")
         if any(k in cmd_s for k in ("pytest", "unittest", "npm test", "cargo test", "go test")):
             test_status = f"FAIL ({err_str[:60]})" if err_str else "PASS"
+        # Auto-Lesson capture: remember fail -> edit -> exit 0 loops (zero LLM)
+        if guard.get_settings().get("auto_lessons", True):
+            ws_key_l = normalize_workspace_key(payload.get("workspacePaths") or [], payload.get("cwd"))
+            p_key = f"_pending_fail_{cid}"
+            try:
+                with store._connect() as conn_l:
+                    prow = conn_l.execute("SELECT value_json FROM plugin_settings WHERE key = ?", (p_key,)).fetchone()
+                if err_str:
+                    with store._connect() as conn_l:
+                        conn_l.execute(
+                            """
+                            INSERT INTO plugin_settings (key, value_json, updated_at)
+                            VALUES (?, ?, ?)
+                            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                            """,
+                            (
+                                p_key,
+                                json.dumps({"cmd": cmd_s[:100], "err": err_str[:120], "file": mod_file or "", "ts": time.time()}, ensure_ascii=False),
+                                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            ),
+                        )
+                elif prow:
+                    prev_fail = json.loads(prow["value_json"])
+                    if isinstance(prev_fail, dict) and (time.time() - float(prev_fail.get("ts") or 0)) <= 1800:
+                        guard.record_auto_lesson(
+                            conversation_id=cid,
+                            workspace_key=ws_key_l,
+                            symptom=f"{prev_fail.get('cmd', '')} 报错: {prev_fail.get('err', '')}",
+                            fix_hint=f"修复后运行 `{cmd_s[:80]}` 通过",
+                            file_hint=str(prev_fail.get("file") or ""),
+                        )
+                    with store._connect() as conn_l:
+                        conn_l.execute("DELETE FROM plugin_settings WHERE key = ?", (p_key,))
+            except Exception:
+                pass
+    elif mod_file and guard.get_settings().get("auto_lessons", True):
+        # Attach last modified file hint onto any pending command failure
+        p_key = f"_pending_fail_{cid}"
+        try:
+            with store._connect() as conn_l:
+                prow = conn_l.execute("SELECT value_json FROM plugin_settings WHERE key = ?", (p_key,)).fetchone()
+                if prow:
+                    prev_fail = json.loads(prow["value_json"])
+                    if isinstance(prev_fail, dict):
+                        prev_fail["file"] = mod_file
+                        conn_l.execute(
+                            "UPDATE plugin_settings SET value_json = ? WHERE key = ?",
+                            (json.dumps(prev_fail, ensure_ascii=False), p_key),
+                        )
+        except Exception:
+            pass
 
     guard.update_lease(
         cid,
@@ -505,6 +580,20 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
                         + auto_dispatch_note
                     )
                 )
+        except Exception:
+            pass
+
+    # Check pending high-water (>150k) image read warning (UI-only, zero prefix pollution)
+    if settings.get("image_highwater_warn", True) and cid:
+        try:
+            w_key = f"_img_warn_{cid}"
+            with store._connect() as conn:
+                w_row = conn.execute("SELECT value_json FROM plugin_settings WHERE key = ?", (w_key,)).fetchone()
+                if w_row:
+                    conn.execute("DELETE FROM plugin_settings WHERE key = ?", (w_key,))
+                    w_obj = json.loads(w_row["value_json"])
+                    if isinstance(w_obj, dict) and w_obj.get("msg") and (time.time() - float(w_obj.get("ts") or 0)) <= 600:
+                        injected.append(_make_ui_only_step(f"> 🖼️ {w_obj['msg']}（仅用户可见，零上下文污染）"))
         except Exception:
             pass
 

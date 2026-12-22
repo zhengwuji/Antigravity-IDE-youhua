@@ -18,46 +18,130 @@ const BRIDGE_PY = join(__dirname, 'bridge.py');
 const WATCHDOG_PY = join(__dirname, 'watchdog_sidecar.py');
 const PYTHON_EXE = process.env.BILLION_CONTEXT_PYTHON || 'python';
 
-function callBridge(action, args = {}, timeoutMs = 12000) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(PYTHON_EXE, [BRIDGE_PY], {
+class BridgeWorker {
+  constructor(pythonExe, bridgePy) {
+    this.pythonExe = pythonExe;
+    this.bridgePy = bridgePy;
+    this.child = null;
+    this.stdoutBuf = '';
+    this.stderrTail = '';
+    this.nextId = 1;
+    this.pending = new Map();
+    this.lastCrashMs = 0;
+  }
+
+  _rejectAll(err) {
+    for (const [, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+  }
+
+  _ensureStarted() {
+    if (this.child && !this.child.killed && this.child.exitCode === null) {
+      return this.child;
+    }
+    const child = spawn(this.pythonExe, [this.bridgePy, '--serve'], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
-    let out = '';
-    let err = '';
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try { child.kill(); } catch (_) {}
-      reject(new Error(`bridge timeout after ${timeoutMs}ms (${action})`));
-    }, timeoutMs);
-    child.stdout.on('data', (d) => { out += d.toString('utf-8'); });
-    child.stderr.on('data', (d) => { err += d.toString('utf-8'); });
-    child.on('error', (e) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(e);
+    this.child = child;
+    this.stdoutBuf = '';
+    this.stderrTail = '';
+
+    child.stdout.setEncoding('utf-8');
+    child.stdout.on('data', (chunk) => {
+      this.stdoutBuf += chunk;
+      let nlIdx;
+      while ((nlIdx = this.stdoutBuf.indexOf('\n')) !== -1) {
+        const line = this.stdoutBuf.slice(0, nlIdx).trim();
+        this.stdoutBuf = this.stdoutBuf.slice(nlIdx + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch (e) {
+          continue;
+        }
+        const entry = this.pending.get(msg.id);
+        if (!entry) continue;
+        this.pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.ok) {
+          entry.resolve(msg.result);
+        } else {
+          entry.reject(new Error(String(msg.error || 'bridge worker error')));
+        }
+      }
     });
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (code !== 0) {
-        reject(new Error(err.trim() || `bridge exited with code ${code}`));
+
+    child.stderr.setEncoding('utf-8');
+    child.stderr.on('data', (chunk) => {
+      this.stderrTail = (this.stderrTail + chunk).slice(-800);
+    });
+
+    const onExit = (reason) => {
+      if (this.child === child) {
+        this.child = null;
+        this.lastCrashMs = Date.now();
+      }
+      const detail = this.stderrTail.trim();
+      this._rejectAll(new Error(detail || reason));
+    };
+
+    child.on('error', (err) => onExit(`bridge worker spawn error: ${err.message}`));
+    child.on('close', (code) => onExit(`bridge worker exited with code ${code}`));
+    return child;
+  }
+
+  call(action, args = {}, timeoutMs = 12000) {
+    return new Promise((resolve, reject) => {
+      let child;
+      try {
+        child = this._ensureStarted();
+      } catch (err) {
+        reject(err);
         return;
       }
+      const id = this.nextId++;
+      const timer = setTimeout(() => {
+        if (!this.pending.has(id)) return;
+        this.pending.delete(id);
+        reject(new Error(`bridge timeout after ${timeoutMs}ms (${action})`));
+        // Restart wedged worker cleanly on timeout
+        if (this.child === child) {
+          try { child.kill(); } catch (_) {}
+          this.child = null;
+        }
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
       try {
-        resolve(JSON.parse(out || '{}'));
-      } catch (e) {
-        reject(new Error(`Invalid JSON from bridge: ${e.message}`));
+        child.stdin.write(JSON.stringify({ id, action, args }) + '\n');
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(err);
       }
     });
-    child.stdin.write(JSON.stringify({ action, args }));
-    child.stdin.end();
-  });
+  }
+
+  dispose() {
+    if (this.child) {
+      try { this.child.kill(); } catch (_) {}
+      this.child = null;
+    }
+    this._rejectAll(new Error('bridge worker disposed'));
+  }
+}
+
+const bridgeWorker = new BridgeWorker(PYTHON_EXE, BRIDGE_PY);
+process.on('exit', () => bridgeWorker.dispose());
+process.on('SIGTERM', () => { bridgeWorker.dispose(); process.exit(0); });
+process.on('SIGINT', () => { bridgeWorker.dispose(); process.exit(0); });
+
+function callBridge(action, args = {}, timeoutMs = 12000) {
+  return bridgeWorker.call(action, args, timeoutMs);
 }
 
 let watchdogBusy = false;

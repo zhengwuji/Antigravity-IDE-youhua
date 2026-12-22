@@ -1317,6 +1317,14 @@
         </div>
         <div id="bustList" style="font-size:11px;color:var(--text-ter);"></div>
       </div>
+
+      <div class="panel-box">
+        <div class="panel-head">
+          <span class="panel-title">本轮膨胀 Top 5</span>
+          <span id="lblBloatCount" class="mono" style="color:var(--text-dim);">0 项</span>
+        </div>
+        <div id="bloatTop5List" class="item-list"></div>
+      </div>
     </div>
 
     <!-- Pane 2: Session Rescue & Watchdog -->
@@ -1337,6 +1345,17 @@
         </div>
         <div id="watchdogList" class="item-list"></div>
       </div>
+
+      <div class="panel-box">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">最近批量编辑 (WAL 一键回退)</div>
+            <div class="panel-desc">展示最近 5 次 apply_edits 快照，可一键原子撤销整批跨文件改动。</div>
+          </div>
+          <span id="lblWalCount" class="mono" style="color:var(--text-dim);">0 条</span>
+        </div>
+        <div id="walHistoryList" class="item-list"></div>
+      </div>
     </div>
 
     <!-- Pane 3: LSM Memory Tree & FTS5 Vault Search -->
@@ -1351,6 +1370,14 @@
           <button id="btnVaultSearch" class="btn primary" type="button">检索</button>
         </div>
         <div id="memoryList" class="item-list"></div>
+      </div>
+
+      <div class="panel-box">
+        <div class="panel-head">
+          <span class="panel-title">自动经验沉淀 (Auto-Lessons)</span>
+          <span id="lblLessonCount" class="mono" style="color:var(--text-dim);">0 条</span>
+        </div>
+        <div id="lessonsList" class="item-list"></div>
       </div>
     </div>
 
@@ -1475,6 +1502,20 @@
             <span>常规窗口提示与死循环仅在 UI 显示，0 Token 污染前缀</span>
           </div>
           <input id="swZeroPrefix" class="switch" type="checkbox" checked />
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>自动经验沉淀 (Auto-Lessons)</strong>
+            <span>命令先失败后修复通过时自动提炼 1 行经验卡入 FTS5</span>
+          </div>
+          <input id="swAutoLessons" class="switch" type="checkbox" checked />
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>高水位 (&gt;150k) 读图软提醒</strong>
+            <span>超过 150k Token 直接读图时弹出非阻塞 UI 提醒（不拦截）</span>
+          </div>
+          <input id="swImageHighwaterWarn" class="switch" type="checkbox" checked />
         </div>
 
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;padding-top:4px;flex-wrap:wrap;">
@@ -2162,6 +2203,96 @@
         document.getElementById("swDiffRead").checked = cfg.diff_read === true;
         document.getElementById("swSecrets").checked = cfg.protect_secrets !== false;
         document.getElementById("swZeroPrefix").checked = cfg.zero_prefix_alerts !== false;
+        const swLs = document.getElementById("swAutoLessons");
+        if (swLs) swLs.checked = cfg.auto_lessons !== false;
+        const swImg = document.getElementById("swImageHighwaterWarn");
+        if (swImg) swImg.checked = cfg.image_highwater_warn !== false;
+
+        // Bloat Top 5 panel
+        const bloatItems = Array.isArray(data.bloat_top5) ? data.bloat_top5 : [];
+        const bloatLbl = document.getElementById("lblBloatCount");
+        const bloatEl = document.getElementById("bloatTop5List");
+        if (bloatLbl) bloatLbl.textContent = bloatItems.length + " 项";
+        if (bloatEl) {
+          bloatEl.innerHTML = bloatItems.length === 0
+            ? '<div style="font-size:11px;color:var(--text-ter);">暂无显著膨胀项。</div>'
+            : bloatItems.map((it) => {
+                const pEsc = esc(it.path || "");
+                const btnHtml = it.can_skeleton && it.path
+                  ? ('<button class="btn js-skel-rule" data-path="' + pEsc + '" data-pinned="' + (it.pinned ? "1" : "0") + '" type="button" style="padding:2px 8px;font-size:10px;">' + (it.pinned ? "移除骨架" : "加骨架") + '</button>')
+                  : '';
+                return '<div class="item-card"><div class="item-top"><div style="display:flex;align-items:center;gap:6px;min-width:0;">' +
+                  '<span class="tag">' + esc(it.tool_name || "tool") + '</span>' +
+                  '<strong style="font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(it.label || "") + '</strong></div>' +
+                  '<div style="display:flex;align-items:center;gap:6px;flex-shrink:0;"><span class="mono" style="font-size:11px;color:var(--amber);">~' + esc(fmtCompact(it.approx_tokens || 0)) + ' ×' + (it.hits || 1) + '</span>' + btnHtml + '</div></div></div>';
+              }).join("");
+          bloatEl.querySelectorAll(".js-skel-rule").forEach((btn) => {
+            btn.addEventListener("click", async () => {
+              const pathVal = btn.dataset.path || "";
+              const isPinned = btn.dataset.pinned === "1";
+              try {
+                const p = await callBackendAction(isPinned ? "app_remove_skeleton_rule" : "app_add_skeleton_rule", {
+                  conversation_id: state && state.conversation_id ? state.conversation_id : undefined,
+                  path: pathVal,
+                });
+                if (p) renderAll(p);
+                showToast(isPinned ? "已移除固定骨架规则" : "已加入固定骨架规则", false);
+              } catch (err) {
+                showToast("操作失败: " + err.message, true);
+              }
+            });
+          });
+        }
+
+        // WAL Edit History panel
+        const walItems = Array.isArray(data.wal_history) ? data.wal_history : [];
+        const walLbl = document.getElementById("lblWalCount");
+        const walEl = document.getElementById("walHistoryList");
+        if (walLbl) walLbl.textContent = walItems.length + " 条";
+        if (walEl) {
+          walEl.innerHTML = walItems.length === 0
+            ? '<div style="font-size:11px;color:var(--text-ter);">暂无 apply_edits WAL 快照记录。</div>'
+            : walItems.map((w) => {
+                const filesTxt = (w.files || []).slice(0, 3).join(", ") + ((w.file_count || 0) > 3 ? (" 等" + w.file_count + "文件") : "");
+                const rbBtn = w.rolled_back
+                  ? '<span class="tag">已回退</span>'
+                  : '<button class="btn js-wal-rb" data-wal="' + esc(w.wal_id) + '" type="button" style="padding:2px 8px;font-size:10px;">回退</button>';
+                return '<div class="item-card"><div class="item-top"><span class="mono" style="font-size:11px;">' + esc(w.wal_id) + '</span>' + rbBtn + '</div>' +
+                  '<div style="font-size:11px;color:var(--text-ter);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(filesTxt || "-") + ' · ' + esc(String(w.created_at || "").slice(11, 19)) + '</div></div>';
+              }).join("");
+          walEl.querySelectorAll(".js-wal-rb").forEach((btn) => {
+            btn.addEventListener("click", async () => {
+              const wid = btn.dataset.wal || "";
+              try {
+                const p = await callBackendAction("app_rollback_edit", {
+                  conversation_id: state && state.conversation_id ? state.conversation_id : undefined,
+                  wal_id: wid,
+                });
+                const ar = p && p.action_result ? p.action_result : {};
+                if (p) renderAll(p);
+                showToast(ar.ok ? ("已回退 " + (ar.files_restored || 0) + " 个文件") : ("回退失败: " + (ar.error || "未知错误")), !ar.ok);
+              } catch (err) {
+                showToast("回退失败: " + err.message, true);
+              }
+            });
+          });
+        }
+
+        // Auto-Lessons panel
+        const lessons = Array.isArray(data.lessons) ? data.lessons : [];
+        const lsnLbl = document.getElementById("lblLessonCount");
+        const lsnEl = document.getElementById("lessonsList");
+        if (lsnLbl) lsnLbl.textContent = lessons.length + " 条";
+        if (lsnEl) {
+          lsnEl.innerHTML = lessons.length === 0
+            ? '<div style="font-size:11px;color:var(--text-ter);">暂无自动沉淀的排错经验。</div>'
+            : lessons.map((l) => (
+                '<div class="item-card"><div class="item-top"><span class="tag ok">' + esc(l.lesson_id || "lsn") + ' · ×' + (l.hit_count || 1) + '</span>' +
+                '<span class="mono" style="font-size:10px;color:var(--text-dim);">' + esc(String(l.file_hint || "").split("/").pop()) + '</span></div>' +
+                '<div style="font-size:11px;color:var(--text-sec);">' + esc(l.symptom || "") + '</div>' +
+                '<div style="font-size:11px;color:var(--emerald);">→ ' + esc(l.fix_hint || "") + '</div></div>'
+              )).join("");
+        }
 
         updateTriggerBadge();
         reportSize();
@@ -2466,6 +2597,8 @@
       document.getElementById("swDiffRead").addEventListener("change", (e) => saveSettings({ diff_read: e.target.checked }));
       document.getElementById("swSecrets").addEventListener("change", (e) => saveSettings({ protect_secrets: e.target.checked }));
       document.getElementById("swZeroPrefix").addEventListener("change", (e) => saveSettings({ zero_prefix_alerts: e.target.checked }));
+      document.getElementById("swAutoLessons").addEventListener("change", (e) => saveSettings({ auto_lessons: e.target.checked }));
+      document.getElementById("swImageHighwaterWarn").addEventListener("change", (e) => saveSettings({ image_highwater_warn: e.target.checked }));
 
       document.getElementById("btnAuditPrefix").addEventListener("click", async () => {
         const wrap = document.getElementById("auditResultWrap");

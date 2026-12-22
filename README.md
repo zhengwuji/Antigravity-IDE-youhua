@@ -54,12 +54,14 @@
 - **12 路并发检查与 Swarm `--cli` 直调 (`run_checks` / `--cli`)**：支持 `concurrency`（1..8）、共享 150s 预算、`failFast`、`CI=1`、Windows 冗余 PowerShell 透明解包、1 行通过摘要 + 失败源码自动回填 + 信号/NTSTATUS 崩溃诊断；支持 `mcp_server.py --cli` / `bili.py cli`、`bili.py swarm-brief`、`bili.py mcp-config`、流式 `bili.py benchmark` 与 `SessionStart` 24KB 规则超限预警。
 
 ### 5. 全链路源头控膨护栏
-- **Python AST 骨架 & 4 档读限额**：盲读超大文件首读返回精准 AST 函数签名、类型注解与行号区间（二连读自动放行）；图片、PDF、音视频等二进制文件自动直通。
+- **18+ 语言骨架 & 4 档读限额**：盲读超大文件首读返回 `agy_outliners` 18+ 语言签名骨架与行号区间（二连读自动放行）；支持 `>150k` 高水位读图非阻塞 UI 提醒，以及从「本轮膨胀 Top 5」一键加入固定骨架规则。
 - **命令语义级 CLI 降噪（`≤ 8.8 KB`）**：针对 `git diff / status`、`pytest / unittest / vitest / cargo / go test` 及常见 Linter 输出做结构化压缩，折叠刷屏日志、**0% 丢弃报错堆栈**，全量日志归档至本地 FTS5 知识库。
 - **会话级 SHA-256 去重与安全脱敏**：同会话重复命令输出自动压缩为 ~15 Token `§ref` 引用；支持未改文件重复读去重与可选 `diff_read` 增量差异守卫；拦截 `.env` / 私钥直读并对日志密钥自动脱敏。
+- **自动经验沉淀 & WAL 可视化回退**：命令“先报错 → 修复 → `exit 0`”自动提炼 1 行经验卡写入 FTS5；控制台内置「最近批量编辑 (WAL 一键回退)」。
 
-### 6. Watchdog 看门狗 & 一键崩溃抢救
-- 后台 Sidecar 每 20 秒检测多会话心跳与修改文件，突发卡死或异常中断时一键生成并复制脱敏抢救简报 `acp_rescue.md`，粘贴到新对话即可原地接盘。
+### 6. Watchdog 看门狗、双客户端挂件与一键崩溃抢救
+- 后台 Sidecar 采用**常驻 Python JSON-Lines worker**（轮询 <5ms），每 20 秒检测多会话心跳与修改文件，突发卡死或异常中断时一键生成并复制脱敏抢救简报 `acp_rescue.md`。
+- 桌面悬浮挂件支持多客户端自动识别与 `--app-data-dir` 显式绑定，双开 Antigravity / Antigravity IDE 时自动跟随前台窗口切换数据源；`python bili.py doctor` 输出多客户端联合体检报告。
 
 ---
 

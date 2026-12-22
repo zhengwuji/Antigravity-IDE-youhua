@@ -101,10 +101,11 @@ def cmd_status(store: ACPStore, args: argparse.Namespace) -> int:
 
 def cmd_doctor(store: ACPStore, as_json: bool = True, workspace: str | None = None) -> int:
     import shutil
-    from core.acp_store import default_app_data_dir
+    from core.acp_store import candidate_app_data_dirs, default_app_data_dir
     from core.agy_compat import read_agy_config, resolve_host_compat
     from core.agy_snapshot import detect_oversized_workspace_rule_files
     from core.agy_utils import get_spill_stats
+    from core.composer_dispatch import probe_composer_uia
 
     installed_dir = installer.TARGET_DIR
     ui_html = PLUGIN_DIR / "ui" / "dashboard.html"
@@ -113,22 +114,58 @@ def cmd_doctor(store: ACPStore, as_json: bool = True, workspace: str | None = No
         p.name for p in (installed_dir / "rules").glob("*.local.md")
     ) if (installed_dir / "rules").is_dir() else []
 
-    # Bounded read-only local storage health scan across brain/
-    brain_dir = default_app_data_dir() / "brain"
-    brain_sessions = 0
-    brain_bytes = 0
-    if brain_dir.is_dir():
+    def _scan_brain(bdir: Path) -> tuple[int, int]:
+        cnt, total_b = 0, 0
+        if not bdir.is_dir():
+            return 0, 0
         try:
-            for idx, entry in enumerate(brain_dir.iterdir()):
+            for idx, entry in enumerate(bdir.iterdir()):
                 if idx >= 400:
                     break
                 if entry.is_dir():
-                    brain_sessions += 1
+                    cnt += 1
                     tx = entry / ".system_generated" / "logs" / "transcript.jsonl"
                     if tx.is_file():
-                        brain_bytes += tx.stat().st_size
+                        total_b += tx.stat().st_size
         except OSError:
             pass
+        return cnt, total_b
+
+    # Multi-surface joint health check (antigravity / antigravity-ide / antigravity-cli)
+    home_gemini = Path.home() / ".gemini"
+    active_app_dir = default_app_data_dir()
+    surfaces_report: list[dict[str, object]] = []
+    for sname in ("antigravity", "antigravity-ide", "antigravity-cli"):
+        sdir = home_gemini / sname
+        s_brain = sdir / "brain"
+        s_pd = sdir / "plugin_data" / "billion-context"
+        s_cnt, s_bytes = _scan_brain(s_brain)
+        s_wd_active = False
+        if (s_pd / "acp.db").is_file():
+            try:
+                s_store = ACPStore(data_dir=s_pd)
+                s_wd_active = bool(s_store.get_guard().get_watchdog_health().get("watchdog_active"))
+            except Exception:
+                s_wd_active = False
+        surfaces_report.append(
+            {
+                "surface": sname,
+                "path": str(sdir),
+                "exists": sdir.exists(),
+                "is_primary": sdir == active_app_dir,
+                "has_brain": s_brain.is_dir(),
+                "has_plugin_data": s_pd.is_dir(),
+                "sessions_scanned": s_cnt,
+                "transcript_mb": round(s_bytes / (1024 * 1024), 2),
+                "watchdog_active": s_wd_active,
+            }
+        )
+
+    # Bounded read-only local storage health scan across active brain/
+    brain_dir = active_app_dir / "brain"
+    brain_sessions, brain_bytes = _scan_brain(brain_dir)
+    guard = store.get_guard()
+    agentapi_cmd = guard.resolve_agentapi_executable()
 
     checks = {
         "version": PLUGIN_VERSION,
@@ -141,19 +178,23 @@ def cmd_doctor(store: ACPStore, as_json: bool = True, workspace: str | None = No
         "ui_bundle_exists": ui_html.exists(),
         "rg_available": bool(shutil.which("rg")),
         "rg_path": shutil.which("rg"),
+        "agentapi_available": bool(agentapi_cmd),
+        "composer_uia_probe": probe_composer_uia(),
         "spill_cache": get_spill_stats(),
         "agy_fast_config": read_agy_config(),
         "host_compat": resolve_host_compat(),
         "local_rule_overrides": local_rules,
         "oversized_workspace_rules": detect_oversized_workspace_rule_files(ws_dir),
+        "surfaces": surfaces_report,
+        "candidate_app_data_dirs": [str(p) for p in candidate_app_data_dirs()],
         "local_storage_health": {
             "brain_dir": str(brain_dir),
             "sessions_scanned": brain_sessions,
             "transcript_bytes": brain_bytes,
             "transcript_mb": round(brain_bytes / (1024 * 1024), 2),
         },
-        "watchdog_health": store.get_guard().get_watchdog_health(),
-        "settings": store.get_guard().get_settings(),
+        "watchdog_health": guard.get_watchdog_health(),
+        "settings": guard.get_settings(),
     }
     print(json.dumps(checks, indent=2, ensure_ascii=False))
     return 0

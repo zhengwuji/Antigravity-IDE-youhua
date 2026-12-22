@@ -2772,6 +2772,164 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
             # 4) Verify no import-time env pollution remains when ANTIGRAVITY_APP_DATA_DIR is unset
             self.assertNotIn("ANTIGRAVITY_APP_DATA_DIR", os.environ)
 
+    def test_v401_worker_bloat_wal_lessons_image_warn_and_doctor(self) -> None:
+        import json
+        import os
+        import subprocess
+        import sys
+        import time
+        from unittest import mock
+        from core import composer_dispatch as cd
+        from scripts import chatbar_widget as cw
+        from scripts import hook_runner as hr
+
+        store = ACPStore(data_dir=self.data_dir)
+        guard = store.get_guard()
+        cid = "conv-v401"
+        ws_dir = self.tmp_path / "ws401"
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        store.register_session(
+            conversation_id=cid,
+            transcript_path=str(self.tx_path),
+            artifact_dir=str(self.tmp_path / "art401"),
+            workspace_paths=[str(ws_dir)],
+            cwd=str(ws_dir),
+            model_name="gemini-4-neon-high",
+        )
+        ws_key = store.resolve_session(cid)["workspace_key"]
+
+        # 1) bridge.py --serve persistent JSON-Lines worker handles multiple requests and errors cleanly
+        bridge_py = Path(__file__).resolve().parent.parent / "plugin" / "sidecars" / "watchdog" / "bridge.py"
+        req_lines = "\n".join([
+            json.dumps({"id": 1, "action": "snapshot", "args": {"conversation_id": cid}, "data_dir": str(self.data_dir)}),
+            json.dumps({"id": 2, "action": "unknown_action_xyz", "args": {}, "data_dir": str(self.data_dir)}),
+            json.dumps({"id": 3, "action": "app_refresh_estimator", "args": {"conversation_id": cid}, "data_dir": str(self.data_dir)}),
+        ]) + "\n"
+        proc = subprocess.run(
+            [sys.executable, str(bridge_py), "--serve"],
+            input=req_lines,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            check=True,
+        )
+        replies = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+        self.assertEqual([r["id"] for r in replies], [1, 2, 3])
+        self.assertTrue(replies[0]["ok"])
+        self.assertFalse(replies[1]["ok"])
+        self.assertTrue(replies[2]["ok"])
+
+        # 2) CHECKPOINT post-dispatch verification
+        cp_tx = self.tmp_path / "cp_verify.jsonl"
+        cp_tx.write_text('{"type":"USER_INPUT","content":"hello"}\n', encoding="utf-8")
+        before_n = cd.count_transcript_checkpoints(cp_tx)
+        self.assertEqual(before_n, 0)
+        res_fail = cd.verify_compact_checkpoint(cp_tx, before_n, wait_sec=0.15, poll_sec=0.05)
+        self.assertFalse(res_fail["verified"])
+        with cp_tx.open("a", encoding="utf-8") as f:
+            f.write('{"type":"CHECKPOINT","content":"compacted"}\n')
+        res_ok = cd.verify_compact_checkpoint(cp_tx, before_n, wait_sec=0.5, poll_sec=0.05)
+        self.assertTrue(res_ok["verified"])
+        self.assertEqual(res_ok["after"], 1)
+
+        # 3) Bloat Top 5 + force_skeleton_paths pinned rule (strike 1 skeleton, strike 2 allow)
+        big_py = ws_dir / "sample_mod.py"
+        big_py.write_text("def alpha(x: int) -> int:\n    return x + 1\n" * 40, encoding="utf-8")
+        store.record_tool_telemetry(
+            conversation_id=cid,
+            step_index=1,
+            tool_name="read_file",
+            approx_tokens=3200,
+            summary=json.dumps({"Path": str(big_py)}),
+        )
+        top5 = guard.get_bloat_top5(cid)
+        self.assertGreaterEqual(len(top5), 1)
+        self.assertEqual(top5[0]["label"], "sample_mod.py")
+        guard.add_force_skeleton_path(str(big_py))
+        r1 = guard.evaluate_pre_read(cid, {"Path": str(big_py)})
+        self.assertEqual(r1["decision"], "deny")
+        self.assertIn("Pinned Skeleton Rule", r1["reason"])
+        r2 = guard.evaluate_pre_read(cid, {"Path": str(big_py)})
+        self.assertEqual(r2["decision"], "allow")
+        guard.remove_force_skeleton_path(str(big_py))
+
+        # 4) WAL history listing + rollback via bridge action
+        edit_file_p = ws_dir / "wal_demo.py"
+        edit_file_p.write_text("VALUE = 1\n", encoding="utf-8")
+        ap_res = guard.apply_edits(
+            edits=[{"path": str(edit_file_p), "hunks": [{"target": "VALUE = 1", "replacement": "VALUE = 99"}]}],
+            cwd=str(ws_dir),
+            conversation_id=cid,
+        )
+        self.assertTrue(ap_res["ok"])
+        self.assertEqual(edit_file_p.read_text(encoding="utf-8"), "VALUE = 99\n")
+        wal_list = guard.list_edit_wal(conversation_id=cid, limit=5)
+        self.assertGreaterEqual(len(wal_list), 1)
+        wid = wal_list[0]["wal_id"]
+        rb = guard.rollback_apply_edits(wal_id=wid, conversation_id=cid)
+        self.assertTrue(rb["ok"])
+        self.assertEqual(edit_file_p.read_text(encoding="utf-8"), "VALUE = 1\n")
+
+        # 5) Auto-Lessons capture on fail -> edit -> exit 0 loop
+        hr.handle_post_tool_use(store, {
+            "conversationId": cid,
+            "workspacePaths": [str(ws_dir)],
+            "cwd": str(ws_dir),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "python -m unittest"}},
+            "error": "AssertionError: boom",
+        })
+        hr.handle_post_tool_use(store, {
+            "conversationId": cid,
+            "workspacePaths": [str(ws_dir)],
+            "cwd": str(ws_dir),
+            "toolCall": {"name": "edit_file", "args": {"Path": str(edit_file_p)}},
+        })
+        hr.handle_post_tool_use(store, {
+            "conversationId": cid,
+            "workspacePaths": [str(ws_dir)],
+            "cwd": str(ws_dir),
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "python -m unittest"}},
+        })
+        lessons = guard.list_auto_lessons(workspace_key=ws_key, limit=5)
+        self.assertGreaterEqual(len(lessons), 1)
+        self.assertIn("AssertionError", lessons[0]["symptom"])
+
+        # 6) High-water (>150k) image read soft warning (allow + UI-only PreInvocation alert)
+        img_p = ws_dir / "shot.png"
+        img_p.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+        with store._connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET last_input_tokens = 160000, last_cache_read_tokens = 10000 WHERE conversation_id = ?",
+                (cid,),
+            )
+        img_pre = hr.handle_pre_tool_use(store, {
+            "conversationId": cid,
+            "toolCall": {"name": "read_file", "args": {"Path": str(img_p)}},
+        })
+        self.assertEqual(img_pre.get("decision"), "allow")
+        pre_inv = hr.handle_pre_invocation(store, {
+            "conversationId": cid,
+            "transcriptPath": str(self.tx_path),
+            "workspacePaths": [str(ws_dir)],
+            "cwd": str(ws_dir),
+            "invocationNumber": 0,
+        })
+        ui_texts = json.dumps(pre_inv, ensure_ascii=False)
+        self.assertIn("高水位读图提醒", ui_texts)
+
+        # 7) Foreground exe -> surface app_data_dir mapping
+        fake_home = self.tmp_path / "fg_home"
+        (fake_home / ".gemini" / "antigravity-ide" / "brain").mkdir(parents=True)
+        with mock.patch("pathlib.Path.home", return_value=fake_home):
+            self.assertEqual(cw.resolve_app_data_dir_for_exe("Antigravity IDE.exe"), fake_home / ".gemini" / "antigravity-ide")
+            self.assertIsNone(cw.resolve_app_data_dir_for_exe("chrome.exe"))
+
+        # 8) Dashboard UI contains new panel IDs and switches
+        ui_html = (Path(__file__).resolve().parent.parent / "plugin" / "ui" / "dashboard.html").read_text(encoding="utf-8")
+        for elem_id in ("bloatTop5List", "walHistoryList", "lessonsList", "swAutoLessons", "swImageHighwaterWarn"):
+            self.assertIn(elem_id, ui_html)
+
 
 if __name__ == "__main__":
     unittest.main()
