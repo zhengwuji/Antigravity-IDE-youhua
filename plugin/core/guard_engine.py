@@ -2353,6 +2353,176 @@ class GuardEngine:
                 pinged.append(cid)
         return {"evaluated": len(sessions), "pinged": pinged}
 
+    @staticmethod
+    def _parse_dispatch_state(raw_json: str | None) -> dict[str, dict[str, Any]]:
+        """Parse persisted `_auto_dispatch_state` supporting both legacy `{cid: ts}` and v4.0.2 dicts."""
+        out: dict[str, dict[str, Any]] = {}
+        if not raw_json:
+            return out
+        try:
+            raw_ds = json.loads(raw_json)
+        except Exception:
+            return out
+        if not isinstance(raw_ds, dict):
+            return out
+        for k, v in raw_ds.items():
+            cid = str(k)
+            if isinstance(v, (int, float)):
+                out[cid] = {
+                    "ts": float(v),
+                    "last_step_count": -1,
+                    "last_real_activity_idx": -1,
+                    "last_checkpoint_count": -1,
+                    "last_verified": None,
+                    "fail_streak": 0,
+                }
+            elif isinstance(v, dict):
+                out[cid] = {
+                    "ts": float(v.get("ts") or 0.0),
+                    "last_step_count": int(v.get("last_step_count", -1)),
+                    "last_real_activity_idx": int(v.get("last_real_activity_idx", -1)),
+                    "last_checkpoint_count": int(v.get("last_checkpoint_count", -1)),
+                    "last_verified": v.get("last_verified") if isinstance(v.get("last_verified"), bool) else None,
+                    "fail_streak": int(v.get("fail_streak") or 0),
+                }
+        return out
+
+    @staticmethod
+    def _step_text(step: dict[str, Any]) -> str:
+        parts: list[str] = []
+        for k in ("content", "text", "userInput", "message", "output", "response"):
+            val = step.get(k)
+            if isinstance(val, str) and val:
+                parts.append(val)
+        return "\n".join(parts)
+
+    @classmethod
+    def _is_compact_user_step(cls, step: dict[str, Any]) -> bool:
+        stype = str(step.get("type") or step.get("stepType") or "").upper()
+        if stype != "USER_INPUT":
+            return False
+        raw = cls._step_text(step)
+        m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", raw, flags=re.S | re.I)
+        txt = (m.group(1) if m else raw).strip()
+        return txt == "/compact" or txt.startswith("/compact ")
+
+    @classmethod
+    def inspect_compact_dispatch_safety(
+        cls,
+        steps: list[dict[str, Any]],
+        transcript_path: str | Path | None = None,
+        *,
+        now_ts: float | None = None,
+        eff_idle_sec: int = 10,
+        prev_state: dict[str, Any] | None = None,
+        check_file_mtime: bool = True,
+    ) -> dict[str, Any]:
+        """Verify whether it is safe to auto-dispatch `/compact` without looping or interrupting work."""
+        now = float(now_ts if now_ts is not None else time.time())
+        step_count = len(steps)
+        checkpoint_count = 0
+        last_checkpoint_idx = -1
+        last_compact_user_idx = -1
+        last_real_activity_idx = -1
+
+        bg_launch_re = re.compile(r"Tool is running as a background task with task id:\s*([^\s\"'<>]+)", re.I)
+        bg_done_re = re.compile(r'(?:sender=([^\s\"\'<>]+)|Task id\s+"([^"]+)")', re.I)
+        bg_kill_re = re.compile(r"(?:killed|terminated|cancelled|canceled)\s+(?:background\s+)?task", re.I)
+        launched_bg: dict[str, int] = {}
+        completed_bg: set[str] = set()
+
+        for i, step in enumerate(steps):
+            if not isinstance(step, dict):
+                continue
+            stype = str(step.get("type") or step.get("stepType") or "").upper()
+            text = cls._step_text(step)
+            if stype == "CHECKPOINT":
+                checkpoint_count += 1
+                last_checkpoint_idx = i
+                continue
+            if stype == "SYSTEM_MESSAGE":
+                for m_done in bg_done_re.finditer(text):
+                    tid = (m_done.group(1) or m_done.group(2) or "").strip()
+                    if tid:
+                        completed_bg.add(tid)
+                continue
+            if stype == "USER_INPUT" and cls._is_compact_user_step(step):
+                last_compact_user_idx = i
+                continue
+            last_real_activity_idx = i
+            if stype == "GENERIC" or "background task" in text.lower():
+                for m_bg in bg_launch_re.finditer(text):
+                    tid = m_bg.group(1).strip()
+                    if tid:
+                        launched_bg[tid] = i
+                if bg_kill_re.search(text):
+                    for m_done in bg_done_re.finditer(text):
+                        tid = (m_done.group(1) or m_done.group(2) or "").strip()
+                        if tid:
+                            completed_bg.add(tid)
+
+        # Only treat recently launched background tasks (last 25 steps and <= 1800s if timestamped) as active
+        pending_bg_tasks: list[str] = []
+        for tid, l_idx in launched_bg.items():
+            if tid in completed_bg:
+                continue
+            if (step_count - 1 - l_idx) > 25:
+                continue
+            raw_ts = steps[l_idx].get("created_at") or steps[l_idx].get("timestamp")
+            if isinstance(raw_ts, str) and raw_ts.strip():
+                try:
+                    dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    age_bg = now - dt.timestamp()
+                    if age_bg > 1800.0:
+                        continue
+                except Exception:
+                    pass
+            pending_bg_tasks.append(tid)
+
+        tx_active = False
+        if check_file_mtime and transcript_path:
+            try:
+                p = Path(transcript_path)
+                if p.is_file():
+                    age_file = now - p.stat().st_mtime
+                    if 0.0 <= age_file < float(eff_idle_sec):
+                        tx_active = True
+            except Exception:
+                pass
+
+        prev_act = int(prev_state.get("last_real_activity_idx", -1)) if isinstance(prev_state, dict) else -1
+        prev_verified = prev_state.get("last_verified") if isinstance(prev_state, dict) else None
+        prev_ts = float(prev_state.get("ts") or 0.0) if isinstance(prev_state, dict) else 0.0
+        prev_fail_streak = int(prev_state.get("fail_streak") or 0) if isinstance(prev_state, dict) else 0
+
+        sig = {
+            "step_count": step_count,
+            "checkpoint_count": checkpoint_count,
+            "last_checkpoint_idx": last_checkpoint_idx,
+            "last_compact_user_idx": last_compact_user_idx,
+            "last_real_activity_idx": last_real_activity_idx,
+            "pending_bg_tasks": pending_bg_tasks,
+        }
+
+        if tx_active:
+            return {"safe": False, "reason": "transcript_active", **sig}
+        if pending_bg_tasks:
+            return {"safe": False, "reason": "background_task_running", **sig}
+        if last_compact_user_idx > last_real_activity_idx:
+            return {"safe": False, "reason": "compact_already_queued", **sig}
+        if last_checkpoint_idx >= 0 and last_checkpoint_idx >= last_real_activity_idx:
+            return {"safe": False, "reason": "already_compacted", **sig}
+        if prev_ts > 0.0 and prev_act >= 0 and last_real_activity_idx <= prev_act:
+            reason = "circuit_broken" if prev_verified is False else "waiting_new_turn"
+            return {"safe": False, "reason": reason, **sig}
+        if prev_verified is False and prev_fail_streak >= 2 and (now - prev_ts) < 3600.0:
+            return {"safe": False, "reason": "circuit_broken", **sig}
+        if prev_ts > 0.0 and (now - prev_ts) < 600.0:
+            return {"safe": False, "reason": "cooldown", **sig}
+        return {"safe": True, "reason": "ok", **sig}
+
     def tick_auto_compact(
         self,
         now_ts: float | None = None,
@@ -2394,6 +2564,7 @@ class GuardEngine:
         any_interactive_busy = False
         most_recent_interactive_cid: str | None = None
         interactive_cids: set[str] = set()
+        interactive_steps_map: dict[str, list[dict[str, Any]]] = {}
         for ws_sess in sessions:
             cid = ws_sess["conversation_id"]
             sess_row = self.store.resolve_session(cid)
@@ -2403,22 +2574,20 @@ class GuardEngine:
             if is_subagent_transcript(steps):
                 continue
             interactive_cids.add(cid)
+            interactive_steps_map[cid] = steps
             if most_recent_interactive_cid is None:
                 most_recent_interactive_cid = cid
             if ws_sess.get("raw_phase") in ("LLM_INFLIGHT", "TOOL_RUNNING") and int(ws_sess.get("age_sec") or 0) < 180:
                 any_interactive_busy = True
 
-        # Load persisted auto-dispatch cooldown map `{cid: last_dispatch_ts}`
-        dispatch_state: dict[str, float] = {}
+        # Load persisted auto-dispatch state (supports legacy `{cid: ts}` and v4.0.2 safety metadata)
+        dispatch_state: dict[str, dict[str, Any]] = {}
         try:
             with self.store._connect() as conn:
                 drow = conn.execute(
                     "SELECT value_json FROM plugin_settings WHERE key = '_auto_dispatch_state'"
                 ).fetchone()
-            if drow and drow["value_json"]:
-                raw_ds = json.loads(drow["value_json"])
-                if isinstance(raw_ds, dict):
-                    dispatch_state = {str(k): float(v) for k, v in raw_ds.items() if isinstance(v, (int, float))}
+            dispatch_state = self._parse_dispatch_state(drow["value_json"] if drow else None)
         except Exception:
             dispatch_state = {}
 
@@ -2510,10 +2679,20 @@ class GuardEngine:
                 except Exception:
                     pass
 
-            # 3) Closed-loop idle over-threshold real `/compact` dispatch (strict active-tab + foreground safety gates)
+            # 3) Closed-loop idle over-threshold real `/compact` dispatch (strict active-tab + post-compact + bg-task safety gates)
             # Automatically accelerates idle threshold down to <= 8s at >= 88% high-watermark pressure
             eff_idle_sec = min(cfg_idle_sec, 8) if occ_pct >= 88.0 else cfg_idle_sec
-            last_dispatch_ts = float(dispatch_state.get(cid, 0.0))
+            prev_ds = dispatch_state.get(cid)
+            last_dispatch_ts = float(prev_ds.get("ts") or 0.0) if isinstance(prev_ds, dict) else 0.0
+            check_mtime = (dispatch_fn is None) or (os.environ.get("BILLION_CONTEXT_CHECK_MTIME") == "1")
+            safety = self.inspect_compact_dispatch_safety(
+                interactive_steps_map.get(cid, []),
+                ws_sess.get("transcript_path"),
+                now_ts=now,
+                eff_idle_sec=eff_idle_sec,
+                prev_state=prev_ds,
+                check_file_mtime=check_mtime,
+            )
             if (
                 dispatch_compact_on
                 and not dispatched_compact
@@ -2521,6 +2700,7 @@ class GuardEngine:
                 and cid == most_recent_interactive_cid
                 and eff_idle_sec <= int(ws_sess["age_sec"]) <= 900
                 and (now - last_dispatch_ts) >= 600.0
+                and safety.get("safe")
             ):
                 try:
                     if not sealed_now and not self.store.get_latest_checkpoint(conversation_id=cid):
@@ -2539,12 +2719,29 @@ class GuardEngine:
                         )
                     if isinstance(dres, dict) and dres.get("dispatched"):
                         cp_verify = dres.get("checkpoint_verify") if isinstance(dres.get("checkpoint_verify"), dict) else None
+                        verified_flag: bool | None = None
                         verify_suffix = ""
                         if cp_verify is not None:
-                            verify_suffix = " (checkpoint verified)" if cp_verify.get("verified") else " (checkpoint pending)"
-                        dispatch_state[cid] = now
+                            verified_flag = bool(cp_verify.get("verified"))
+                            verify_suffix = " (checkpoint verified)" if verified_flag else " (checkpoint pending - circuit broken)"
+                        prev_fails = int(prev_ds.get("fail_streak") or 0) if isinstance(prev_ds, dict) else 0
+                        new_fails = 0 if verified_flag is not False else (prev_fails + 1)
+                        dispatch_state[cid] = {
+                            "ts": now,
+                            "last_step_count": int(safety["step_count"]),
+                            "last_real_activity_idx": int(safety["last_real_activity_idx"]),
+                            "last_checkpoint_count": int(safety["checkpoint_count"]),
+                            "last_verified": verified_flag,
+                            "fail_streak": new_fails,
+                        }
                         # Keep only the 20 most recent entries to bound state size
-                        trimmed_ds = dict(sorted(dispatch_state.items(), key=lambda kv: kv[1], reverse=True)[:20])
+                        trimmed_ds = dict(
+                            sorted(
+                                dispatch_state.items(),
+                                key=lambda kv: float(kv[1].get("ts") or 0.0) if isinstance(kv[1], dict) else 0.0,
+                                reverse=True,
+                            )[:20]
+                        )
                         iso_now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
                         with self.store._connect() as conn:
                             conn.execute(
@@ -2755,6 +2952,37 @@ class GuardEngine:
         cur_ws = next((s for s in sessions if s.get("conversation_id") == conversation_id), None)
         if not cur_ws or cur_ws.get("phase") != "IDLE":
             return {"enabled": True, "threshold_pct": thresh_pct, "idle_sec": eff_idle, "occ_pct": round(occ_pct, 1), "remaining_sec": eff_idle, "state": "waiting_idle"}
+
+        # Reflect post-compact / queued / background-task / circuit-breaker guards honestly
+        try:
+            sess_row = self.store.resolve_session(conversation_id)
+            steps = self.store.read_transcript_steps(sess_row.get("transcript_path"), prefer_full=False) if sess_row else []
+            with self.store._connect() as conn:
+                drow = conn.execute(
+                    "SELECT value_json FROM plugin_settings WHERE key = '_auto_dispatch_state'"
+                ).fetchone()
+            prev_ds = self._parse_dispatch_state(drow["value_json"] if drow else None).get(conversation_id)
+            safety = self.inspect_compact_dispatch_safety(
+                steps,
+                sess_row.get("transcript_path") if sess_row else None,
+                now_ts=now,
+                eff_idle_sec=eff_idle,
+                prev_state=prev_ds,
+                check_file_mtime=(now_ts is None or os.environ.get("BILLION_CONTEXT_CHECK_MTIME") == "1"),
+            )
+            if not safety.get("safe") and safety.get("reason") != "cooldown":
+                return {
+                    "enabled": True,
+                    "threshold_pct": thresh_pct,
+                    "idle_sec": eff_idle,
+                    "occ_pct": round(occ_pct, 1),
+                    "age_sec": int(cur_ws.get("age_sec") or 0),
+                    "remaining_sec": None,
+                    "state": str(safety.get("reason")),
+                }
+        except Exception:
+            pass
+
         age_sec = int(cur_ws.get("age_sec") or 0)
         rem_sec = max(0, eff_idle - age_sec)
         return {

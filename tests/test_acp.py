@@ -2930,6 +2930,134 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         for elem_id in ("bloatTop5List", "walHistoryList", "lessonsList", "swAutoLessons", "swImageHighwaterWarn"):
             self.assertIn(elem_id, ui_html)
 
+    def test_compact_dispatch_anti_loop_and_bg_task_guards(self) -> None:
+        """Prevent infinite 10-min `/compact` re-dispatch & false-IDLE queueing during background tasks."""
+        import os
+        import scripts.hook_runner as hr
+
+        store = ACPStore(data_dir=self.data_dir)
+        guard = store.get_guard()
+        guard.update_settings({
+            "auto_compact": True,
+            "auto_compact_dispatch": True,
+            "auto_compact_threshold_pct": 80,
+            "auto_compact_idle_sec": 10,
+            "target_context_budget": 100000,
+        })
+        ws_dir = self.tmp_path / "ws_loop"
+        ws_dir.mkdir(exist_ok=True)
+        art_dir = self.tmp_path / "art_loop"
+        art_dir.mkdir(exist_ok=True)
+        tx = self.tmp_path / "tx_loop.jsonl"
+        cid = "conv-anti-loop"
+
+        def write_steps(steps: list[dict], age_sec: float = 30.0) -> None:
+            tx.write_text("\n".join(json.dumps(s, ensure_ascii=False) for s in steps) + "\n", encoding="utf-8")
+            old_t = time.time() - age_sec
+            os.utime(tx, (old_t, old_t))
+
+        base_steps = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nDo heavy task\n</USER_REQUEST>"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-4-neon-high", "input_tokens": 5000, "cache_read_tokens": 90000, "output_tokens": 400, "content": "Done."},
+        ]
+        write_steps(base_steps)
+        store.register_session(cid, transcript_path=str(tx), artifact_dir=str(art_dir), workspace_paths=[str(ws_dir)], cwd=str(ws_dir), model_name="gemini-4-neon-high")
+        guard.update_lease(cid, phase="IDLE", workspace_key=str(ws_dir))
+        now_t = time.time() + 100.0
+        with store._connect() as conn:
+            conn.execute("UPDATE watchdog_leases SET updated_wall_ts = ? WHERE conversation_id = ?", (now_t - 30.0, cid))
+
+        # 1) Active background task blocks dispatch even if lease says IDLE
+        bg_steps = base_steps + [
+            {"step_index": 2, "type": "GENERIC", "content": "Created At: 2026-12-22T12:00:00+08:00\nTool is running as a background task with task id: conv-anti-loop/task-99\n"},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Waiting for background task..."},
+        ]
+        write_steps(bg_steps)
+        sent: list[str] = []
+        r_bg = guard.tick_auto_compact(now_ts=now_t, dispatch_fn=lambda cmd: (sent.append(cmd) or {"dispatched": True}))
+        self.assertEqual(r_bg["dispatched_compact"], [])
+        self.assertEqual(guard.get_auto_compact_countdown(cid, now_ts=now_t)["state"], "background_task_running")
+
+        # 2) Background task completes via SYSTEM_MESSAGE -> allowed again
+        done_steps = bg_steps + [
+            {"step_index": 4, "type": "SYSTEM_MESSAGE", "content": "[Message] sender=conv-anti-loop/task-99 content=Task id \"conv-anti-loop/task-99\" completed"},
+            {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "All done!"},
+        ]
+        write_steps(done_steps)
+
+        # 3) Already-queued /compact USER_INPUT blocks re-dispatch
+        write_steps(done_steps + [{"step_index": 6, "type": "USER_INPUT", "content": "<USER_REQUEST>\n/compact \n</USER_REQUEST>"}])
+        r_q = guard.tick_auto_compact(now_ts=now_t, dispatch_fn=lambda cmd: (sent.append(cmd) or {"dispatched": True}))
+        self.assertEqual(r_q["dispatched_compact"], [])
+        self.assertEqual(guard.get_auto_compact_countdown(cid, now_ts=now_t)["state"], "compact_already_queued")
+
+        # 4) Already-compacted CHECKPOINT at tail blocks re-dispatch even on stale pre-compact tokens
+        cp_steps = done_steps + [{"step_index": 6, "type": "CHECKPOINT", "content": "# Resuming from a compaction"}]
+        write_steps(cp_steps)
+        r_cp = guard.tick_auto_compact(now_ts=now_t, dispatch_fn=lambda cmd: (sent.append(cmd) or {"dispatched": True}))
+        self.assertEqual(r_cp["dispatched_compact"], [])
+        self.assertIn(guard.get_auto_compact_countdown(cid, now_ts=now_t)["state"], ("below_threshold", "already_compacted"))
+        self.assertEqual(guard.inspect_compact_dispatch_safety(cp_steps, tx, now_ts=now_t, eff_idle_sec=10)["reason"], "already_compacted")
+
+        # 5) First real dispatch with unverified checkpoint trips circuit breaker; even +700s later does NOT loop!
+        write_steps(done_steps)
+        r_1 = guard.tick_auto_compact(
+            now_ts=now_t,
+            dispatch_fn=lambda cmd: (sent.append(cmd) or {"dispatched": True, "checkpoint_verify": {"verified": False}}),
+        )
+        self.assertEqual(r_1["dispatched_compact"], [cid])
+        self.assertEqual(len(sent), 1)
+        with store._connect() as conn:
+            conn.execute("UPDATE watchdog_leases SET updated_wall_ts = ? WHERE conversation_id = ?", (now_t + 700.0 - 30.0, cid))
+        r_2 = guard.tick_auto_compact(
+            now_ts=now_t + 700.0,
+            dispatch_fn=lambda cmd: (sent.append(cmd) or {"dispatched": True}),
+        )
+        self.assertEqual(r_2["dispatched_compact"], [])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(guard.get_auto_compact_countdown(cid, now_ts=now_t + 700.0)["state"], "circuit_broken")
+
+        # 6) New real user turn + planner response unlocks dispatch cleanly
+        next_steps = done_steps + [
+            {"step_index": 6, "type": "USER_INPUT", "content": "<USER_REQUEST>\nContinue next feature\n</USER_REQUEST>"},
+            {"step_index": 7, "type": "PLANNER_RESPONSE", "content": "Finished next feature."},
+        ]
+        write_steps(next_steps)
+        r_3 = guard.tick_auto_compact(
+            now_ts=now_t + 700.0,
+            dispatch_fn=lambda cmd: (sent.append(cmd) or {"dispatched": True, "checkpoint_verify": {"verified": True}}),
+        )
+        self.assertEqual(r_3["dispatched_compact"], [cid])
+        self.assertEqual(len(sent), 2)
+
+        # 7) Fresh transcript mtime blocks dispatch when mtime check is enabled
+        fresh_steps = next_steps + [
+            {"step_index": 8, "type": "USER_INPUT", "content": "<USER_REQUEST>\nMore work\n</USER_REQUEST>"},
+            {"step_index": 9, "type": "PLANNER_RESPONSE", "content": "Updated."},
+        ]
+        write_steps(fresh_steps, age_sec=1.0)
+        os.environ["BILLION_CONTEXT_CHECK_MTIME"] = "1"
+        try:
+            r_fresh = guard.tick_auto_compact(
+                now_ts=time.time(),
+                dispatch_fn=lambda cmd: (sent.append(cmd) or {"dispatched": True}),
+            )
+        finally:
+            os.environ.pop("BILLION_CONTEXT_CHECK_MTIME", None)
+        self.assertEqual(r_fresh["dispatched_compact"], [])
+
+        # 8) Stop hook with continuationActive=True keeps phase TOOL_RUNNING (never drops to false IDLE)
+        hr.handle_stop(store, {
+            "conversationId": cid,
+            "transcriptPath": str(tx),
+            "workspacePaths": [str(ws_dir)],
+            "cwd": str(ws_dir),
+            "continuationActive": True,
+        })
+        ws_after = next(s for s in guard.list_watchdog_sessions() if s["conversation_id"] == cid)
+        self.assertEqual(ws_after["raw_phase"], "TOOL_RUNNING")
+        self.assertIn("continuation_active", ws_after["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -765,7 +765,10 @@ def handle_stop(store: ACPStore, payload: dict[str, Any]) -> dict[str, Any]:
     )
     guard = store.get_guard()
     term_reason = str(payload.get("terminationReason") or "NO_TOOL_CALL")
-    guard.update_lease(cid, phase="IDLE", detail=f"stopped:{term_reason}")
+    if payload.get("continuationActive"):
+        guard.update_lease(cid, phase="TOOL_RUNNING", detail=f"continuation_active:{term_reason}")
+    else:
+        guard.update_lease(cid, phase="IDLE", detail=f"stopped:{term_reason}")
 
     status = store.get_status(conversation_id=cid, detail="compact")
     tel = status.get("telemetry", {})
