@@ -2712,6 +2712,66 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
             m_type.assert_called_once_with("/compact")
             self.assertEqual(m_key.call_count, 2)
 
+    def test_multi_surface_app_data_and_chatbar_brain_dirs(self) -> None:
+        import os
+        import time
+        from unittest import mock
+        from core.acp_store import candidate_app_data_dirs, default_app_data_dir, default_data_dir
+        from scripts import chatbar_widget as cw
+
+        fake_home = self.tmp_path / "home"
+        gem = fake_home / ".gemini"
+        app_dir = gem / "antigravity"
+        ide_dir = gem / "antigravity-ide"
+        (app_dir / "brain" / "app-conv" / ".system_generated" / "logs").mkdir(parents=True)
+        (ide_dir / "brain" / "ide-conv" / ".system_generated" / "logs").mkdir(parents=True)
+        (ide_dir / "plugin_data" / "billion-context").mkdir(parents=True)
+
+        app_tx = app_dir / "brain" / "app-conv" / ".system_generated" / "logs" / "transcript.jsonl"
+        ide_tx = ide_dir / "brain" / "ide-conv" / ".system_generated" / "logs" / "transcript.jsonl"
+        app_tx.write_text('{"type":"USER_INPUT","content":"app"}\n', encoding="utf-8")
+        ide_tx.write_text('{"type":"USER_INPUT","content":"ide"}\n', encoding="utf-8")
+        now = time.time()
+        os.utime(app_tx, (now - 60, now - 60))
+        os.utime(ide_tx, (now, now))
+
+        env_clean = {k: v for k, v in os.environ.items() if k not in ("ANTIGRAVITY_APP_DATA_DIR", "PLUGIN_DATA", "BILLION_CONTEXT_DATA")}
+        with (
+            mock.patch.dict(os.environ, env_clean, clear=True),
+            mock.patch("pathlib.Path.home", return_value=fake_home),
+        ):
+            # 1) default_app_data_dir prefers the surface that actually has plugin_data/billion-context
+            self.assertEqual(default_app_data_dir(), ide_dir)
+            self.assertEqual(default_data_dir(), ide_dir / "plugin_data" / "billion-context")
+            self.assertEqual(candidate_app_data_dirs(), [app_dir, ide_dir])
+
+            # 2) chatbar_widget scans both antigravity and antigravity-ide brains and picks the newest session
+            cw._BRAIN_SCAN_STATE.update(
+                {"last_scan_mono": 0.0, "brain_sig": (), "newest_cid": None, "newest_tpath": None, "newest_brain_dir": None}
+            )
+            store = ACPStore(data_dir=default_data_dir())
+            snap = cw.fetch_snapshot(store, force_scan=True)
+            self.assertEqual(snap["conversation_id"], "ide-conv")
+            sess = store.resolve_session("ide-conv")
+            self.assertIsNotNone(sess)
+            self.assertEqual(Path(sess["artifact_dir"]), ide_dir / "brain" / "ide-conv")
+
+            # 3) Explicit ANTIGRAVITY_APP_DATA_DIR isolates candidate scanning strictly to that directory
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_APP_DATA_DIR": str(app_dir)}, clear=False):
+                self.assertEqual(candidate_app_data_dirs(), [app_dir])
+                self.assertEqual(default_app_data_dir(), app_dir)
+                self.assertEqual(cw._resolve_brain_dirs(), [app_dir / "brain"])
+                cw._BRAIN_SCAN_STATE.update(
+                    {"last_scan_mono": 0.0, "brain_sig": (), "newest_cid": None, "newest_tpath": None, "newest_brain_dir": None}
+                )
+                iso_store = ACPStore(data_dir=self.tmp_path / "iso_data")
+                iso_snap = cw.fetch_snapshot(iso_store, force_scan=True)
+                self.assertEqual(iso_snap["conversation_id"], "app-conv")
+                self.assertEqual(Path(iso_store.resolve_session("app-conv")["artifact_dir"]), app_dir / "brain" / "app-conv")
+
+            # 4) Verify no import-time env pollution remains when ANTIGRAVITY_APP_DATA_DIR is unset
+            self.assertNotIn("ANTIGRAVITY_APP_DATA_DIR", os.environ)
+
 
 if __name__ == "__main__":
     unittest.main()

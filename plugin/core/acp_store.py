@@ -81,16 +81,37 @@ def estimate_tokens(text: str) -> int:
     return max(1, int(round(cjk_chars / 1.5 + other_chars / 3.8)))
 
 
+_APP_DATA_PRODUCT_DIRS = ("antigravity", "antigravity-ide", "antigravity-cli")
+
+
+def candidate_app_data_dirs() -> list[Path]:
+    """Return existing Antigravity product data directories (isolated when ANTIGRAVITY_APP_DATA_DIR is set)."""
+    env_app = os.environ.get("ANTIGRAVITY_APP_DATA_DIR")
+    if env_app:
+        return [Path(env_app)]
+    home_gemini = Path.home() / ".gemini"
+    found: list[Path] = []
+    for product_dir in _APP_DATA_PRODUCT_DIRS:
+        cand = home_gemini / product_dir
+        if cand.exists():
+            found.append(cand)
+    if found:
+        return found
+    return [home_gemini / "antigravity"]
+
+
 def default_app_data_dir() -> Path:
     env_app = os.environ.get("ANTIGRAVITY_APP_DATA_DIR")
     if env_app:
         return Path(env_app)
-    home_gemini = Path.home() / ".gemini"
-    for product_dir in ("antigravity", "antigravity-ide", "antigravity-cli"):
-        cand = home_gemini / product_dir
-        if cand.exists():
+    candidates = candidate_app_data_dirs()
+    for cand in candidates:
+        if (cand / "plugin_data" / "billion-context").exists():
             return cand
-    return home_gemini / "antigravity"
+    for cand in candidates:
+        if (cand / "brain").exists():
+            return cand
+    return candidates[0]
 
 
 def default_data_dir() -> Path:

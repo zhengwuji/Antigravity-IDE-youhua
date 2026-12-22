@@ -27,12 +27,7 @@ PLUGIN_DIR = Path(__file__).resolve().parent.parent
 if str(PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR))
 
-os.environ.setdefault(
-    "ANTIGRAVITY_APP_DATA_DIR",
-    str(Path.home() / ".gemini" / "antigravity"),
-)
-
-from core.acp_store import ACPStore, default_data_dir  # noqa: E402
+from core.acp_store import ACPStore, candidate_app_data_dirs, default_data_dir  # noqa: E402
 
 DEFAULT_PLUGIN_DATA = default_data_dir()
 STATE_FILE = DEFAULT_PLUGIN_DATA / "widget_state.json"
@@ -589,10 +584,16 @@ def compute_docked_position(
 _BRAIN_SCAN_INTERVAL_SEC = 10.0
 _BRAIN_SCAN_STATE: dict[str, Any] = {
     "last_scan_mono": 0.0,
-    "brain_mtime_ns": 0,
+    "brain_sig": (),
     "newest_cid": None,
     "newest_tpath": None,
+    "newest_brain_dir": None,
 }
+
+
+def _resolve_brain_dirs() -> list[Path]:
+    """Resolve all active Antigravity brain directories (single dir when ANTIGRAVITY_APP_DATA_DIR is set)."""
+    return [d / "brain" for d in candidate_app_data_dirs() if (d / "brain").exists()]
 
 
 def _stat_sig(path: Path | None) -> tuple[int, int] | None:
@@ -612,48 +613,55 @@ def fetch_snapshot(
     force_scan: bool = False,
 ) -> dict[str, Any]:
     sess = store.resolve_session(conversation_id)
-    is_live_default = store.data_dir.resolve() == DEFAULT_PLUGIN_DATA.resolve()
-    app_data = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR", ""))
-    brain_dir = app_data / "brain" if app_data else None
-    if not conversation_id and (is_live_default or sess is None) and brain_dir and brain_dir.exists():
+    is_live_default = store.data_dir.resolve() == default_data_dir().resolve()
+    brain_dirs = _resolve_brain_dirs()
+    if not conversation_id and (is_live_default or sess is None) and brain_dirs:
         now = time.monotonic()
-        try:
-            brain_mtime_ns = brain_dir.stat().st_mtime_ns
-        except OSError:
-            brain_mtime_ns = 0
+        brain_sig = tuple((str(d), _stat_sig(d)) for d in brain_dirs)
 
         need_scan = (
             force_scan
             or sess is None
-            or brain_mtime_ns != _BRAIN_SCAN_STATE["brain_mtime_ns"]
+            or brain_sig != _BRAIN_SCAN_STATE["brain_sig"]
             or (now - _BRAIN_SCAN_STATE["last_scan_mono"]) >= _BRAIN_SCAN_INTERVAL_SEC
         )
         if need_scan:
-            newest: tuple[float, str, Path] | None = None
-            for sub in brain_dir.iterdir():
-                if not sub.is_dir():
-                    continue
-                tpath = sub / ".system_generated" / "logs" / "transcript.jsonl"
+            newest: tuple[float, str, Path, Path] | None = None
+            for bdir in brain_dirs:
                 try:
-                    mtime = tpath.stat().st_mtime
+                    entries = list(bdir.iterdir())
                 except OSError:
                     continue
-                if newest is None or mtime > newest[0]:
-                    newest = (mtime, sub.name, tpath)
+                for sub in entries:
+                    if not sub.is_dir():
+                        continue
+                    tpath = sub / ".system_generated" / "logs" / "transcript.jsonl"
+                    try:
+                        mtime = tpath.stat().st_mtime
+                    except OSError:
+                        continue
+                    if newest is None or mtime > newest[0]:
+                        newest = (mtime, sub.name, tpath, bdir)
             _BRAIN_SCAN_STATE["last_scan_mono"] = now
-            _BRAIN_SCAN_STATE["brain_mtime_ns"] = brain_mtime_ns
+            _BRAIN_SCAN_STATE["brain_sig"] = brain_sig
             if newest is not None:
                 _BRAIN_SCAN_STATE["newest_cid"] = newest[1]
                 _BRAIN_SCAN_STATE["newest_tpath"] = newest[2]
+                _BRAIN_SCAN_STATE["newest_brain_dir"] = newest[3]
+            else:
+                _BRAIN_SCAN_STATE["newest_cid"] = None
+                _BRAIN_SCAN_STATE["newest_tpath"] = None
+                _BRAIN_SCAN_STATE["newest_brain_dir"] = None
 
         cid = _BRAIN_SCAN_STATE["newest_cid"]
         tpath = _BRAIN_SCAN_STATE["newest_tpath"]
-        if cid and tpath:
+        best_brain_dir = _BRAIN_SCAN_STATE["newest_brain_dir"]
+        if cid and tpath and best_brain_dir:
             if sess is None or sess.get("conversation_id") != cid:
                 store.register_session(
                     conversation_id=cid,
                     transcript_path=str(tpath),
-                    artifact_dir=str(brain_dir / cid),
+                    artifact_dir=str(best_brain_dir / cid),
                 )
             conversation_id = cid
     return store.get_estimator_snapshot(conversation_id=conversation_id)
@@ -684,7 +692,7 @@ class ContextEstimatorApp:
         poll_ms: int = POLL_MS,
         auto_dock: bool = True,
     ) -> None:
-        self.data_dir = Path(data_dir) if data_dir else DEFAULT_PLUGIN_DATA
+        self.data_dir = Path(data_dir) if data_dir else default_data_dir()
         self.store = ACPStore(data_dir=self.data_dir)
         self.poll_ms = poll_ms
         self.auto_dock = auto_dock
@@ -1508,9 +1516,8 @@ class ContextEstimatorApp:
         wal_sig = _stat_sig(Path(f"{db_path}-wal")) if db_path else None
         tpath = _BRAIN_SCAN_STATE.get("newest_tpath")
         tx_sig = _stat_sig(tpath) if isinstance(tpath, Path) else None
-        app_data = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR", ""))
-        brain_sig = _stat_sig(app_data / "brain") if app_data else None
-        return (db_sig, wal_sig, tx_sig, brain_sig)
+        brain_sigs = tuple((str(d), _stat_sig(d)) for d in _resolve_brain_dirs())
+        return (db_sig, wal_sig, tx_sig, brain_sigs)
 
     def _poll_once(self, *, force: bool = False) -> bool:
         """Poll snapshot with hidden-state pause and mtime signature gating. Returns True if refreshed."""
@@ -1629,17 +1636,29 @@ def is_pid_alive(pid: int) -> bool:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Billion-Context DWM Chat-Bar HUD")
     parser.add_argument("--data-dir", default=None, help="ACP plugin_data directory")
+    parser.add_argument(
+        "--app-data-dir",
+        default=None,
+        help="Explicit Antigravity app data dir (e.g. ~/.gemini/antigravity-ide)",
+    )
     parser.add_argument("--no-dock", action="store_true", help="Disable Win32 window auto-docking")
     parser.add_argument("--singleton", action="store_true", help="Exit immediately if an instance is already running")
     parser.add_argument("--once", action="store_true", help="Print live snapshot JSON and exit without GUI loop")
     args = parser.parse_args()
 
+    if args.app_data_dir:
+        app_data_override = Path(args.app_data_dir).expanduser()
+        os.environ["ANTIGRAVITY_APP_DATA_DIR"] = str(app_data_override)
+        resolved_data_dir = Path(args.data_dir) if args.data_dir else app_data_override / "plugin_data" / "billion-context"
+    else:
+        resolved_data_dir = Path(args.data_dir) if args.data_dir else default_data_dir()
+
     if args.once:
-        store = ACPStore(data_dir=args.data_dir or DEFAULT_PLUGIN_DATA)
+        store = ACPStore(data_dir=resolved_data_dir)
         print(json.dumps(fetch_snapshot(store), indent=2, ensure_ascii=False))
         return
 
-    pid_file = (Path(args.data_dir) if args.data_dir else DEFAULT_PLUGIN_DATA) / "chatbar_widget.pid"
+    pid_file = resolved_data_dir / "chatbar_widget.pid"
     if args.singleton and pid_file.exists():
         try:
             old_pid = int(pid_file.read_text(encoding="utf-8").strip())
@@ -1649,7 +1668,7 @@ def main() -> None:
             pass
 
     enable_windows_dpi_awareness()
-    app = ContextEstimatorApp(data_dir=args.data_dir, auto_dock=not args.no_dock)
+    app = ContextEstimatorApp(data_dir=resolved_data_dir, auto_dock=not args.no_dock)
     app.run()
 
 
