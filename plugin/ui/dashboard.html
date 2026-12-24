@@ -1605,6 +1605,20 @@
         const qp = (urlParams.get("conversationId") || "").trim();
         return sc || qp || "";
       }
+      async function readHttpError(res) {
+        try {
+          const text = await res.text();
+          if (text) {
+            try {
+              const obj = JSON.parse(text);
+              if (obj && obj.error) return String(obj.error);
+            } catch (_) {}
+            return text.slice(0, 220);
+          }
+        } catch (_) {}
+        return "HTTP " + res.status;
+      }
+
       async function callBackendAction(action, args) {
         if (isSidecarMode()) {
           const f = (window.sidecar && window.sidecar.fetch)
@@ -1613,7 +1627,7 @@
           const conv = getSidecarConvId() || "__empty__";
           if (action === "app_refresh_estimator" || action === "snapshot") {
             const res = await f("/api/snapshot?conversationId=" + encodeURIComponent(conv), { method: "GET" });
-            if (!res.ok) throw new Error("HTTP " + res.status);
+            if (!res.ok) throw new Error(await readHttpError(res));
             return await res.json();
           }
           const payload = { action, conversationId: conv, args: Object.assign({ conversation_id: conv }, args || {}) };
@@ -1622,7 +1636,7 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
           });
-          if (!res.ok) throw new Error("HTTP " + res.status);
+          if (!res.ok) throw new Error(await readHttpError(res));
           return await res.json();
         }
         const res = await requestHost("tools/call", { name: action, arguments: args || {} });
@@ -2372,6 +2386,19 @@
             if (p) renderAll(p);
           }
         } catch (err) {
+          if (!state) {
+            const msg = String((err && err.message) || err || "后端异常");
+            const elSub = document.getElementById("lblModelSub");
+            if (elSub) elSub.textContent = "后端连接失败: " + msg.slice(0, 120);
+            const elSrc = document.getElementById("badgeSource");
+            if (elSrc) { elSrc.textContent = "异常"; elSrc.className = "wm-src-badge"; }
+            const elFrac = document.getElementById("valHeroUsage");
+            if (elFrac) elFrac.textContent = "同步失败";
+            const elWp = document.getElementById("lblWatchdogPill");
+            if (elWp) elWp.textContent = "异常";
+            const elDot = document.getElementById("watchdogDot");
+            if (elDot) elDot.className = "dot cold";
+          }
           if (!silent) showToast("刷新失败: " + err.message, true);
         } finally {
           pollInFlight = false;

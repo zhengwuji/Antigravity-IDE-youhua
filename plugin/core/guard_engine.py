@@ -2372,6 +2372,14 @@ class GuardEngine:
             if not should_fire:
                 continue
 
+            # Record inflight keepalive timestamp BEFORE calling send so synchronous PreInvocation
+            # hooks immediately recognize the ping and avoid resetting keepalive_count or re-running /compact.
+            prev_ka_ts = last_ka_ts
+            with self.store._connect() as conn:
+                conn.execute(
+                    "UPDATE watchdog_leases SET last_keepalive_ts = ? WHERE conversation_id = ?",
+                    (now, cid),
+                )
             ok = False
             if callable(send_fn):
                 ok = bool(send_fn(cid, "Reply with OK only."))
@@ -2385,6 +2393,12 @@ class GuardEngine:
                         (now, cid),
                     )
                 pinged.append(cid)
+            else:
+                with self.store._connect() as conn:
+                    conn.execute(
+                        "UPDATE watchdog_leases SET last_keepalive_ts = ? WHERE conversation_id = ?",
+                        (prev_ka_ts, cid),
+                    )
         return {"evaluated": len(sessions), "pinged": pinged}
 
     @staticmethod

@@ -2493,7 +2493,11 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
                 "--data-dir",
                 str(self.data_dir),
                 "--cmd",
-                "python -c \"import time; print('partial_ok', flush=True); time.sleep(5)\"",
+                (
+                    f"& '{sys.executable}' -c \"import time; print('partial_ok', flush=True); time.sleep(5)\""
+                    if sys.platform == "win32"
+                    else f"'{sys.executable}' -c \"import time; print('partial_ok', flush=True); time.sleep(5)\""
+                ),
                 "--timeout",
                 "1.1",
             ],
@@ -2640,6 +2644,35 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
             and (s.get("systemMessage") or {}).get("systemMessage") == ""
         ]
         self.assertFalse(any("异常额度消耗告警" in t or "建议执行 `/compact`" in t for t in ui_cp_texts), ui_cp_texts)
+
+        # Single recovered KV drop at low occupancy (~46%) emits calm one-time notice WITHOUT `/compact` advice,
+        # and NEVER repeats on subsequent turns even after >10 minutes!
+        cid_single = "conv-kv-single-recovered"
+        single_dir = self.tmp_path / "conv_single" / ".system_generated" / "logs"
+        single_dir.mkdir(parents=True, exist_ok=True)
+        tx_single = single_dir / "transcript.jsonl"
+        single_steps = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nStart\n</USER_REQUEST>"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-helium-high", "input_tokens": 2500, "cache_read_tokens": 270000, "created_at": "2026-12-22T05:37:41Z"},
+            {"step_index": 2, "type": "USER_INPUT", "content": "<USER_REQUEST>\nNext\n</USER_REQUEST>"},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "model": "gemini-helium-high", "input_tokens": 230480, "cache_read_tokens": 0, "created_at": "2026-12-22T05:39:17Z"},
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "model": "gemini-helium-high", "input_tokens": 3000, "cache_read_tokens": 234000, "created_at": "2026-12-22T05:39:36Z"},
+        ]
+        tx_single.write_text("\n".join(json.dumps(s) for s in single_steps) + "\n", encoding="utf-8")
+        store.register_session(cid_single, transcript_path=str(tx_single), artifact_dir=str(self.tmp_path / "conv_single"), workspace_paths=[str(ws)], cwd=str(ws), model_name="gemini-helium-high")
+        pre_s1 = handle_pre_invocation(store, {"conversationId": cid_single, "transcriptPath": str(tx_single), "workspacePaths": [str(ws)], "cwd": str(ws), "modelName": "gemini-helium-high", "invocationNum": 0})
+        ui_s1 = [(s.get("systemMessage") or {}).get("metadata", {}).get("user_markdown", "") for s in pre_s1.get("injectSteps", [])]
+        self.assertTrue(any("缓存波动提示" in t and "无需 `/compact`" in t for t in ui_s1), ui_s1)
+        self.assertFalse(any("建议执行 `/compact`" in t or "异常额度消耗告警" in t for t in ui_s1), ui_s1)
+        # Age alert timestamp by 1 hour — exact same signature must NOT repeat!
+        with store._connect() as conn:
+            row_a = conn.execute("SELECT value_json FROM plugin_settings WHERE key = ?", (f"last_collapse_alert:{cid_single}",)).fetchone()
+            obj_a = json.loads(row_a["value_json"])
+            obj_a["ts"] = time.time() - 3600.0
+            conn.execute("UPDATE plugin_settings SET value_json = ? WHERE key = ?", (json.dumps(obj_a), f"last_collapse_alert:{cid_single}"))
+        pre_s2 = handle_pre_invocation(store, {"conversationId": cid_single, "transcriptPath": str(tx_single), "workspacePaths": [str(ws)], "cwd": str(ws), "modelName": "gemini-helium-high", "invocationNum": 0})
+        ui_s2 = [(s.get("systemMessage") or {}).get("metadata", {}).get("user_markdown", "") for s in pre_s2.get("injectSteps", [])]
+        self.assertFalse(any("缓存波动提示" in t or "异常额度消耗告警" in t for t in ui_s2), ui_s2)
 
         # Turn-0 prefix audit measures actual Turn-0 baseline, minimal schema savings, rules & bloat warnings
         guard = store.get_guard()
@@ -3091,6 +3124,107 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         ws_after = next(s for s in guard.list_watchdog_sessions() if s["conversation_id"] == cid)
         self.assertEqual(ws_after["raw_phase"], "TOOL_RUNNING")
         self.assertIn("continuation_active", ws_after["detail"])
+
+    def test_keepalive_stale_last_user_input_no_loop_no_rehydrate(self) -> None:
+        """Stale `lastUserInput='/compact'` on keepalive/system wakeups must NEVER reset keepalive_count or re-inject rehydration."""
+        import scripts.hook_runner as hr
+
+        store = ACPStore(data_dir=self.data_dir)
+        guard = store.get_guard()
+        cid = "conv-ka-stale-user"
+        ws_dir = self.tmp_path / "ws_ka_stale"
+        ws_dir.mkdir(exist_ok=True)
+        art_dir = self.tmp_path / "art_ka_stale"
+        art_dir.mkdir(exist_ok=True)
+        tx = self.tmp_path / "tx_ka_stale.jsonl"
+        steps = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nDo task\n</USER_REQUEST>"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "gemini-helium-high", "input_tokens": 5000, "cache_read_tokens": 120000},
+            {"step_index": 2, "type": "USER_INPUT", "content": "<USER_REQUEST>\n/compact\n</USER_REQUEST>"},
+            {"step_index": 3, "type": "CHECKPOINT", "content": "# Resuming from a compaction"},
+        ]
+        tx.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+        store.register_session(cid, transcript_path=str(tx), artifact_dir=str(art_dir), workspace_paths=[str(ws_dir)], cwd=str(ws_dir), model_name="gemini-helium-high")
+        store.pin(
+            title="Rule invariant",
+            content="Important invariant",
+            conversation_id=cid,
+            scope="workspace",
+            category="rule",
+        )
+
+        # 1) Real manual /compact turn records user step 2 and rehydrates ONCE
+        r1 = hr.handle_pre_invocation(store, {
+            "conversationId": cid,
+            "transcriptPath": str(tx),
+            "artifactDirectoryPath": str(art_dir),
+            "workspacePaths": [str(ws_dir)],
+            "cwd": str(ws_dir),
+            "modelName": "gemini-helium-high",
+            "invocationNum": 0,
+            "lastUserInput": "/compact",
+        })
+        self.assertTrue(any("<acp-memory-rehydration" in json.dumps(s) for s in r1.get("injectSteps", [])))
+
+        # Commit rehydration step 4 (matching Antigravity transcript behavior)
+        steps.append({"step_index": 4, "type": "SYSTEM_MESSAGE", "content": "<acp-memory-rehydration conversation_id=\"conv-ka-stale-user\">ok</acp-memory-rehydration>"})
+        tx.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+
+        # 2) Simulate Watchdog keepalive ping setting keepalive_count=1, last_keepalive_ts=now
+        now_t = time.time()
+        with store._connect() as conn:
+            conn.execute(
+                "UPDATE watchdog_leases SET phase='IDLE', keepalive_count=1, last_keepalive_ts=? WHERE conversation_id=?",
+                (now_t, cid),
+            )
+
+        # 3) Antigravity triggers PreInvocation for the keepalive ping WITH STALE lastUserInput='/compact'!
+        r_ka = hr.handle_pre_invocation(store, {
+            "conversationId": cid,
+            "transcriptPath": str(tx),
+            "artifactDirectoryPath": str(art_dir),
+            "workspacePaths": [str(ws_dir)],
+            "cwd": str(ws_dir),
+            "modelName": "gemini-helium-high",
+            "invocationNum": 0,
+            "lastUserInput": "/compact",
+        })
+        self.assertEqual(r_ka, {})
+        ws_ka = next(s for s in guard.list_watchdog_sessions() if s["conversation_id"] == cid)
+        self.assertEqual(ws_ka["keepalive_count"], 1)
+
+        # 4) Even 2 hours later (outside 90s window), stale lastUserInput='/compact' on same step 2 must NOT reset or rehydrate!
+        with store._connect() as conn:
+            conn.execute("UPDATE watchdog_leases SET last_keepalive_ts=? WHERE conversation_id=?", (now_t - 7200.0, cid))
+        r_stale = hr.handle_pre_invocation(store, {
+            "conversationId": cid,
+            "transcriptPath": str(tx),
+            "artifactDirectoryPath": str(art_dir),
+            "workspacePaths": [str(ws_dir)],
+            "cwd": str(ws_dir),
+            "modelName": "gemini-helium-high",
+            "invocationNum": 0,
+            "lastUserInput": "/compact",
+        })
+        self.assertFalse(any("<acp-memory-rehydration" in json.dumps(s) for s in r_stale.get("injectSteps", [])))
+        ws_stale = next(s for s in guard.list_watchdog_sessions() if s["conversation_id"] == cid)
+        self.assertEqual(ws_stale["keepalive_count"], 1)
+
+        # 5) Genuine NEW user input step 5 resets keepalive_count cleanly to 0
+        steps.append({"step_index": 5, "type": "USER_INPUT", "content": "<USER_REQUEST>\nContinue next feature\n</USER_REQUEST>"})
+        tx.write_text("\n".join(json.dumps(s) for s in steps) + "\n", encoding="utf-8")
+        hr.handle_pre_invocation(store, {
+            "conversationId": cid,
+            "transcriptPath": str(tx),
+            "artifactDirectoryPath": str(art_dir),
+            "workspacePaths": [str(ws_dir)],
+            "cwd": str(ws_dir),
+            "modelName": "gemini-helium-high",
+            "invocationNum": 0,
+            "lastUserInput": "Continue next feature",
+        })
+        ws_new = next(s for s in guard.list_watchdog_sessions() if s["conversation_id"] == cid)
+        self.assertEqual(ws_new["keepalive_count"], 0)
 
 
 if __name__ == "__main__":

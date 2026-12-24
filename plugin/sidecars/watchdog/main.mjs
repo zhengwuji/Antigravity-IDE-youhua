@@ -10,17 +10,21 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
+import {
+  clearPythonCache,
+  isPythonLaunchFailureCode,
+  resolvePythonExe,
+  withPythonUtf8,
+} from '../../scripts/resolve_python.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = join(__dirname, '..', '..');
 const DASHBOARD_HTML = join(PLUGIN_ROOT, 'ui', 'dashboard.html');
 const BRIDGE_PY = join(__dirname, 'bridge.py');
 const WATCHDOG_PY = join(__dirname, 'watchdog_sidecar.py');
-const PYTHON_EXE = process.env.BILLION_CONTEXT_PYTHON || 'python';
 
 class BridgeWorker {
-  constructor(pythonExe, bridgePy) {
-    this.pythonExe = pythonExe;
+  constructor(bridgePy) {
     this.bridgePy = bridgePy;
     this.child = null;
     this.stdoutBuf = '';
@@ -28,6 +32,7 @@ class BridgeWorker {
     this.nextId = 1;
     this.pending = new Map();
     this.lastCrashMs = 0;
+    this.lastPyExe = '';
   }
 
   _rejectAll(err) {
@@ -38,13 +43,19 @@ class BridgeWorker {
     this.pending.clear();
   }
 
-  _ensureStarted() {
+  _ensureStarted(forceRefresh = false) {
     if (this.child && !this.child.killed && this.child.exitCode === null) {
       return this.child;
     }
-    const child = spawn(this.pythonExe, [this.bridgePy, '--serve'], {
+    const pyExe = resolvePythonExe({ forceRefresh });
+    if (pyExe !== this.lastPyExe) {
+      this.lastPyExe = pyExe;
+      console.error(`[billion-context] bridge python: ${pyExe}`);
+    }
+    const child = spawn(pyExe, [this.bridgePy, '--serve'], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      env: withPythonUtf8(process.env),
     });
     this.child = child;
     this.stdoutBuf = '';
@@ -81,17 +92,26 @@ class BridgeWorker {
       this.stderrTail = (this.stderrTail + chunk).slice(-800);
     });
 
-    const onExit = (reason) => {
+    const onExit = (reason, code = null) => {
       if (this.child === child) {
         this.child = null;
         this.lastCrashMs = Date.now();
       }
       const detail = this.stderrTail.trim();
+      if (isPythonLaunchFailureCode(code) || /Python was not found/i.test(detail)) {
+        clearPythonCache();
+      }
+      if (detail) {
+        console.error(`[billion-context] bridge exit (${reason}): ${detail}`);
+      }
       this._rejectAll(new Error(detail || reason));
     };
 
-    child.on('error', (err) => onExit(`bridge worker spawn error: ${err.message}`));
-    child.on('close', (code) => onExit(`bridge worker exited with code ${code}`));
+    child.on('error', (err) => {
+      clearPythonCache();
+      onExit(`bridge worker spawn error: ${err.message}`);
+    });
+    child.on('close', (code) => onExit(`bridge worker exited with code ${code}`, code));
     return child;
   }
 
@@ -99,10 +119,15 @@ class BridgeWorker {
     return new Promise((resolve, reject) => {
       let child;
       try {
-        child = this._ensureStarted();
+        child = this._ensureStarted(false);
       } catch (err) {
-        reject(err);
-        return;
+        try {
+          clearPythonCache();
+          child = this._ensureStarted(true);
+        } catch (err2) {
+          reject(err2);
+          return;
+        }
       }
       const id = this.nextId++;
       const timer = setTimeout(() => {
@@ -135,7 +160,7 @@ class BridgeWorker {
   }
 }
 
-const bridgeWorker = new BridgeWorker(PYTHON_EXE, BRIDGE_PY);
+const bridgeWorker = new BridgeWorker(BRIDGE_PY);
 process.on('exit', () => bridgeWorker.dispose());
 process.on('SIGTERM', () => { bridgeWorker.dispose(); process.exit(0); });
 process.on('SIGINT', () => { bridgeWorker.dispose(); process.exit(0); });
@@ -145,26 +170,58 @@ function callBridge(action, args = {}, timeoutMs = 12000) {
 }
 
 let watchdogBusy = false;
+let lastWatchdogErrMs = 0;
 function tickWatchdog() {
   if (watchdogBusy) return;
+  let pyExe;
+  try {
+    pyExe = resolvePythonExe();
+  } catch (err) {
+    const now = Date.now();
+    if (now - lastWatchdogErrMs > 60000) {
+      lastWatchdogErrMs = now;
+      console.error(`[billion-context] watchdog python error: ${err.message}`);
+    }
+    return;
+  }
   watchdogBusy = true;
   let settled = false;
-  const child = spawn(PYTHON_EXE, [WATCHDOG_PY, '--once'], {
-    stdio: 'ignore',
+  let stderrTail = '';
+  const child = spawn(pyExe, [WATCHDOG_PY, '--once'], {
+    stdio: ['ignore', 'ignore', 'pipe'],
     windowsHide: true,
+    env: withPythonUtf8(process.env),
   });
-  const finish = () => {
+  child.stderr.setEncoding('utf-8');
+  child.stderr.on('data', (chunk) => {
+    stderrTail = (stderrTail + chunk).slice(-500);
+  });
+  const finish = (code = 0) => {
     if (settled) return;
     settled = true;
     clearTimeout(timer);
     watchdogBusy = false;
+    if (isPythonLaunchFailureCode(code) || /Python was not found/i.test(stderrTail)) {
+      clearPythonCache();
+    }
+    if (code && code !== 0 && stderrTail.trim()) {
+      const now = Date.now();
+      if (now - lastWatchdogErrMs > 60000) {
+        lastWatchdogErrMs = now;
+        console.error(`[billion-context] watchdog exit ${code}: ${stderrTail.trim()}`);
+      }
+    }
   };
   const timer = setTimeout(() => {
     try { child.kill(); } catch (_) {}
-    finish();
+    finish(0);
   }, 15000);
-  child.on('error', finish);
-  child.on('close', finish);
+  child.on('error', (err) => {
+    clearPythonCache();
+    stderrTail = err.message;
+    finish(1);
+  });
+  child.on('close', (code) => finish(code));
 }
 
 const app = new SidecarApp();

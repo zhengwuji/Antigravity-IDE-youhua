@@ -435,23 +435,121 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
     )
     guard = store.get_guard()
     settings = guard.get_settings()
-    has_new_user_input = bool(payload.get("lastUserInput"))
+    raw_user_in = str(payload.get("lastUserInput") or "").strip()
+    inv_num = int(payload["invocationNum"]) if payload.get("invocationNum") is not None else 0
+    tx_path = payload.get("transcriptPath")
+    stats = store.parse_transcript_stats(tx_path) if tx_path else None
+
+    # Distinguish a genuinely NEW user message from stale `payload.lastUserInput`
+    # carried over by Antigravity on system/keepalive wakeups (`Reply with OK only.`).
+    now_wall = time.time()
+    last_ka_ts = 0.0
+    prev_user_step: int | None = None
+    prev_user_text: str | None = None
+    ut_key = f"_last_user_turn_{cid}"
+    try:
+        with store._connect() as conn:
+            krow = conn.execute(
+                "SELECT last_keepalive_ts FROM watchdog_leases WHERE conversation_id = ?",
+                (cid,),
+            ).fetchone()
+            if krow and krow["last_keepalive_ts"]:
+                last_ka_ts = float(krow["last_keepalive_ts"])
+            urow = conn.execute(
+                "SELECT value_json FROM plugin_settings WHERE key = ?",
+                (ut_key,),
+            ).fetchone()
+            if urow and urow["value_json"]:
+                uobj = json.loads(urow["value_json"])
+                if isinstance(uobj, dict):
+                    if uobj.get("step") is not None:
+                        prev_user_step = int(uobj["step"])
+                    if isinstance(uobj.get("text"), str):
+                        prev_user_text = uobj["text"]
+    except Exception:
+        pass
+
+    is_recent_keepalive = bool(last_ka_ts > 0.0 and 0.0 <= (now_wall - last_ka_ts) <= 90.0)
+    last_user_step_idx = stats.user_turn_steps[-1] if (stats and stats.user_turn_steps) else None
+    is_keepalive_step_in_tx = False
+    if tx_path and Path(tx_path).is_file():
+        try:
+            tx_file_obj = Path(tx_path)
+            fsize = tx_file_obj.stat().st_size
+            with tx_file_obj.open("rb") as fh:
+                if fsize > 16384:
+                    fh.seek(fsize - 16384)
+                tail_bytes = fh.read()
+            tail_lines = tail_bytes.decode("utf-8", errors="replace").splitlines()
+            for tln in reversed(tail_lines[-8:]):
+                if not tln.strip().startswith("{"):
+                    continue
+                tobj = json.loads(tln)
+                ttype = str(tobj.get("type") or "").upper()
+                if ttype == "USER_INPUT":
+                    break
+                if ttype == "SYSTEM_MESSAGE" and "Reply with OK only." in str(tobj.get("content") or ""):
+                    is_keepalive_step_in_tx = True
+                    break
+        except Exception:
+            pass
+
+    if is_keepalive_step_in_tx or (
+        is_recent_keepalive
+        and (
+            last_user_step_idx is None
+            or prev_user_step is None
+            or last_user_step_idx <= prev_user_step
+        )
+    ):
+        has_new_user_input = False
+        is_keepalive_wakeup = True
+    elif last_user_step_idx is not None:
+        is_keepalive_wakeup = False
+        if prev_user_step is None:
+            has_new_user_input = bool(raw_user_in)
+        elif last_user_step_idx > prev_user_step:
+            has_new_user_input = True
+        else:
+            # Same USER_INPUT step: only treat as new if user text genuinely changed (10ms flush lag guard)
+            has_new_user_input = bool(raw_user_in) and prev_user_text is not None and raw_user_in[:120] != prev_user_text
+        if has_new_user_input and inv_num == 0:
+            try:
+                with store._connect() as conn:
+                    conn.execute(
+                        "INSERT INTO plugin_settings (key, value_json, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                        (
+                            ut_key,
+                            json.dumps({"step": last_user_step_idx, "text": raw_user_in[:120]}, ensure_ascii=False),
+                            str(now_wall),
+                        ),
+                    )
+            except Exception:
+                pass
+    else:
+        is_keepalive_wakeup = False
+        has_new_user_input = bool(raw_user_in) and not (prev_user_text is not None and raw_user_in[:120] == prev_user_text and inv_num > 0)
+
     guard.update_lease(
         cid,
         phase="LLM_INFLIGHT",
-        detail="thinking",
+        detail="keepalive_ping" if is_keepalive_wakeup else "thinking",
         workspace_key=normalize_workspace_key(ws_paths, cwd),
         reset_keepalive_count=has_new_user_input,
     )
 
-    raw_user_in = str(payload.get("lastUserInput") or "").strip()
-    inv_num = int(payload["invocationNum"]) if payload.get("invocationNum") is not None else 0
-    is_manual_compact = bool(inv_num == 0 and (raw_user_in == "/compact" or raw_user_in.startswith("/compact ")))
+    if is_keepalive_wakeup:
+        # Never rehydrate, purge, auto-fold, or reset keepalive_count during an `OK` keepalive ping!
+        return {}
+
+    is_manual_compact = bool(
+        inv_num == 0
+        and has_new_user_input
+        and (raw_user_in == "/compact" or raw_user_in.startswith("/compact "))
+    )
     if is_manual_compact:
         guard.ctx_purge(scope="session", conversation_id=cid)
-
-    tx_path = payload.get("transcriptPath")
-    stats = store.parse_transcript_stats(tx_path) if tx_path else None
     status = store.get_status(conversation_id=cid, detail="compact")
     tel = status.get("telemetry", {})
     lsm = status.get("lsm_memory", {})
@@ -639,8 +737,15 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
             col_cnt = int(cw.get("epoch_collapse_count", cw.get("mid_turn_collapse_count")) or 0)
             err_cnt = int(cw.get("epoch_error_events_total", cw.get("error_events_total")) or 0)
             wasted_tok = int(cw.get("epoch_wasted_uncached_tokens", cw.get("wasted_uncached_tokens")) or 0)
+            is_severe = bool(cw.get("severe_collapse_mode"))
+            recent_collapses = cw.get("recent_collapses") or []
+            last_col_step = recent_collapses[-1].get("step_index") if recent_collapses else -1
+            ep_cp_count = sum(1 for s in raw_steps if str(s.get("type") or "").upper() == "CHECKPOINT")
+            recent_turns = kv.get("recent_15_turns") or []
+            latest_hit = float(recent_turns[-1].get("hit_ratio") or 0.0) if recent_turns else 0.0
+            is_recovered_single = (not is_severe) and col_cnt == 1 and err_cnt < 3 and latest_hit >= 0.70
             host_ver = cw.get("host_ls_version") or ""
-            col_sig = f"c={col_cnt}:e={err_cnt // 3}"
+            col_sig = f"ep={ep_cp_count}:c={col_cnt}:e={err_cnt // 3}:last={last_col_step}"
             col_key = f"last_collapse_alert:{cid}"
             now_wall = time.time()
             should_emit_col = True
@@ -649,7 +754,11 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
                     crow = conn.execute("SELECT value_json FROM plugin_settings WHERE key = ?", (col_key,)).fetchone()
                     if crow:
                         prev_c = json.loads(crow["value_json"])
-                        if prev_c.get("sig") == col_sig and (now_wall - float(prev_c.get("ts") or 0)) < 600.0:
+                        # Alert ONCE per unique collapse/retry signature within an epoch (never nag every 10m!)
+                        if prev_c.get("sig") == col_sig:
+                            should_emit_col = False
+                        # Legacy signature compatibility (`c=1:e=0` emitted before ep=/last= was added)
+                        elif prev_c.get("sig") == f"c={col_cnt}:e={err_cnt // 3}" and ep_cp_count == 0:
                             should_emit_col = False
                     if should_emit_col:
                         conn.execute(
@@ -666,17 +775,26 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
                     parts_c.append(f"本轮周期同模型中途 KV 缓存掉零 **{col_cnt} 次**（多计费约 `{wasted_tok:,}` uncached tokens）")
                 if err_cnt >= 3:
                     parts_c.append(f"`ERROR_MESSAGE` 重试 **{err_cnt} 次**")
-                advice_c = (
-                    "建议执行 `/compact` 或切换 `100K` 小窗模式以降低每次掉缓存时的全量重计费损失；"
-                    if phys_tokens >= 32000
-                    else "当前上下文仍较小，暂无需执行 `/compact`；"
-                )
-                injected.append(
-                    _make_ui_only_step(
-                        f"> 🚨 **Billion-Context 异常额度消耗告警**{ver_tag}：检测到{' · '.join(parts_c)}。"
-                        f"{advice_c}运行 `python bili.py kv-audit` 可导出排查报告（零上下文污染）。"
+                if is_recovered_single:
+                    injected.append(
+                        _make_ui_only_step(
+                            f"> ℹ️ **Billion-Context 缓存波动提示**{ver_tag}：{' · '.join(parts_c)}，"
+                            f"后续已恢复至 `{latest_hit * 100:.1f}%` 命中（当前窗口 `{occ_pct:.1f}%`，无需 `/compact`；此事件仅提示一次，零上下文污染）。"
+                        )
                     )
-                )
+                else:
+                    compact_advise_pct = 55.0 if is_severe else max(65.0, float(thresh_pct) - 10.0)
+                    advice_c = (
+                        "建议执行 `/compact` 或切换 `100K` 小窗模式以降低每次掉缓存时的全量重计费损失；"
+                        if (phys_tokens >= 32000 and occ_pct >= compact_advise_pct)
+                        else f"当前窗口仅 `{occ_pct:.1f}%`，暂无需执行 `/compact`；"
+                    )
+                    injected.append(
+                        _make_ui_only_step(
+                            f"> 🚨 **Billion-Context 异常额度消耗告警**{ver_tag}：检测到{' · '.join(parts_c)}。"
+                            f"{advice_c}运行 `python bili.py kv-audit` 可导出排查报告（零上下文污染）。"
+                        )
+                    )
 
     should_nudge, urgent_count = store.check_and_update_nudge(
         cid,
