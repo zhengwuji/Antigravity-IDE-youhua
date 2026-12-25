@@ -98,6 +98,14 @@ def handle_action(
         return snap
 
     if action == "app_manual_compress":
+        sess = store.resolve_session(cid) if cid != "__empty__" else None
+        tx_path = sess.get("transcript_path") if sess else None
+        pre_tok = 0
+        if sess:
+            try:
+                pre_tok = int((store.get_status(cid, detail="compact").get("telemetry") or {}).get("physical_prompt_tokens") or 0)
+            except Exception:
+                pre_tok = 0
         sw_res = store.auto_compress_sweep(
             conversation_id=cid,
             max_folds=8,
@@ -117,8 +125,6 @@ def handle_action(
         sw_res["rehydration_ready"] = True
         sw_res["compact_command"] = "/compact"
         if bool(args.get("dispatch_compact", False)):
-            sess = store.resolve_session(cid) if cid != "__empty__" else None
-            tx_path = sess.get("transcript_path") if sess else None
             if callable(dispatch_fn):
                 sw_res["compact_dispatch"] = dispatch_fn("/compact")
             else:
@@ -130,13 +136,67 @@ def handle_action(
                 )
         else:
             sw_res["compact_dispatch"] = {"dispatched": False, "method": "skipped", "reason": "未请求自动发送"}
+        if cid and cid != "__empty__":
+            try:
+                att = guard.record_compact_attempt(
+                    conversation_id=cid,
+                    source="manual",
+                    pre_tokens=pre_tok,
+                    checkpoint_id=str(sw_res.get("checkpoint_id") or ""),
+                    transcript_path=tx_path,
+                    dispatched=bool((sw_res.get("compact_dispatch") or {}).get("dispatched")),
+                    dispatch_result=sw_res.get("compact_dispatch"),
+                )
+                sw_res["attempt_id"] = att.get("attempt_id")
+                sw_res["compact_attempt"] = att
+            except Exception:
+                pass
         snap = store.get_estimator_snapshot(conversation_id=cid)
         snap["action_result"] = sw_res
         return snap
 
+    if action == "app_preview_compact":
+        max_c = int(args.get("max_chars") or 6000)
+        pv = store.preview_compact(conversation_id=cid, max_chars=max_c)
+        snap = store.get_estimator_snapshot(conversation_id=cid)
+        snap["action_result"] = pv
+        return snap
+
+    if action == "app_preview_rollback":
+        wal_id = args.get("wal_id") or None
+        ws_root = args.get("workspace_root") or None
+        pv = guard.preview_rollback_apply_edits(
+            wal_id=wal_id,
+            conversation_id=None if cid == "__empty__" else cid,
+            workspace_root=ws_root,
+            require_scope=True,
+        )
+        snap = store.get_estimator_snapshot(conversation_id=cid)
+        snap["action_result"] = pv
+        return snap
+
+    if action == "app_save_rollback_copy":
+        wal_id = str(args.get("wal_id") or "").strip()
+        ws_root = args.get("workspace_root") or None
+        res_copy = guard.save_rollback_copy(
+            wal_id=wal_id,
+            conversation_id=None if cid == "__empty__" else cid,
+            workspace_root=ws_root,
+            require_scope=True,
+        )
+        snap = store.get_estimator_snapshot(conversation_id=cid)
+        snap["action_result"] = res_copy
+        return snap
+
     if action == "app_rollback_edit":
         wal_id = args.get("wal_id") or None
-        rb_res = guard.rollback_apply_edits(wal_id=wal_id, conversation_id=None if cid == "__empty__" else cid)
+        ws_root = args.get("workspace_root") or None
+        rb_res = guard.rollback_apply_edits(
+            wal_id=wal_id,
+            conversation_id=None if cid == "__empty__" else cid,
+            workspace_root=ws_root,
+            require_scope=True,
+        )
         snap = store.get_estimator_snapshot(conversation_id=cid)
         snap["action_result"] = rb_res
         return snap

@@ -22,6 +22,7 @@ from __future__ import annotations
 import concurrent.futures
 import difflib
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -1991,6 +1992,7 @@ def run_apply_edits(
     binary_checker: Callable[[Path], bool] | None = None,
     env: dict[str, str] | None = None,
     on_commit_wal: Callable[[str, list[dict[str, Any]]], str | None] | None = None,
+    on_update_wal: Callable[[str, str, list[dict[str, Any]]], None] | None = None,
     on_file_written: Callable[[Path], None] | None = None,
     on_verify_done: Callable[[bool, int], None] | None = None,
 ) -> dict[str, Any]:
@@ -2115,9 +2117,12 @@ def run_apply_edits(
             orig_bytes = fp.read_bytes() if existed and fp.is_file() else b""
             orig_stat = fp.stat() if existed else None
             out_bytes = create_content.encode("utf-8")
+            write_target = fp.resolve() if fp.is_symlink() else fp
             planned_writes.append(
                 {
                     "path": fp,
+                    "write_target": write_target,
+                    "is_symlink": bool(fp.is_symlink()),
                     "rel": rel_disp,
                     "created": not existed,
                     "existed": existed,
@@ -2127,6 +2132,8 @@ def run_apply_edits(
                     "bom": False,
                     "orig_bytes": orig_bytes,
                     "out_bytes": out_bytes,
+                    "orig_sha256": hashlib.sha256(orig_bytes).hexdigest() if existed else "",
+                    "after_sha256": hashlib.sha256(out_bytes).hexdigest(),
                     "orig_mode": orig_stat.st_mode if orig_stat else 0o644,
                     "orig_mtime_ns": orig_stat.st_mtime_ns if orig_stat else None,
                     "orig_size": orig_stat.st_size if orig_stat else None,
@@ -2263,9 +2270,12 @@ def run_apply_edits(
 
         out_text = new_norm.replace("\n", eol) if eol == "\r\n" else new_norm
         out_bytes = (b"\xef\xbb\xbf" if has_bom else b"") + out_text.encode("utf-8")
+        write_target = fp.resolve() if fp.is_symlink() else fp
         planned_writes.append(
             {
                 "path": fp,
+                "write_target": write_target,
+                "is_symlink": bool(fp.is_symlink()),
                 "rel": rel_disp,
                 "created": False,
                 "existed": True,
@@ -2275,6 +2285,8 @@ def run_apply_edits(
                 "bom": has_bom,
                 "orig_bytes": raw_bytes,
                 "out_bytes": out_bytes,
+                "orig_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                "after_sha256": hashlib.sha256(out_bytes).hexdigest(),
                 "orig_mode": st.st_mode,
                 "orig_mtime_ns": st.st_mtime_ns,
                 "orig_size": st.st_size,
@@ -2301,12 +2313,18 @@ def run_apply_edits(
     summary_files: list[dict[str, Any]] = []
     wal_id: str | None = None
     diffs: list[str] = []
+    compensated_files: list[str] = []
+    unrecovered_files: list[str] = []
+    write_failed = False
 
     if not dry_run:
         with _APPLY_EDITS_LOCK:
-            # Stale snapshot guard before touching disk
+            # Stale snapshot guard before touching disk; in best_effort mode exclude failed items!
+            active_writes: list[dict[str, Any]] = []
+            stale_errors: list[dict[str, Any]] = []
             for item in planned_writes:
                 fp = item["path"]
+                stale_msg: str | None = None
                 if item["existed"]:
                     try:
                         cur_st = fp.stat()
@@ -2314,37 +2332,114 @@ def run_apply_edits(
                             item["orig_mtime_ns"] is not None
                             and (cur_st.st_mtime_ns != item["orig_mtime_ns"] or cur_st.st_size != item["orig_size"])
                         ):
-                            errors.append({"path": item["rel"], "error": "File changed on disk concurrently before write; aborted."})
+                            stale_msg = "File changed on disk concurrently before write; skipped/aborted."
                     except OSError as exc:
-                        errors.append({"path": item["rel"], "error": f"Pre-write stat failed: {exc}"})
-            if errors and not best_effort:
-                return {"ok": False, "atomic_rollback": True, "files_modified": 0, "errors": errors[:20]}
+                        stale_msg = f"Pre-write stat failed: {exc}"
+                if stale_msg:
+                    err_obj = {"path": item["rel"], "stage": "precheck", "error": stale_msg}
+                    errors.append(err_obj)
+                    stale_errors.append(err_obj)
+                else:
+                    active_writes.append(item)
 
+            if stale_errors and not best_effort:
+                return {
+                    "ok": False,
+                    "stage": "precheck",
+                    "atomic_rollback": True,
+                    "files_modified": 0,
+                    "errors": errors[:20],
+                }
+            if not active_writes:
+                return {
+                    "ok": False,
+                    "stage": "precheck",
+                    "atomic_rollback": not best_effort,
+                    "files_modified": 0,
+                    "errors": errors[:20],
+                }
+
+            # WAL persistence must succeed before touching disk when callback is configured
             if on_commit_wal:
                 try:
-                    wal_id = on_commit_wal(to_posix_path(base_root), planned_writes)
-                except Exception:
-                    wal_id = None
+                    wal_id = on_commit_wal(to_posix_path(base_root), active_writes)
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "stage": "wal",
+                        "error_code": "wal_commit_failed",
+                        "error": f"WAL persistence failed; write aborted before touching disk: {exc}",
+                        "atomic_rollback": True,
+                        "files_modified": 0,
+                        "errors": [{"stage": "wal", "error": str(exc)}],
+                    }
+                if not wal_id:
+                    return {
+                        "ok": False,
+                        "stage": "wal",
+                        "error_code": "wal_commit_failed",
+                        "error": "WAL persistence returned empty rollback ID; write aborted before touching disk.",
+                        "atomic_rollback": True,
+                        "files_modified": 0,
+                        "errors": [{"stage": "wal", "error": "empty wal_id"}],
+                    }
 
-            for item in planned_writes:
-                fp: Path = item["path"]
-                fp.parent.mkdir(parents=True, exist_ok=True)
-                # Preserve in-workspace symlink by writing through real target if symlink
-                write_target = fp.resolve() if fp.is_symlink() else fp
+            written_items: list[dict[str, Any]] = []
+            item_states: list[dict[str, Any]] = []
+            for item in active_writes:
+                fp = item["path"]
+                write_target = item.get("write_target") or (fp.resolve() if fp.is_symlink() else fp)
                 tmp_path = write_target.with_name(f".{write_target.name}.bili_tmp_{os.getpid()}_{secrets.token_hex(3)}")
                 try:
+                    write_target.parent.mkdir(parents=True, exist_ok=True)
                     tmp_path.write_bytes(item["out_bytes"])
                     try:
                         os.chmod(tmp_path, item["orig_mode"])
                     except OSError:
                         pass
                     os.replace(str(tmp_path), str(write_target))
+                except OSError as exc:
+                    write_failed = True
+                    errors.append({"path": item["rel"], "stage": "write", "error": f"Write failed: {exc}"})
+                    item_states.append({"rel": item["rel"], "status": "failed", "error": str(exc)})
+                    if not best_effort:
+                        # Compensate previously written files in this batch
+                        for prev in reversed(written_items):
+                            prev_target = prev.get("write_target") or prev["path"]
+                            try:
+                                if not prev["existed"]:
+                                    if prev_target.exists():
+                                        prev_target.unlink()
+                                else:
+                                    ctmp = prev_target.with_name(f".{prev_target.name}.bili_comp_{os.getpid()}_{secrets.token_hex(3)}")
+                                    try:
+                                        ctmp.write_bytes(prev["orig_bytes"])
+                                        try:
+                                            os.chmod(ctmp, prev["orig_mode"])
+                                        except OSError:
+                                            pass
+                                        os.replace(str(ctmp), str(prev_target))
+                                    finally:
+                                        if ctmp.exists():
+                                            try:
+                                                ctmp.unlink()
+                                            except OSError:
+                                                pass
+                                compensated_files.append(prev["rel"])
+                            except OSError as cexc:
+                                unrecovered_files.append(prev["rel"])
+                                errors.append({"path": prev["rel"], "stage": "compensate", "error": f"Compensation failed: {cexc}"})
+                        break
+                    continue
                 finally:
                     if tmp_path.exists():
                         try:
                             tmp_path.unlink()
                         except OSError:
                             pass
+
+                written_items.append(item)
+                item_states.append({"rel": item["rel"], "status": "written", "after_sha256": item.get("after_sha256", "")})
                 if on_file_written:
                     on_file_written(write_target)
                 f_entry: dict[str, Any] = {
@@ -2360,6 +2455,39 @@ def run_apply_edits(
                 summary_files.append(f_entry)
                 if item["diff_text"]:
                     diffs.append(item["diff_text"])
+
+            # Net modified files after any strict-mode compensation
+            if write_failed and not best_effort:
+                comp_set = set(compensated_files)
+                net_summary = [f for f in summary_files if f["path"] not in comp_set]
+                wal_status = "aborted" if not unrecovered_files and len(net_summary) == 0 else "partial"
+                if wal_id and on_update_wal:
+                    try:
+                        on_update_wal(wal_id, wal_status, item_states)
+                    except Exception:
+                        pass
+                res_fail: dict[str, Any] = {
+                    "ok": False,
+                    "stage": "write",
+                    "atomic_rollback": len(net_summary) == 0 and len(unrecovered_files) == 0,
+                    "partial": len(net_summary) > 0 or len(unrecovered_files) > 0,
+                    "files_modified": len(net_summary),
+                    "files_validated": len(planned_writes),
+                    "files": net_summary,
+                    "errors": errors[:20],
+                    "compensated": compensated_files,
+                    "unrecovered": unrecovered_files,
+                }
+                if wal_id and wal_status == "partial":
+                    res_fail["rollback_id"] = wal_id
+                return res_fail
+
+            if wal_id and on_update_wal:
+                wal_status = "partial" if write_failed else "committed"
+                try:
+                    on_update_wal(wal_id, wal_status, item_states)
+                except Exception:
+                    pass
     else:
         for item in planned_writes:
             f_entry = {
@@ -2430,6 +2558,8 @@ def run_apply_edits(
         }
         if not passed:
             v_obj["badge"] = f"[VERIFY FAILED ({format_exit_failure_label(v_obj['exit_code'])}) — fix before proceeding]"
+            result["verify_failed"] = True
+            result["stage"] = "verify"
         if v_spill:
             v_obj["spill_path"] = v_spill["file_path"]
         result["verify"] = v_obj

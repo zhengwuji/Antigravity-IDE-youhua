@@ -1308,6 +1308,15 @@ class GuardEngine:
             if "content_sha256" not in fr_cols:
                 conn.execute("ALTER TABLE file_reads ADD COLUMN content_sha256 TEXT DEFAULT ''")
 
+            wal_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(edit_wal)").fetchall()
+            }
+            if "status" not in wal_cols:
+                conn.execute("ALTER TABLE edit_wal ADD COLUMN status TEXT DEFAULT 'legacy'")
+            if "items_json" not in wal_cols:
+                conn.execute("ALTER TABLE edit_wal ADD COLUMN items_json TEXT DEFAULT ''")
+
             try:
                 conn.execute(
                     """
@@ -2806,6 +2815,25 @@ class GuardEngine:
                             max(4000, int(phys_tokens * 2)),
                             f"auto real /compact dispatched at {occ_pct:.1f}%{verify_suffix}",
                         )
+                        try:
+                            att = self.record_compact_attempt(
+                                conversation_id=cid,
+                                source="auto",
+                                pre_tokens=phys_tokens,
+                                checkpoint_id="",
+                                transcript_path=ws_sess.get("transcript_path"),
+                                dispatched=True,
+                                dispatch_result=dres,
+                                now_ts=now,
+                            )
+                            self.update_compact_attempt_events(
+                                cid,
+                                transcript_path=ws_sess.get("transcript_path"),
+                                now_ts=now,
+                            )
+                            _ = att
+                        except Exception:
+                            pass
                         dispatched_compact.append(cid)
                 except Exception:
                     pass
@@ -2816,6 +2844,194 @@ class GuardEngine:
             "compacted": compacted,
             "dispatched_compact": dispatched_compact,
         }
+
+    def _load_compact_attempts(self) -> list[dict[str, Any]]:
+        try:
+            with self.store._connect() as conn:
+                row = conn.execute(
+                    "SELECT value_json FROM plugin_settings WHERE key = '_compact_attempts'"
+                ).fetchone()
+            if row and row["value_json"]:
+                data = json.loads(row["value_json"])
+                if isinstance(data, list):
+                    return [x for x in data if isinstance(x, dict)]
+        except Exception:
+            pass
+        return []
+
+    def _save_compact_attempts(self, items: list[dict[str, Any]]) -> None:
+        trimmed = sorted(items, key=lambda x: float(x.get("created_ts") or 0.0), reverse=True)[:20]
+        iso_now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        with self.store._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO plugin_settings (key, value_json, updated_at)
+                VALUES ('_compact_attempts', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (json.dumps(trimmed, ensure_ascii=False), iso_now),
+            )
+
+    def _transcript_compact_markers(self, transcript_path: str | None) -> dict[str, int]:
+        step_count = 0
+        cp_count = 0
+        last_cp_step = -1
+        has_rehyd = False
+        if not transcript_path:
+            return {"step_count": 0, "checkpoint_count": 0, "last_checkpoint_step": -1, "has_rehydration": 0}
+        try:
+            steps = self.store.read_transcript_steps(transcript_path, prefer_full=False)
+            step_count = len(steps)
+            for idx, st in enumerate(steps):
+                if not isinstance(st, dict):
+                    continue
+                stype = str(st.get("type") or "").upper()
+                sidx = int(st.get("step_index") if st.get("step_index") is not None else idx)
+                if stype == "CHECKPOINT":
+                    cp_count += 1
+                    last_cp_step = max(last_cp_step, sidx)
+                    has_rehyd = False
+                elif last_cp_step >= 0 and "<acp-memory-rehydration" in json.dumps(st, ensure_ascii=False):
+                    has_rehyd = True
+        except Exception:
+            pass
+        return {
+            "step_count": step_count,
+            "checkpoint_count": cp_count,
+            "last_checkpoint_step": last_cp_step,
+            "has_rehydration": 1 if has_rehyd else 0,
+        }
+
+    def record_compact_attempt(
+        self,
+        *,
+        conversation_id: str,
+        source: str = "manual",
+        pre_tokens: int = 0,
+        checkpoint_id: str = "",
+        transcript_path: str | None = None,
+        dispatched: bool = False,
+        dispatch_result: dict[str, Any] | None = None,
+        now_ts: float | None = None,
+        timeout_sec: float = 120.0,
+    ) -> dict[str, Any]:
+        """Record a traceable `/compact` attempt receipt distinguishing save -> dispatch -> checkpoint -> rehydrate."""
+        ts = float(now_ts if now_ts is not None else time.time())
+        iso = datetime.fromtimestamp(ts, tz=timezone.utc).replace(microsecond=0).isoformat()
+        markers = self._transcript_compact_markers(transcript_path)
+        att_id = f"cmp_{int(ts * 1000) % 10_000_000:07d}_{os.getpid() % 1000:03d}"
+        events: list[dict[str, Any]] = []
+        stage = "created"
+        if checkpoint_id:
+            stage = "checkpoint_saved"
+            events.append({"stage": "checkpoint_saved", "ts": ts, "at": iso, "detail": checkpoint_id})
+        if dispatched:
+            stage = "dispatched"
+            method = str((dispatch_result or {}).get("method") or "composer")
+            events.append({"stage": "dispatched", "ts": ts, "at": iso, "detail": method})
+        elif dispatch_result is not None:
+            reason = str(dispatch_result.get("reason") or "skipped")
+            events.append({"stage": "dispatch_skipped", "ts": ts, "at": iso, "detail": reason})
+
+        cp_verify = (dispatch_result or {}).get("checkpoint_verify") if isinstance(dispatch_result, dict) else None
+        if isinstance(cp_verify, dict) and cp_verify.get("verified"):
+            stage = "checkpoint_observed"
+            events.append({"stage": "checkpoint_observed", "ts": ts, "at": iso, "detail": "observed immediately"})
+
+        rec: dict[str, Any] = {
+            "attempt_id": att_id,
+            "conversation_id": str(conversation_id),
+            "source": str(source or "manual"),
+            "created_at": iso,
+            "created_ts": ts,
+            "timeout_sec": float(timeout_sec),
+            "start_step_count": int(markers["step_count"]),
+            "start_checkpoint_count": int(markers["checkpoint_count"]),
+            "start_checkpoint_step": int(markers["last_checkpoint_step"]),
+            "pre_tokens": int(pre_tokens or 0),
+            "post_tokens": None,
+            "delta_tokens": None,
+            "new_input_during_window": False,
+            "checkpoint_id": str(checkpoint_id or ""),
+            "stage": stage,
+            "model_read_confirmed": False,
+            "events": events,
+        }
+        items = self._load_compact_attempts()
+        items.insert(0, rec)
+        self._save_compact_attempts(items)
+        return rec
+
+    def update_compact_attempt_events(
+        self,
+        conversation_id: str,
+        *,
+        transcript_path: str | None = None,
+        post_tokens: int | None = None,
+        rehydrated: bool = False,
+        now_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Correlate delayed CHECKPOINT / rehydration / timeout events to matching session attempts."""
+        ts = float(now_ts if now_ts is not None else time.time())
+        iso = datetime.fromtimestamp(ts, tz=timezone.utc).replace(microsecond=0).isoformat()
+        cid = str(conversation_id or "").strip()
+        if not cid or self._is_empty_cid(cid):
+            return []
+        markers = self._transcript_compact_markers(transcript_path)
+        items = self._load_compact_attempts()
+        changed = False
+        matched: list[dict[str, Any]] = []
+        for rec in items:
+            if str(rec.get("conversation_id") or "") != cid:
+                continue
+            cur_stage = str(rec.get("stage") or "")
+            if cur_stage not in ("checkpoint_saved", "dispatched", "checkpoint_observed", "rehydrated", "timeout"):
+                continue
+            events = list(rec.get("events") or [])
+            seen_stages = {e.get("stage") for e in events if isinstance(e, dict)}
+            new_cp = markers["checkpoint_count"] > int(rec.get("start_checkpoint_count") or 0) and (
+                markers["last_checkpoint_step"] > int(rec.get("start_checkpoint_step") if rec.get("start_checkpoint_step") is not None else -1)
+            )
+            if cur_stage in ("dispatched", "timeout") and new_cp and "checkpoint_observed" not in seen_stages:
+                events.append({"stage": "checkpoint_observed", "ts": ts, "at": iso, "detail": f"step {markers['last_checkpoint_step']}"})
+                rec["stage"] = "checkpoint_observed"
+                seen_stages.add("checkpoint_observed")
+                changed = True
+            has_rehyd_now = bool(rehydrated) or (new_cp and bool(markers["has_rehydration"]))
+            if has_rehyd_now and ("checkpoint_observed" in seen_stages or new_cp or rehydrated) and "rehydrated" not in seen_stages:
+                # Only attach rehydration if attempt started at or before the new checkpoint (or explicit rehydrated on active attempt)
+                if cur_stage in ("dispatched", "checkpoint_observed", "timeout") and (new_cp or rehydrated):
+                    events.append({"stage": "rehydrated", "ts": ts, "at": iso, "detail": "rehydration generated (model read unconfirmed)"})
+                    rec["stage"] = "rehydrated"
+                    seen_stages.add("rehydrated")
+                    changed = True
+            if (
+                post_tokens is not None
+                and int(post_tokens) > 0
+                and int(rec.get("pre_tokens") or 0) > 0
+                and rec.get("stage") in ("checkpoint_observed", "rehydrated")
+            ):
+                rec["post_tokens"] = int(post_tokens)
+                rec["delta_tokens"] = int(post_tokens) - int(rec["pre_tokens"])
+                if markers["step_count"] > int(rec.get("start_step_count") or 0) + 2:
+                    rec["new_input_during_window"] = True
+                changed = True
+            if rec.get("stage") == "dispatched" and (ts - float(rec.get("created_ts") or ts)) >= float(rec.get("timeout_sec") or 120.0):
+                events.append({"stage": "timeout", "ts": ts, "at": iso, "detail": "no new CHECKPOINT observed before timeout; will NOT auto-resend"})
+                rec["stage"] = "timeout"
+                changed = True
+            rec["events"] = events
+            matched.append(rec)
+        if changed:
+            self._save_compact_attempts(items)
+        return matched
+
+    def list_compact_attempts(self, conversation_id: str | None = None, limit: int = 5) -> list[dict[str, Any]]:
+        if self._is_empty_cid(conversation_id):
+            return []
+        cid = str(conversation_id).strip()
+        items = [x for x in self._load_compact_attempts() if str(x.get("conversation_id") or "") == cid]
+        return items[: max(1, min(20, int(limit)))]
 
     _PROBE_CIRCUIT_STATE: dict[str, Any] = {
         "consecutive_failures": 0,
@@ -3723,36 +3939,68 @@ class GuardEngine:
             return f"exact target not found; likely {kind} near line {near_hits[0]} (stripped first line matched at lines {near_hits})"
         return "exact target not found in file"
 
+    @staticmethod
+    def _norm_ws_path(p: str | None) -> str:
+        s = str(p or "").strip().replace("\\", "/")
+        if not s:
+            return ""
+        try:
+            s = str(Path(os.path.expanduser(s)).resolve()).replace("\\", "/")
+        except Exception:
+            pass
+        s = s.rstrip("/")
+        return s.lower() if os.name == "nt" else s
+
+    @staticmethod
+    def _is_empty_cid(cid: str | None) -> bool:
+        return not cid or str(cid).strip() in ("", "__empty__", "__none__", "__new__")
+
     def _record_edit_wal(
         self,
         conversation_id: str,
         workspace_root: str,
         planned_writes: list[dict[str, Any]],
+        status: str = "committed",
     ) -> str:
-        """Persist exact pre-edit bytes in local SQLite WAL so any apply_edits batch can be undone atomically."""
+        """Persist exact pre-edit bytes and post-edit sha256 fingerprints in SQLite WAL."""
         import base64
 
         now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
         wal_id = f"wal_{int(time.time() * 1000) % 10_000_000:07d}_{os.getpid() % 1000:03d}"
-        entries = [
-            {
-                "path": str(item["path"]).replace("\\", "/"),
-                "rel": item["rel"],
-                "existed": bool(item.get("existed", True)),
-                "orig_mode": int(item["orig_mode"]),
-                "orig_b64": base64.b64encode(item["orig_bytes"]).decode("ascii"),
-            }
-            for item in planned_writes
-        ]
+        entries = []
+        for item in planned_writes:
+            orig_bytes = item.get("orig_bytes") or b""
+            out_bytes = item.get("out_bytes")
+            after_sha = str(item.get("after_sha256") or "")
+            if not after_sha and isinstance(out_bytes, (bytes, bytearray)):
+                after_sha = hashlib.sha256(bytes(out_bytes)).hexdigest()
+            orig_sha = str(item.get("orig_sha256") or "")
+            if not orig_sha and item.get("existed", True):
+                orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+            write_target = str(item.get("write_target") or item["path"]).replace("\\", "/")
+            entries.append(
+                {
+                    "path": str(item["path"]).replace("\\", "/"),
+                    "write_target": write_target,
+                    "is_symlink": bool(item.get("is_symlink", False)),
+                    "rel": item["rel"],
+                    "existed": bool(item.get("existed", True)),
+                    "orig_mode": int(item["orig_mode"]),
+                    "orig_b64": base64.b64encode(orig_bytes).decode("ascii"),
+                    "orig_sha256": orig_sha,
+                    "after_sha256": after_sha,
+                }
+            )
         payload_gz = gzip.compress(json.dumps(entries, separators=(",", ":")).encode("utf-8"))
         files_meta = json.dumps([item["rel"] for item in planned_writes], ensure_ascii=False)
+        wal_status = status if status in ("prepared", "committed", "partial", "aborted", "legacy") else "committed"
         with self.store._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO edit_wal (wal_id, conversation_id, workspace_root, files_json, payload_gzip, rolled_back, created_at)
-                VALUES (?, ?, ?, ?, ?, 0, ?)
+                INSERT INTO edit_wal (wal_id, conversation_id, workspace_root, files_json, payload_gzip, rolled_back, created_at, status, items_json)
+                VALUES (?, ?, ?, ?, ?, 0, ?, ?, '')
                 """,
-                (wal_id, conversation_id or "", workspace_root, files_meta, payload_gz, now_iso),
+                (wal_id, conversation_id or "", workspace_root, files_meta, payload_gz, now_iso, wal_status),
             )
             # Retain latest 25 WAL checkpoints to keep SQLite compact
             conn.execute(
@@ -3764,61 +4012,78 @@ class GuardEngine:
             )
         return wal_id
 
+    def _update_edit_wal_status(
+        self,
+        wal_id: str,
+        status: str,
+        item_states: list[dict[str, Any]] | None = None,
+    ) -> None:
+        wal_status = status if status in ("prepared", "committed", "partial", "aborted", "legacy") else "partial"
+        items_json = json.dumps(item_states or [], ensure_ascii=False)
+        with self.store._connect() as conn:
+            conn.execute(
+                "UPDATE edit_wal SET status = ?, items_json = ? WHERE wal_id = ?",
+                (wal_status, items_json, wal_id),
+            )
+
     def list_edit_wal(
         self,
         conversation_id: str | None = None,
         limit: int = 5,
+        scope: str = "session",
+        workspace_root: str | None = None,
     ) -> list[dict[str, Any]]:
-        """List recent `apply_edits` WAL snapshots for one-click undo UI."""
+        """List recent `apply_edits` WAL snapshots strictly scoped by session (or explicit `scope='global'`)."""
         lim = max(1, min(25, int(limit)))
+        norm_ws = self._norm_ws_path(workspace_root) if workspace_root else ""
         with self.store._connect() as conn:
-            if conversation_id and conversation_id not in ("__empty__", "__none__", "__new__"):
+            if scope == "global":
                 rows = conn.execute(
                     """
-                    SELECT wal_id, conversation_id, workspace_root, files_json, rolled_back, created_at
-                    FROM edit_wal
-                    WHERE conversation_id = ?
-                    ORDER BY created_at DESC LIMIT ?
-                    """,
-                    (conversation_id, lim),
-                ).fetchall()
-                if not rows:
-                    rows = conn.execute(
-                        """
-                        SELECT wal_id, conversation_id, workspace_root, files_json, rolled_back, created_at
-                        FROM edit_wal
-                        ORDER BY created_at DESC LIMIT ?
-                        """,
-                        (lim,),
-                    ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT wal_id, conversation_id, workspace_root, files_json, rolled_back, created_at
+                    SELECT wal_id, conversation_id, workspace_root, files_json, rolled_back, created_at, status
                     FROM edit_wal
                     ORDER BY created_at DESC LIMIT ?
                     """,
                     (lim,),
                 ).fetchall()
+            else:
+                if self._is_empty_cid(conversation_id):
+                    return []
+                rows = conn.execute(
+                    """
+                    SELECT wal_id, conversation_id, workspace_root, files_json, rolled_back, created_at, status
+                    FROM edit_wal
+                    WHERE conversation_id = ?
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (str(conversation_id).strip(), lim * 2 if norm_ws else lim),
+                ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
+            row_ws = str(r["workspace_root"] or "")
+            if norm_ws and self._norm_ws_path(row_ws) != norm_ws:
+                continue
             try:
                 files = json.loads(r["files_json"] or "[]")
             except Exception:
                 files = []
             if not isinstance(files, list):
                 files = []
+            raw_status = str(r["status"] or "legacy") if "status" in r.keys() else "legacy"
             out.append(
                 {
                     "wal_id": str(r["wal_id"]),
                     "conversation_id": str(r["conversation_id"] or ""),
-                    "workspace_root": str(r["workspace_root"] or ""),
+                    "workspace_root": row_ws,
                     "files": [str(f) for f in files[:8]],
                     "file_count": len(files),
                     "rolled_back": bool(int(r["rolled_back"] or 0)),
+                    "status": raw_status,
                     "created_at": str(r["created_at"] or ""),
                 }
             )
+            if len(out) >= lim:
+                break
         return out
 
     def add_force_skeleton_path(self, raw_path: str) -> dict[str, Any]:
@@ -4008,63 +4273,409 @@ class GuardEngine:
         ranked = sorted(buckets.values(), key=lambda x: (-int(x["approx_tokens"]), -int(x["hits"]), x["label"]))
         return ranked[:5]
 
+    def _validate_wal_row_scope(
+        self,
+        row: Any,
+        conversation_id: str | None = None,
+        workspace_root: str | None = None,
+        require_scope: bool = False,
+    ) -> dict[str, Any] | None:
+        """Return scope_mismatch error dict if row does not belong to requested session/workspace."""
+        row_cid = str(row["conversation_id"] or "").strip()
+        req_cid = "" if self._is_empty_cid(conversation_id) else str(conversation_id).strip()
+        if require_scope and not req_cid:
+            return {
+                "ok": False,
+                "error_code": "scope_mismatch",
+                "wal_id": str(row["wal_id"]),
+                "error": "缺少当前会话标识，已拒绝执行回退。",
+            }
+        if req_cid:
+            if row_cid != req_cid:
+                return {
+                    "ok": False,
+                    "error_code": "scope_mismatch",
+                    "wal_id": str(row["wal_id"]),
+                    "error": f"快照 `{row['wal_id']}` 不属于当前会话，已拒绝回退。",
+                }
+        row_ws = self._norm_ws_path(row["workspace_root"])
+        req_ws = self._norm_ws_path(workspace_root)
+        if req_ws and row_ws and req_ws != row_ws:
+            return {
+                "ok": False,
+                "error_code": "scope_mismatch",
+                "wal_id": str(row["wal_id"]),
+                "error": f"快照 `{row['wal_id']}` 工作区与当前目录不匹配，已拒绝回退。",
+            }
+        return None
+
+    def _classify_wal_entries(self, entries: list[dict[str, Any]]) -> dict[str, Any]:
+        """Read-only inspection classifying each WAL entry against current disk content."""
+        restore: list[dict[str, Any]] = []
+        delete: list[dict[str, Any]] = []
+        changed: list[dict[str, Any]] = []
+        missing: list[dict[str, Any]] = []
+        unknown: list[dict[str, Any]] = []
+        for ent in entries:
+            fp_raw = str(ent.get("write_target") or ent.get("path") or "")
+            fp = Path(fp_raw)
+            rel = str(ent.get("rel") or fp.name)
+            existed = bool(ent.get("existed", True))
+            after_sha = str(ent.get("after_sha256") or "").strip().lower()
+            is_symlink = bool(ent.get("is_symlink", False)) or fp.is_symlink()
+            info: dict[str, Any] = {
+                "rel": rel,
+                "path": fp_raw.replace("\\", "/"),
+                "existed": existed,
+                "is_symlink": is_symlink,
+                "expected_sha256": after_sha,
+            }
+            if not after_sha:
+                info["reason"] = "旧快照缺少写后指纹，仅支持预览或另存副本。"
+                try:
+                    if fp.exists() and fp.is_file():
+                        info["current_sha256"] = hashlib.sha256(fp.read_bytes()).hexdigest()
+                except OSError as exc:
+                    info["read_error"] = str(exc)
+                unknown.append(info)
+                continue
+            if not fp.exists():
+                info["current_sha256"] = ""
+                info["reason"] = "文件已不存在（无法核对写后内容）" if existed else "新建文件已不存在"
+                missing.append(info)
+                continue
+            try:
+                cur_bytes = fp.read_bytes()
+                cur_sha = hashlib.sha256(cur_bytes).hexdigest()
+            except OSError as exc:
+                info["reason"] = f"读取当前文件失败: {exc}"
+                unknown.append(info)
+                continue
+            info["current_sha256"] = cur_sha
+            if cur_sha == after_sha:
+                if existed:
+                    restore.append(info)
+                else:
+                    delete.append(info)
+            else:
+                info["reason"] = "文件在 AI 编辑后被继续修改（指纹不一致）"
+                changed.append(info)
+        has_conflicts = bool(changed or unknown or any(m.get("existed", True) for m in missing))
+        return {
+            "restore": restore,
+            "delete": delete,
+            "changed": changed,
+            "missing": missing,
+            "unknown": unknown,
+            "has_conflicts": has_conflicts,
+            "is_legacy": any(not str(e.get("after_sha256") or "").strip() for e in entries),
+        }
+
+    def _fetch_wal_row(
+        self,
+        wal_id: str | None = None,
+        conversation_id: str | None = None,
+        workspace_root: str | None = None,
+        require_scope: bool = False,
+    ) -> tuple[Any | None, dict[str, Any] | None]:
+        wid = str(wal_id or "").strip()
+        req_cid = "" if self._is_empty_cid(conversation_id) else str(conversation_id).strip()
+        if not wid and not req_cid:
+            return None, {
+                "ok": False,
+                "error_code": "scope_required",
+                "error": "无会话模式下必须同时指定 wal_id 和 workspace_root，禁止自动选择全局最近快照。",
+            }
+        with self.store._connect() as conn:
+            if wid:
+                row = conn.execute("SELECT * FROM edit_wal WHERE wal_id = ?", (wid,)).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM edit_wal WHERE conversation_id = ? AND rolled_back = 0 ORDER BY created_at DESC LIMIT 1",
+                    (req_cid,),
+                ).fetchone()
+        if not row:
+            return None, {
+                "ok": False,
+                "error_code": "not_found",
+                "error": f"No active WAL entry found{f' for `{wid}`' if wid else ''}.",
+            }
+        # In un-scoped CLI mode with wal_id, require explicit workspace_root
+        if wid and not req_cid and not workspace_root:
+            return None, {
+                "ok": False,
+                "error_code": "scope_required",
+                "wal_id": str(row["wal_id"]),
+                "error": "无会话模式下回退必须明确指定 workspace_root。",
+            }
+        scope_err = self._validate_wal_row_scope(
+            row,
+            conversation_id=conversation_id,
+            workspace_root=workspace_root,
+            require_scope=require_scope,
+        )
+        if scope_err:
+            return None, scope_err
+        return row, None
+
+    def preview_rollback_apply_edits(
+        self,
+        wal_id: str | None = None,
+        conversation_id: str | None = None,
+        workspace_root: str | None = None,
+        require_scope: bool = False,
+    ) -> dict[str, Any]:
+        """Read-only rollback preview checking session/workspace scope and post-edit conflicts."""
+        row, err = self._fetch_wal_row(
+            wal_id=wal_id,
+            conversation_id=conversation_id,
+            workspace_root=workspace_root,
+            require_scope=require_scope,
+        )
+        if err:
+            return err
+        raw_status = str(row["status"] or "legacy") if "status" in row.keys() else "legacy"
+        if int(row["rolled_back"] or 0):
+            return {
+                "ok": False,
+                "error_code": "already_rolled_back",
+                "wal_id": str(row["wal_id"]),
+                "status": raw_status,
+                "error": f"WAL `{row['wal_id']}` was already rolled back.",
+            }
+        entries = json.loads(gzip.decompress(bytes(row["payload_gzip"])).decode("utf-8"))
+        cls = self._classify_wal_entries(entries)
+        incomplete_wal = raw_status in ("prepared", "aborted", "partial")
+        can_rollback = (not cls["has_conflicts"]) and (not incomplete_wal) and (len(cls["restore"]) + len(cls["delete"]) > 0 or len(cls["missing"]) > 0)
+        return {
+            "ok": True,
+            "wal_id": str(row["wal_id"]),
+            "conversation_id": str(row["conversation_id"] or ""),
+            "workspace_root": str(row["workspace_root"] or ""),
+            "status": raw_status,
+            "incomplete_wal": incomplete_wal,
+            "can_rollback": can_rollback,
+            "has_conflicts": cls["has_conflicts"],
+            "is_legacy": cls["is_legacy"],
+            "restore": cls["restore"],
+            "delete": cls["delete"],
+            "changed": cls["changed"],
+            "missing": cls["missing"],
+            "unknown": cls["unknown"],
+            "summary": {
+                "restore_count": len(cls["restore"]),
+                "delete_count": len(cls["delete"]),
+                "changed_count": len(cls["changed"]),
+                "missing_count": len(cls["missing"]),
+                "unknown_count": len(cls["unknown"]),
+            },
+            "note": "注意：外部进程在预览与确认之间并发修改文件仍存在极短时间窗口，确认时将再次逐文件校验指纹。",
+        }
+
+    def save_rollback_copy(
+        self,
+        wal_id: str,
+        conversation_id: str | None = None,
+        workspace_root: str | None = None,
+        require_scope: bool = False,
+    ) -> dict[str, Any]:
+        """Safely export original bytes of a WAL snapshot to a side backup directory without overwriting live files."""
+        import base64
+
+        row, err = self._fetch_wal_row(
+            wal_id=wal_id,
+            conversation_id=conversation_id,
+            workspace_root=workspace_root,
+            require_scope=require_scope,
+        )
+        if err:
+            return err
+        ws_dir = Path(str(row["workspace_root"] or self.store.data_dir))
+        backup_root = ws_dir / ".bili_wal_backups" / str(row["wal_id"])
+        entries = json.loads(gzip.decompress(bytes(row["payload_gzip"])).decode("utf-8"))
+        saved: list[str] = []
+        for ent in entries:
+            if not ent.get("existed", True):
+                continue
+            rel = str(ent.get("rel") or Path(ent["path"]).name).replace("\\", "/").lstrip("/")
+            if ".." in Path(rel).parts:
+                rel = Path(rel).name
+            dest = backup_root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(base64.b64decode(ent["orig_b64"].encode("ascii")))
+            saved.append(rel)
+        return {
+            "ok": True,
+            "wal_id": str(row["wal_id"]),
+            "backup_dir": str(backup_root).replace("\\", "/"),
+            "saved_files": saved,
+        }
+
     def rollback_apply_edits(
         self,
         wal_id: str | None = None,
         conversation_id: str | None = None,
+        workspace_root: str | None = None,
+        require_scope: bool = False,
     ) -> dict[str, Any]:
-        """Atomically restore all files from a prior apply_edits WAL snapshot (agy-hyper WAL undo)."""
+        """Atomically restore all files from a verified WAL snapshot with conflict protection & compensation."""
         import base64
 
-        with self.store._connect() as conn:
-            if wal_id:
-                row = conn.execute("SELECT * FROM edit_wal WHERE wal_id = ?", (wal_id.strip(),)).fetchone()
-            elif conversation_id:
-                row = conn.execute(
-                    "SELECT * FROM edit_wal WHERE conversation_id = ? AND rolled_back = 0 ORDER BY created_at DESC LIMIT 1",
-                    (conversation_id,),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    "SELECT * FROM edit_wal WHERE rolled_back = 0 ORDER BY created_at DESC LIMIT 1"
-                ).fetchone()
-
-        if not row:
-            return {"ok": False, "error": f"No active WAL entry found{f' for `{wal_id}`' if wal_id else ''}."}
+        row, err = self._fetch_wal_row(
+            wal_id=wal_id,
+            conversation_id=conversation_id,
+            workspace_root=workspace_root,
+            require_scope=require_scope,
+        )
+        if err:
+            return err
+        raw_status = str(row["status"] or "legacy") if "status" in row.keys() else "legacy"
         if int(row["rolled_back"] or 0):
-            return {"ok": False, "error": f"WAL `{row['wal_id']}` was already rolled back."}
+            return {
+                "ok": False,
+                "error_code": "already_rolled_back",
+                "wal_id": str(row["wal_id"]),
+                "error": f"WAL `{row['wal_id']}` was already rolled back.",
+            }
+        if raw_status in ("prepared", "aborted", "partial"):
+            return {
+                "ok": False,
+                "error_code": "incomplete_wal",
+                "wal_id": str(row["wal_id"]),
+                "status": raw_status,
+                "error": f"WAL `{row['wal_id']}` 状态为 `{raw_status}`（未完整提交），禁止直接回退，请先预览或另存副本。",
+            }
 
         entries = json.loads(gzip.decompress(bytes(row["payload_gzip"])).decode("utf-8"))
-        restored: list[str] = []
+        # Re-read and verify ALL files right before touching disk
+        cls = self._classify_wal_entries(entries)
+        if cls["has_conflicts"]:
+            code = "legacy_snapshot" if cls["is_legacy"] else "conflict_detected"
+            return {
+                "ok": False,
+                "error_code": code,
+                "wal_id": str(row["wal_id"]),
+                "error": (
+                    "旧快照缺少写后指纹，仅允许预览或另存副本，已中止覆盖。"
+                    if cls["is_legacy"]
+                    else "检测到部分文件在 AI 编辑后被修改或缺失，已整批中止回退以保护您的改动。"
+                ),
+                "preview": {
+                    "restore": cls["restore"],
+                    "delete": cls["delete"],
+                    "changed": cls["changed"],
+                    "missing": cls["missing"],
+                    "unknown": cls["unknown"],
+                },
+            }
+
+        # Stage current content for every file before applying rollback (enables mid-batch compensation)
+        staged: list[dict[str, Any]] = []
         for ent in entries:
-            fp = Path(ent["path"])
-            if not ent.get("existed", True):
-                if fp.exists():
-                    try:
-                        fp.unlink()
-                    except OSError:
-                        pass
-            else:
-                orig_bytes = base64.b64decode(ent["orig_b64"].encode("ascii"))
-                fp.parent.mkdir(parents=True, exist_ok=True)
-                tmp_path = fp.with_name(f".{fp.name}.bili_undo_{os.getpid()}")
+            fp = Path(str(ent.get("write_target") or ent["path"]))
+            cur_existed = fp.exists()
+            cur_bytes = b""
+            cur_mode = 0o644
+            if cur_existed:
                 try:
-                    tmp_path.write_bytes(orig_bytes)
+                    cur_bytes = fp.read_bytes()
+                    cur_mode = fp.stat().st_mode
+                except OSError as exc:
+                    return {
+                        "ok": False,
+                        "error_code": "stage_failed",
+                        "wal_id": str(row["wal_id"]),
+                        "error": f"暂存当前文件 `{ent.get('rel') or fp.name}` 失败，已中止回退: {exc}",
+                    }
+            staged.append(
+                {
+                    "ent": ent,
+                    "fp": fp,
+                    "rel": str(ent.get("rel") or fp.name),
+                    "cur_existed": cur_existed,
+                    "cur_bytes": cur_bytes,
+                    "cur_mode": cur_mode,
+                }
+            )
+
+        applied: list[dict[str, Any]] = []
+        failed_items: list[dict[str, Any]] = []
+        for st_item in staged:
+            ent = st_item["ent"]
+            fp: Path = st_item["fp"]
+            rel = st_item["rel"]
+            try:
+                if not ent.get("existed", True):
+                    if fp.exists():
+                        fp.unlink()
+                else:
+                    orig_bytes = base64.b64decode(ent["orig_b64"].encode("ascii"))
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_path = fp.with_name(f".{fp.name}.bili_undo_{os.getpid()}")
                     try:
-                        os.chmod(tmp_path, int(ent.get("orig_mode", 0o644)))
-                    except Exception:
-                        pass
-                    os.replace(str(tmp_path), str(fp))
-                finally:
-                    if tmp_path.exists():
+                        tmp_path.write_bytes(orig_bytes)
                         try:
-                            tmp_path.unlink()
-                        except Exception:
+                            os.chmod(tmp_path, int(ent.get("orig_mode", 0o644)))
+                        except OSError:
                             pass
-            cid_eff = conversation_id or str(row["conversation_id"] or "")
+                        os.replace(str(tmp_path), str(fp))
+                    finally:
+                        if tmp_path.exists():
+                            try:
+                                tmp_path.unlink()
+                            except OSError:
+                                pass
+                applied.append(st_item)
+            except Exception as exc:
+                failed_items.append({"rel": rel, "error": str(exc)})
+                break
+
+        if failed_items:
+            compensated: list[str] = []
+            unrecovered: list[str] = []
+            for prev in reversed(applied):
+                fp = prev["fp"]
+                try:
+                    if not prev["cur_existed"]:
+                        if fp.exists():
+                            fp.unlink()
+                    else:
+                        fp.parent.mkdir(parents=True, exist_ok=True)
+                        ctmp = fp.with_name(f".{fp.name}.bili_rbcomp_{os.getpid()}")
+                        try:
+                            ctmp.write_bytes(prev["cur_bytes"])
+                            try:
+                                os.chmod(ctmp, int(prev["cur_mode"]))
+                            except OSError:
+                                pass
+                            os.replace(str(ctmp), str(fp))
+                        finally:
+                            if ctmp.exists():
+                                try:
+                                    ctmp.unlink()
+                                except OSError:
+                                    pass
+                    compensated.append(prev["rel"])
+                except Exception as cexc:
+                    unrecovered.append(f"{prev['rel']}: {cexc}")
+            return {
+                "ok": False,
+                "error_code": "rollback_failed",
+                "wal_id": str(row["wal_id"]),
+                "error": f"回退中途失败（{failed_items[0]['rel']}: {failed_items[0]['error']}），未标记为已回退。",
+                "files_restored": 0,
+                "failed_items": failed_items,
+                "compensated_items": compensated,
+                "unrecovered_items": unrecovered,
+            }
+
+        restored: list[str] = []
+        cid_eff = str(row["conversation_id"] or "")
+        for st_item in applied:
+            ent = st_item["ent"]
             if cid_eff:
                 self.invalidate_file_read(cid_eff, ent["path"])
-            restored.append(ent.get("rel") or fp.name)
+            restored.append(st_item["rel"])
 
         with self.store._connect() as conn:
             conn.execute("UPDATE edit_wal SET rolled_back = 1 WHERE wal_id = ?", (row["wal_id"],))
@@ -4074,6 +4685,7 @@ class GuardEngine:
             "wal_id": str(row["wal_id"]),
             "files_restored": len(restored),
             "files": restored,
+            "note": "外部并发写入仍存在极短时间窗口",
         }
 
     def apply_edits(
@@ -4091,7 +4703,11 @@ class GuardEngine:
     ) -> dict[str, Any]:
         """Full agy-fast v0.3.5 apply_edits fused with Billion-Context WAL rollback, Secret Guard & Watchdog."""
         if rollback_id:
-            return self.rollback_apply_edits(wal_id=rollback_id, conversation_id=conversation_id)
+            return self.rollback_apply_edits(
+                wal_id=rollback_id,
+                conversation_id=conversation_id,
+                workspace_root=cwd,
+            )
 
         from core.agy_fast import run_apply_edits
 
@@ -4099,7 +4715,10 @@ class GuardEngine:
         protect_secrets = bool(cfg.get("protect_secrets", True))
 
         def _commit_wal(ws_root: str, planned: list[dict[str, Any]]) -> str:
-            return self._record_edit_wal(conversation_id or "", ws_root, planned)
+            return self._record_edit_wal(conversation_id or "", ws_root, planned, status="prepared")
+
+        def _update_wal(wid: str, status: str, item_states: list[dict[str, Any]]) -> None:
+            self._update_edit_wal_status(wid, status, item_states)
 
         def _on_written(fp: Path) -> None:
             if conversation_id:
@@ -4128,6 +4747,7 @@ class GuardEngine:
             secret_checker=(is_sensitive_file if protect_secrets else None),
             binary_checker=is_binary_media_file,
             on_commit_wal=_commit_wal,
+            on_update_wal=_update_wal,
             on_file_written=_on_written,
             on_verify_done=_on_verify,
         )

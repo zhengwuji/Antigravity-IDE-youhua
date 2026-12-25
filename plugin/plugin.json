@@ -1,7 +1,7 @@
 {
   "name": "billion-context",
   "displayName": "Billion Context Studio",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "description": "Extreme Auto-Compression Closed Loop (18-language agy_outliners skeleton read guard, sliding-window burst read throttle, 2.4KB CLI cap, idle foreground auto real /compact + 100% lossless post-/compact LSM/Pins rehydration, 100K small-window mode & one-click manual /compact) fused with full agy-fast v0.3.5 local batch acceleration, Orchestrator-aware adaptive KV-cache protector & crash rescue suite for Antigravity.",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/YukinoWei/Antigravity-billion-context",

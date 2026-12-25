@@ -288,6 +288,183 @@ def _clean_user_request_preview(text: str) -> str:
     return body[:140]
 
 
+_PACK_PRIORITY_ORDER: tuple[tuple[str, str], ...] = (
+    ("goal", "Active Goal"),
+    ("next_steps", "Next Steps"),
+    ("pins", "Pinned Invariants"),
+    ("decisions", "Recent Decisions"),
+    ("modified_files", "Live Execution State"),
+    ("blocks", "Hierarchical LSM Memory Tree"),
+    ("vault_info", "FTS5 Archived Vault"),
+)
+
+
+def _normalize_pack_item(raw: Any, fallback_id: str) -> tuple[str, str]:
+    if isinstance(raw, dict):
+        iid = str(raw.get("id") or fallback_id).strip()
+        txt = str(raw.get("text") or raw.get("summary") or raw.get("content") or "").strip()
+    else:
+        iid = fallback_id
+        txt = str(raw or "").strip()
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return iid, txt
+
+
+def _format_truncated_item(iid: str, text: str, max_len: int) -> str:
+    if len(text) <= max_len:
+        return f"  - {text}"
+    suffix = f"... [src={iid}]" if iid else "..."
+    keep = max(0, max_len - len(suffix) - 4)
+    if keep < 12:
+        return ""
+    return f"  - {text[:keep].rstrip()}{suffix}"
+
+
+def pack_memory(sections: dict[str, Any], max_chars: int = 6000) -> dict[str, Any]:
+    """Deterministically pack rehydration memory within `max_chars` without breaking closing tags.
+
+    Priority order:
+      1. goal -> 2. next_steps -> 3. pins -> 4. decisions -> 5. modified_files -> 6. blocks -> 7. vault_info
+    Always reserves exact space for opening/closing tags, Recovery Protocol pointer, and omission summary.
+    Never performs negative slicing or mutates raw archives.
+    """
+    budget = int(max_chars or 0)
+    cid = str(sections.get("conversation_id") or "")
+    meta = sections.get("meta") if isinstance(sections.get("meta"), dict) else {}
+    blocks_total = int(meta.get("blocks_total") if meta.get("blocks_total") is not None else len(sections.get("blocks") or []))
+    pins_total = int(meta.get("pins_total") if meta.get("pins_total") is not None else len(sections.get("pins") or []))
+    covered_tokens = int(sections.get("covered_tokens") or 0)
+    vault_sources = int(meta.get("vault_sources") or 0)
+
+    open_tag = (
+        f'<acp-memory-rehydration conversation_id="{cid}" blocks="{blocks_total}" '
+        f'pins="{pins_total}" covered_tokens="{covered_tokens}" vault_sources="{vault_sources}">'
+    )
+    recovery_line = (
+        "Recovery Protocol: Call `search_context(query=..., workspace_wide=True)` or "
+        "`decompress(block_id=...)` to inspect verbatim pre-compaction source."
+    )
+    close_tag = "</acp-memory-rehydration>"
+    intro_line = "Lossless Billion-Context Memory Rehydration active after compaction:"
+    # Worst-case omission line reserved upfront when checking minimum viable envelope
+    omit_reserve = 96
+    min_required = len(open_tag) + 1 + len(recovery_line) + 1 + len(close_tag)
+
+    included: dict[str, int] = {k: 0 for k, _ in _PACK_PRIORITY_ORDER}
+    omitted: dict[str, int] = {k: 0 for k, _ in _PACK_PRIORITY_ORDER}
+    for k, _ in _PACK_PRIORITY_ORDER:
+        raw_items = sections.get(k) or []
+        if isinstance(raw_items, str):
+            raw_items = [raw_items] if raw_items.strip() else []
+        omitted[k] = len(raw_items)
+
+    if budget < min_required:
+        return {
+            "text": "",
+            "chars": 0,
+            "skipped": True,
+            "reason": "budget_too_small",
+            "min_required_chars": min_required,
+            "included": included,
+            "omitted": omitted,
+        }
+
+    # Include intro line only if space permits cleanly
+    header_lines = [open_tag]
+    if len(open_tag) + 1 + len(intro_line) + 1 + len(recovery_line) + 1 + len(close_tag) <= budget:
+        header_lines.append(intro_line)
+    footer_base = [recovery_line, close_tag]
+    fixed_len = sum(len(x) + 1 for x in header_lines) + sum(len(x) for x in footer_base) + 1
+    remaining = max(0, budget - fixed_len)
+    # Reserve space for omission note if we have more items than could trivially fit
+    total_raw_len = 0
+    norm_sections: list[tuple[str, str, list[tuple[str, str]]]] = []
+    for key, label in _PACK_PRIORITY_ORDER:
+        raw_items = sections.get(key) or []
+        if isinstance(raw_items, str):
+            raw_items = [raw_items] if raw_items.strip() else []
+        parsed: list[tuple[str, str]] = []
+        for idx, it in enumerate(raw_items, 1):
+            iid, txt = _normalize_pack_item(it, f"{key}_{idx}")
+            if txt:
+                parsed.append((iid, txt))
+                total_raw_len += len(txt) + 8
+        norm_sections.append((key, label, parsed))
+        omitted[key] = len(parsed)
+
+    needs_omit_reserve = total_raw_len > remaining
+    usable = max(0, remaining - (omit_reserve if needs_omit_reserve else 0))
+
+    body_lines: list[str] = []
+    used = 0
+    for key, label, items in norm_sections:
+        if not items or usable <= 0:
+            continue
+        sec_header = f"{label}:"
+        if used + len(sec_header) + 1 > usable:
+            continue
+        # Ensure at least one item (or its short summary with source ID) fits before emitting header
+        first_iid, first_txt = items[0]
+        first_line = f"  - {first_txt}"
+        avail_for_first = usable - used - len(sec_header) - 2
+        if len(first_line) > avail_for_first:
+            first_line = _format_truncated_item(first_iid, first_txt, avail_for_first)
+        if not first_line:
+            continue
+        body_lines.append(sec_header)
+        used += len(sec_header) + 1
+
+        inc_here = 0
+        for idx, (iid, txt) in enumerate(items):
+            line = first_line if idx == 0 else f"  - {txt}"
+            cost = len(line) + 1
+            if used + cost <= usable:
+                body_lines.append(line)
+                used += cost
+                inc_here += 1
+                continue
+            # Oversized single item fallback: only truncate the FIRST item of a section or high-priority entries
+            avail_here = usable - used - 1
+            if idx == 0 or key in ("goal", "next_steps", "pins"):
+                short_line = _format_truncated_item(iid, txt, min(avail_here, 220))
+                if short_line and used + len(short_line) + 1 <= usable:
+                    body_lines.append(short_line)
+                    used += len(short_line) + 1
+                    inc_here += 1
+                    continue
+            break
+        included[key] = inc_here
+        omitted[key] = max(0, len(items) - inc_here)
+
+    omit_parts = [f"{k}:{omitted[k]}" for k, _ in _PACK_PRIORITY_ORDER if omitted[k] > 0]
+    omit_line = f"Omitted (recoverable via search_context/decompress): {', '.join(omit_parts)}" if omit_parts else ""
+
+    final_lines = list(header_lines) + body_lines
+    if omit_line:
+        candidate = "\n".join(final_lines + [omit_line] + footer_base)
+        if len(candidate) <= budget:
+            final_lines.append(omit_line)
+    final_lines.extend(footer_base)
+    text = "\n".join(final_lines)
+
+    # Final hard invariant: never exceed budget and always preserve closing tag
+    if len(text) > budget:
+        # Drop trailing body lines until it fits cleanly
+        while body_lines and len("\n".join(header_lines + body_lines + footer_base)) > budget:
+            body_lines.pop()
+        text = "\n".join(header_lines + body_lines + footer_base)
+
+    return {
+        "text": text,
+        "chars": len(text),
+        "skipped": False,
+        "reason": "",
+        "min_required_chars": min_required,
+        "included": included,
+        "omitted": omitted,
+    }
+
+
 @dataclass
 class TranscriptStats:
     total_steps: int
@@ -2992,7 +3169,8 @@ class ACPStore:
                 "unfolded_compressible_ranges": [],
                 "hints": [],
                 "bloat_top5": [],
-                "wal_history": guard.list_edit_wal(conversation_id=None, limit=5),
+                "wal_history": [],
+                "compact_attempts": [],
                 "lessons": guard.list_auto_lessons(workspace_key="", limit=5),
                 "force_skeleton_paths": list(settings.get("force_skeleton_paths") or []),
             }
@@ -3163,21 +3341,16 @@ class ACPStore:
             "unfolded_compressible_ranges": status.get("unfolded_compressible_ranges", []),
             "hints": status.get("hints", []),
             "bloat_top5": guard.get_bloat_top5(cid),
-            "wal_history": guard.list_edit_wal(conversation_id=cid, limit=5),
+            "wal_history": guard.list_edit_wal(conversation_id=cid, limit=5, scope="session"),
+            "compact_attempts": guard.list_compact_attempts(conversation_id=cid, limit=5),
             "lessons": guard.list_auto_lessons(workspace_key=str((sess or {}).get("workspace_key") or ""), limit=5),
             "force_skeleton_paths": list(settings.get("force_skeleton_paths") or []),
         }
 
-    def build_memory_rehydration_block(self, conversation_id: str, max_chars: int = 6000) -> str:
-        """Build high-fidelity `<acp-memory-rehydration>` packet to inject right after `/compact`.
-
-        Preserves full workspace Pins, live modified-file & test verification anchor, latest
-        continuation goal/next_steps, T3->T2->T1 hierarchical LSM blocks (with concrete decisions
-        and edited paths), FTS5 vault source count, and explicit lossless `decompress` pointers.
-        """
+    def _collect_rehydration_sections(self, conversation_id: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         sess = self.resolve_session(conversation_id)
         if not sess:
-            return ""
+            return None, {}
         cid = sess["conversation_id"]
         ws_key = sess.get("workspace_key") or ""
         pins = self.list_pins(conversation_id=cid, workspace_key=ws_key)
@@ -3202,54 +3375,121 @@ class ACPStore:
         except Exception:
             pass
 
-        if not pins and not blocks and not mod_files and not (latest_cp and latest_cp.get("current_goal")):
-            return ""
+        goal = str(latest_cp.get("current_goal") or "").strip() if latest_cp else ""
+        ns_list = safe_json_loads(latest_cp.get("next_steps"), []) if latest_cp else []
+        if not isinstance(ns_list, list):
+            ns_list = []
+
+        decisions: list[dict[str, str]] = []
+        for b in blocks[:14]:
+            for d in (b.get("decisions") or [])[:3]:
+                ds = str(d).strip()
+                if ds:
+                    decisions.append({"id": str(b.get("block_id") or ""), "text": ds})
 
         total_raw_covered = sum(int(b.get("raw_token_estimate") or 0) for b in blocks)
-        lines = [
-            f'<acp-memory-rehydration conversation_id="{cid}" blocks="{len(blocks)}" pins="{len(pins)}" covered_tokens="{total_raw_covered}" vault_sources="{vault_count}">',
-            "Lossless Billion-Context Memory Rehydration active after compaction. Unlike standard lossy `/compact`, "
-            "every architectural invariant, edited file, decision, and archived output below remains losslessly recoverable:",
-        ]
-        if latest_cp and latest_cp.get("current_goal"):
-            lines.append(f"Active Goal: {str(latest_cp['current_goal']).strip()[:240]}")
-            ns_list = safe_json_loads(latest_cp.get("next_steps"), [])
-            if ns_list:
-                lines.append("Next Steps: " + " ; ".join(str(x)[:120] for x in ns_list[:5]))
-        if mod_files or last_test:
-            lines.append(
-                f"Live Execution State: modified=[{', '.join(mod_files[-12:]) or 'none'}]"
-                + (f" | last_test={last_test}" if last_test else "")
-            )
-        if pins:
-            lines.append(f"Pinned Invariants ({len(pins)} — MUST ALWAYS OBEY):")
-            for p in pins[:12]:
-                lines.append(f"  - [{p['pin_id']}|{p['scope']}:{p['category']}] {p['title']}: {p['content'][:240]}")
-        if blocks:
-            lines.append(
-                f"Hierarchical LSM Memory Tree ({len(blocks)} active blocks covering ~{total_raw_covered:,} historical tokens):"
-            )
-            for b in blocks[:14]:
-                ref = b.get("range_ref") or f"{format_step_ref(b['start_step'])}..{format_step_ref(b['end_step'])}"
-                summ_clean = re.sub(r"\s+", " ", str(b.get("summary") or "")).strip()[:320]
-                lines.append(f"  - [{b['block_id']}|T{b['tier']}|{ref}] {b['title']}: {summ_clean}")
-                if b.get("decisions"):
-                    lines.append("    Decisions: " + " ; ".join(str(d)[:110] for d in b["decisions"][:3]))
-                if b.get("entities"):
-                    lines.append("    Files/Entities: " + ", ".join(str(e) for e in b["entities"][:8]))
-        if vault_count > 0:
-            lines.append(
-                f"FTS5 Archived Vault: {vault_count} full CLI/tool log(s) & doc(s) indexed (query via `search_context(scope='vault', query=...)`)."
-            )
-        lines.append(
-            "Recovery Protocol: Call `search_context(query=..., workspace_wide=True)` or `decompress(block_id=...)` "
-            "to inspect 100% verbatim pre-compaction code, errors, or conversations whenever needed."
+        sections = {
+            "conversation_id": cid,
+            "covered_tokens": total_raw_covered,
+            "goal": [{"id": str(latest_cp.get("checkpoint_id") or "cp"), "text": goal}] if goal else [],
+            "next_steps": [{"id": f"ns{i+1}", "text": str(x).strip()} for i, x in enumerate(ns_list) if str(x).strip()],
+            "pins": [
+                {
+                    "id": str(p.get("pin_id") or ""),
+                    "text": f"[{p['pin_id']}|{p['scope']}:{p['category']}] {p['title']}: {p['content']}",
+                }
+                for p in pins
+            ],
+            "decisions": decisions,
+            "modified_files": [
+                {
+                    "id": "live_state",
+                    "text": (
+                        f"modified=[{', '.join(mod_files[-12:]) or 'none'}]"
+                        + (f" | last_test={last_test}" if last_test else "")
+                    ),
+                }
+            ]
+            if (mod_files or last_test)
+            else [],
+            "blocks": [
+                {
+                    "id": str(b.get("block_id") or ""),
+                    "text": (
+                        f"[{b['block_id']}|T{b['tier']}|{b.get('range_ref') or (format_step_ref(b['start_step']) + '..' + format_step_ref(b['end_step']))}] "
+                        f"{b['title']}: {re.sub(r'\\s+', ' ', str(b.get('summary') or '')).strip()}"
+                        + (f" | Files: {', '.join(str(e) for e in (b.get('entities') or [])[:8])}" if b.get("entities") else "")
+                    ),
+                }
+                for b in blocks
+            ],
+            "vault_info": (
+                [
+                    {
+                        "id": "vault",
+                        "text": f"{vault_count} full CLI/tool log(s) & doc(s) indexed (query via `search_context(scope='vault', query=...)`).",
+                    }
+                ]
+                if vault_count > 0
+                else []
+            ),
+            "meta": {
+                "blocks_total": len(blocks),
+                "pins_total": len(pins),
+                "vault_sources": vault_count,
+                "checkpoint_id": str(latest_cp.get("checkpoint_id") or "") if latest_cp else "",
+            },
+        }
+        return sess, sections
+
+    def preview_compact(self, conversation_id: str, max_chars: int = 6000) -> dict[str, Any]:
+        """Pure read-only compression preview using pack_memory without side effects."""
+        sess, sections = self._collect_rehydration_sections(conversation_id)
+        if not sess:
+            return {
+                "ok": False,
+                "error_code": "no_session",
+                "error": "未找到当前会话记录，无法生成压缩预览。",
+            }
+        cid = sess["conversation_id"]
+        packed = pack_memory(sections, max_chars=max_chars)
+        unfolded_status = "unknown"
+        unfolded_tokens = 0
+        try:
+            st = self.get_status(cid, detail="compact")
+            unfolded_tokens = int((st.get("lsm_memory") or {}).get("unfolded_compressible_tokens") or 0)
+            unfolded_status = "has_unfolded" if unfolded_tokens > 0 else "folded"
+        except Exception:
+            unfolded_status = "unknown"
+        return {
+            "ok": True,
+            "conversation_id": cid,
+            "read_only": True,
+            "max_chars": int(max_chars),
+            "chars": int(packed["chars"]),
+            "skipped": bool(packed["skipped"]),
+            "reason": str(packed.get("reason") or ""),
+            "included": packed["included"],
+            "omitted": packed["omitted"],
+            "unfolded_status": unfolded_status,
+            "unfolded_tokens_estimate": unfolded_tokens,
+            "unfolded_note": "未折叠内容将保留待压缩，实际内容以执行压缩时为准。" if unfolded_tokens > 0 else "当前已折叠部分可直接预览。",
+            "preview_text": packed["text"],
+        }
+
+    def build_memory_rehydration_block(self, conversation_id: str, max_chars: int = 6000) -> str:
+        """Build high-fidelity `<acp-memory-rehydration>` packet prioritizing goal & next steps."""
+        sess, sections = self._collect_rehydration_sections(conversation_id)
+        if not sess:
+            return ""
+        has_content = any(
+            sections.get(k)
+            for k in ("goal", "next_steps", "pins", "decisions", "modified_files", "blocks")
         )
-        lines.append("</acp-memory-rehydration>")
-        text = "\n".join(lines)
-        if len(text) > max_chars:
-            text = text[: max_chars - 30] + "\n</acp-memory-rehydration>"
-        return text
+        if not has_content:
+            return ""
+        packed = pack_memory(sections, max_chars=max_chars)
+        return packed["text"] if not packed["skipped"] else ""
 
     def check_and_record_compaction_rehydration(
         self,
@@ -3312,5 +3552,23 @@ class ACPStore:
             except Exception:
                 pass
             block = self.build_memory_rehydration_block(conversation_id)
+            try:
+                self.get_guard().update_compact_attempt_events(
+                    conversation_id,
+                    transcript_path=sess.get("transcript_path") if sess else None,
+                    post_tokens=physical_tokens if physical_tokens > 0 else None,
+                    rehydrated=bool(block),
+                )
+            except Exception:
+                pass
             return block or None
+        try:
+            self.get_guard().update_compact_attempt_events(
+                conversation_id,
+                transcript_path=sess.get("transcript_path") if sess else None,
+                post_tokens=physical_tokens if physical_tokens > 0 else None,
+                rehydrated=False,
+            )
+        except Exception:
+            pass
         return None

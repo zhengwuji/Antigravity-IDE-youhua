@@ -4,7 +4,7 @@
 
 **面向 Google Antigravity 的全链路上下文工程、自适应缓存保活、高速本地批处理与崩溃抢救插件**
 
-![Version](https://img.shields.io/badge/version-v4.0.0-5e6ad2?style=flat-square)
+![Version](https://img.shields.io/badge/version-v4.1.0-5e6ad2?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.12%2B%20Stdlib-34c77b?style=flat-square)
 ![Dependencies](https://img.shields.io/badge/dependencies-zero-34c77b?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-56b6f6?style=flat-square)
@@ -20,7 +20,7 @@
 
 它直击长周期 AI 编程的 5 大痛点：
 
-| 常见痛点 | Billion Context Studio v4.0.0 解决方案 |
+| 常见痛点 | Billion Context Studio v4.1.0 解决方案 |
 | :--- | :--- |
 | 长对话越写越慢、上下文突然爆窗 | **极致自动压缩闭环（Auto + Manual）**：前端 18 语言骨架强控（`12KB` + 突发读流控 + `2.4KB` CLI 上限）+ 后台 `<20ms / 0 Token` 自动 `T1→T2→T3` LSM 折叠 + **空闲超阈值自动真 `/compact` 清窗** + 一键手动压缩自动生成续接点并发送 `/compact` |
 | 感觉和正常 `/compact` 没区别，压缩后丢架构与细节 | 抗 EOF 重试的 `CHECKPOINT` 精准检测 + 6,000 字符高保真 `<acp-memory-rehydration>` 自动无损回注（Pins + 真实决策 + 修改账本 + LSM 树 + FTS5 知识库）+ 随时 `decompress` 还原原文 |
@@ -87,7 +87,7 @@ python bili.py install
 
 ### 方式二：Release 插件包解压安装
 
-1. 前往 [Releases](../../releases) 下载 `billion-context-plugin-v4.0.0.zip`。
+1. 前往 [Releases](../../releases) 下载 `billion-context-plugin-v4.1.0.zip`。
 2. 解压至 Antigravity 插件目录（确保目录内直接包含 `plugin.json`）：
    - **Windows**：`C:\Users\<你的用户名>\.gemini\config\plugins\billion-context\`
    - **macOS / Linux**：`~/.gemini/config/plugins/billion-context/`

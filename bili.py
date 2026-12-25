@@ -22,15 +22,37 @@ from core.guard_engine import extract_code_outline  # noqa: E402
 import install as installer  # noqa: E402
 
 
-def get_plugin_version() -> str:
+def _read_manifest_version(path: Path) -> str:
     try:
-        meta = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
-        v = str(meta.get("version") or "").strip()
-        if v:
-            return v
+        if path.is_file():
+            meta = json.loads(path.read_text(encoding="utf-8"))
+            v = str(meta.get("version") or "").strip()
+            if v:
+                return v
     except Exception:
         pass
-    return "3.2.1"
+    return ""
+
+
+def _read_git_short_commit(repo_dir: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=2.5,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def get_plugin_version() -> str:
+    return _read_manifest_version(PLUGIN_DIR / "plugin.json") or "unknown"
 
 
 PLUGIN_VERSION = get_plugin_version()
@@ -167,8 +189,30 @@ def cmd_doctor(store: ACPStore, as_json: bool = True, workspace: str | None = No
     guard = store.get_guard()
     agentapi_cmd = guard.resolve_agentapi_executable()
 
+    source_version = _read_manifest_version(PLUGIN_DIR / "plugin.json")
+    installed_version = _read_manifest_version(installed_dir / "plugin.json")
+    sidecar_version = _read_manifest_version(PLUGIN_DIR / "sidecars" / "watchdog" / "package.json")
+    installed_sidecar_version = _read_manifest_version(installed_dir / "sidecars" / "watchdog" / "package.json")
+    source_commit = _read_git_short_commit(ROOT_DIR)
+    version_warnings: list[str] = []
+    if source_version and installed_version and source_version != installed_version:
+        version_warnings.append(f"source({source_version}) != installed({installed_version})")
+    if source_version and sidecar_version and source_version != sidecar_version:
+        version_warnings.append(f"plugin({source_version}) != sidecar({sidecar_version})")
+    if installed_dir.exists() and not installed_version:
+        version_warnings.append("installed plugin.json missing or unreadable")
+    if installed_sidecar_version and sidecar_version and installed_sidecar_version != sidecar_version:
+        version_warnings.append(f"sidecar({sidecar_version}) != installed_sidecar({installed_sidecar_version})")
+
     checks = {
-        "version": PLUGIN_VERSION,
+        "version": source_version or PLUGIN_VERSION,
+        "source_version": source_version,
+        "installed_version": installed_version,
+        "sidecar_version": sidecar_version,
+        "installed_sidecar_version": installed_sidecar_version,
+        "source_commit": source_commit,
+        "version_mismatch": bool(version_warnings),
+        "version_warnings": version_warnings,
         "plugin_source_dir": str(PLUGIN_DIR),
         "plugin_installed": installed_dir.exists(),
         "installed_path": str(installed_dir),
@@ -412,8 +456,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp_map.add_argument("--focus", default="", help="Optional keyword focus boost")
 
     sp_un = sub.add_parser("undo", help="Atomically rollback a prior apply_edits WAL batch")
-    sp_un.add_argument("wal_id", nargs="?", default=None, help="Optional wal_id (defaults to latest active WAL)")
+    sp_un.add_argument("wal_id", nargs="?", default=None, help="Optional wal_id (required without --cid)")
     sp_un.add_argument("--cid", default=None)
+    sp_un.add_argument("--workspace", default=None, help="Explicit workspace root (required without --cid)")
+
+    sp_he = sub.add_parser("handoff-export", help="Export a portable cross-AI handoff bundle (HANDOFF.md + context.json)")
+    sp_he.add_argument("--conversation-id", "--cid", dest="conversation_id", required=True)
+    sp_he.add_argument("--out", default=None, help="Target new directory when passing --write")
+    sp_he.add_argument("--write", action="store_true", help="Write HANDOFF.md & context.json (preview-only by default)")
+    sp_he.add_argument("--json", action="store_true")
 
     sp_cp = sub.add_parser("checkpoint", help="Create or view continuation checkpoint")
     sp_cp.add_argument("--cid", default=None)
@@ -596,12 +647,38 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "benchmark":
         return cmd_benchmark(store, args)
     if args.cmd == "undo":
-        res = guard.rollback_apply_edits(wal_id=args.wal_id, conversation_id=args.cid)
+        res = guard.rollback_apply_edits(
+            wal_id=args.wal_id,
+            conversation_id=args.cid,
+            workspace_root=args.workspace,
+        )
         if res.get("ok"):
             print(f"[bili] Rolled back {res['wal_id']}: restored {res['files_restored']} file(s): {', '.join(res['files'])}")
             return 0
         print(f"[bili] Undo failed: {res.get('error')}")
         return 1
+    if args.cmd == "handoff-export":
+        from core.handoff_export import export_handoff_bundle
+
+        res = export_handoff_bundle(
+            store,
+            conversation_id=args.conversation_id,
+            out_dir=args.out,
+            write=bool(args.write),
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0 if res.get("ok") else 1
+        if not res.get("ok"):
+            print(f"[bili] handoff-export failed: {res.get('error')}")
+            return 1
+        if res.get("written"):
+            print(f"[bili] Exported handoff bundle to: {res['out_dir']}")
+            for fp in res.get("files_written") or []:
+                print(f"  - {fp}")
+            return 0
+        print(res.get("markdown_preview") or "")
+        return 0
     if args.cmd == "mode":
         updated = guard.update_settings({"read_preset": args.preset})
         print(f"[bili] Read Quota Guard preset -> {updated['read_preset']}")

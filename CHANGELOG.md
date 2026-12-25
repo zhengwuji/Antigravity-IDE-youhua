@@ -1,5 +1,20 @@
 # 更新日志 (Changelog)
 
+## v4.1.0 (2026-12-25)
+
+### 全量采纳 AI-ROADMAP 优化任务（01–09）：WAL 安全闭环、双端一致、压缩回执、离线交接包、面板稳定性与版本统一
+- **01 回退记录会话隔离（`guard_engine.py`、`acp_store.py`、`dashboard.html`）**：`list_edit_wal` 默认 `scope="session"`，空会话或无记录直接返回 `[]`（不再回退全局）；执行回退前严格校验 `conversation_id` 与规范化 `workspace_root`；无会话 CLI 模式要求显式指定 `wal_id` 和 `--workspace`；切换会话立即清空旧按钮，`scope_mismatch` 自动刷新列表。
+- **02 回退前只读预览与冲突保护（`guard_engine.py`、`agy_fast.py`、`dashboard.html`）**：WAL 载荷逐项记录 `after_sha256`、`orig_sha256`、`write_target` 与符号链接标记；新增 `preview_rollback_apply_edits` 分组返回 `restore / delete / changed / missing / unknown`；确认时复检全部文件，冲突整批中止，旧快照缺指纹仅允许预览或 `另存副本`；执行前暂存当前内容、禁止吞掉删除异常、失败尝试补偿。
+- **03 批量写入失败语义加固（`agy_fast.py`、`guard_engine.py`）**：分离预检通过项与失败项（`best_effort` 严格跳过并发改动文件）；配置 WAL 回调但持久化失败时默认中止；`edit_wal` 新增 `status` 状态机（`prepared / committed / partial / aborted / legacy`）与 `items_json`；失败尝试补偿并区分写盘失败（`stage="write"`）与写后校验失败（`stage="verify"`）。
+- **04 双端面板动作对齐（`mcp_server.py`、`bridge.py`）**：补齐 MCP 端缺失的 `app_rollback_edit`、`app_add_skeleton_rule`、`app_remove_skeleton_rule`，并双端统一新增 `app_preview_rollback`、`app_save_rollback_copy`、`app_preview_compact`，均返回含 `action_result` 的快照。
+- **05 优先级记忆打包器（`acp_store.py`）**：新增纯函数 `pack_memory(sections, max_chars)`，预留闭合标签、`Recovery Protocol` 与省略提示；按 目标 → 下一步 → Pins → 决策 → 修改文件 → LSM 块 → FTS5 索引 分配空间；超小预算返回 `skipped=True`（杜绝负切片）。
+- **06 压缩预览与结果回执（`acp_store.py`、`guard_engine.py`、`dashboard.html`）**：新增只读 `preview_compact` 与「预览」按钮；新增 `attempt_id` 回执跟踪 `checkpoint_saved -> dispatched -> checkpoint_observed -> rehydrated | timeout`，区分延迟到达事件，超时不自动重发，绝不假称模型已读。
+- **07 跨 AI 离线交接包（`handoff_export.py`、`bili.py`）**：新增 `python bili.py handoff-export --conversation-id ID [--out DIR] [--write]`，默认预览、`--write` 创建新目录且禁止覆盖；输出字段一致的 `HANDOFF.md` 与 `context.json`，自动脱敏敏感信息并剔除绝对路径。
+- **08 面板防过期与自适应降频（`dashboard.html`）**：请求携带 `sessionEpoch` 丢弃切换后的过期响应；空闲时基于非时钟字段稳定性指纹逐步退避 `1.5s -> 6s`，聚焦/切换/操作立即恢复 `1.5s`，保留轻量本地会话切换检测。
+- **09 版本号统一与联合体检增强（`plugin.json`、`package.json`、`hook_runner.py`、`bili.py`）**：以 `plugin/plugin.json` 为单一版本来源，统一当前版本至 `4.1.0`；`hook_runner.py` 运行时读常量无 Git 子进程；`bili.py doctor --json` 新增 `source_version`、`installed_version`、`sidecar_version`、`source_commit`、`version_mismatch` 与 `version_warnings`。
+
+---
+
 ## v4.0.1 (2026-12-22)
 
 ### Sidecar 常驻 Worker + 多客户端联合体检 + 膨胀 Top 5 / WAL 回退 / 自动经验沉淀

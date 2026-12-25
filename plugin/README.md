@@ -1,10 +1,10 @@
-# Billion Context Studio (v4.0.0) for Google Antigravity
+# Billion Context Studio (v4.1.0) for Google Antigravity
 
 Native **Extreme Auto-Compression Closed Loop + Full `agy-fast v0.3.5` Local Batch Acceleration + Orchestrator-Aware Adaptive KV-Cache Protector + Watchdog Sidecar** plugin for Google Antigravity, fusing [`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context), [`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast), and [`zou172866/Antigravity-agy-dart`](https://github.com/zou172866/Antigravity-agy-dart) in pure Python 3.12 stdlib (zero external dependencies).
 
 ## Included Customizations
 
-- **Extreme Auto-Compression Closed Loop (`v4.0.0`)**:
+- **Extreme Auto-Compression Closed Loop (`v4.1.0`)**:
   - **Source-Side 18-Language Skeleton Read Guard (`extreme-12k`)**: Oversized unranged reads, oversized ranged slices, and sliding-window burst reads (`>=3` medium files / `>=32KB` in 120s) return signatures-only 18-language `agy_outliners` skeletons on 1st strike (cutting intake by 75–90%; 2nd strike passes through cleanly).
   - **2.4KB Adaptive CLI Cap**: Automatically tightens `cli_filter.py` inline output ceiling to `2.4 KB` in Extreme mode (`3.6 KB` under 100K/high-pressure, `6 KB` normal) while archiving full logs to FTS5 Vault.
   - **Idle Over-Threshold Auto Real `/compact`**: Watchdog Sidecar monitors interactive non-subagent tabs; when idle (`20s..900s`), zero active LLM/tool turns exist, occupancy breaches threshold (default `80%` of adaptive model window, or optional `100K/200K/512K`), and Antigravity is foreground, it seals LSM + `acp_handoff.md` and auto-dispatches real `/compact` (10-min anti-loop cooldown) followed by 100% lossless post-`/compact` rehydration.

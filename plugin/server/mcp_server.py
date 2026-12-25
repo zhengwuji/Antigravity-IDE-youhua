@@ -528,6 +528,81 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
         },
         "_meta": {"ui": {"visibility": ["app"]}},
     },
+    {
+        "name": "app_preview_compact",
+        "description": "App-only: read-only preview of what pack_memory will retain/omit after compaction.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string"},
+                "max_chars": {"type": "integer"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "app_preview_rollback",
+        "description": "App-only: read-only WAL rollback preview verifying session scope and post-edit conflicts.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string"},
+                "wal_id": {"type": "string"},
+                "workspace_root": {"type": "string"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "app_save_rollback_copy",
+        "description": "App-only: safely save original WAL snapshot files to a backup folder without overwriting live files.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string"},
+                "wal_id": {"type": "string"},
+                "workspace_root": {"type": "string"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "app_rollback_edit",
+        "description": "App-only: rollback a verified session-scoped apply_edits WAL snapshot.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string"},
+                "wal_id": {"type": "string"},
+                "workspace_root": {"type": "string"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "app_add_skeleton_rule",
+        "description": "App-only: add a file path/suffix to force_skeleton_paths.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string"},
+                "path": {"type": "string"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "app_remove_skeleton_rule",
+        "description": "App-only: remove a file path/suffix from force_skeleton_paths.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string"},
+                "path": {"type": "string"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
 ]
 
 # Canonical alphabetical sort by tool name for 100% deterministic Turn-0 prefix hash
@@ -911,6 +986,14 @@ def _handle_tool_call(store: ACPStore, name: str, args: dict[str, Any]) -> dict[
 
     if name == "app_manual_compress":
         cid = args.get("conversation_id")
+        sess = store.resolve_session(cid) if cid and cid != "__empty__" else None
+        tx_path = sess.get("transcript_path") if sess else None
+        pre_tok = 0
+        if sess:
+            try:
+                pre_tok = int((store.get_status(cid, detail="compact").get("telemetry") or {}).get("physical_prompt_tokens") or 0)
+            except Exception:
+                pre_tok = 0
         sw_res = store.auto_compress_sweep(
             conversation_id=cid,
             max_folds=8,
@@ -932,13 +1015,125 @@ def _handle_tool_call(store: ACPStore, name: str, args: dict[str, Any]) -> dict[
         if bool(args.get("dispatch_compact", False)):
             from core.composer_dispatch import dispatch_composer_compact
 
-            sw_res["compact_dispatch"] = dispatch_composer_compact("/compact", allow_hotkey_fallback=False)
+            sw_res["compact_dispatch"] = dispatch_composer_compact(
+                "/compact",
+                allow_hotkey_fallback=False,
+                transcript_path=tx_path,
+                verify_checkpoint_sec=float(args.get("verify_checkpoint_sec") or 0.0),
+            )
         else:
             sw_res["compact_dispatch"] = {"dispatched": False, "method": "skipped", "reason": "未请求自动发送"}
+        if cid and cid != "__empty__":
+            try:
+                att = guard.record_compact_attempt(
+                    conversation_id=cid,
+                    source="manual",
+                    pre_tokens=pre_tok,
+                    checkpoint_id=str(sw_res.get("checkpoint_id") or ""),
+                    transcript_path=tx_path,
+                    dispatched=bool((sw_res.get("compact_dispatch") or {}).get("dispatched")),
+                    dispatch_result=sw_res.get("compact_dispatch"),
+                )
+                sw_res["attempt_id"] = att.get("attempt_id")
+                sw_res["compact_attempt"] = att
+            except Exception:
+                pass
         snap = store.get_estimator_snapshot(conversation_id=cid)
         snap["action_result"] = sw_res
         return {
             "content": [{"type": "text", "text": json.dumps(sw_res, ensure_ascii=False)}],
+            "structuredContent": snap,
+            "isError": False,
+        }
+
+    if name == "app_preview_compact":
+        cid = args.get("conversation_id")
+        max_c = int(args.get("max_chars") or 6000)
+        pv = store.preview_compact(conversation_id=cid or "__empty__", max_chars=max_c)
+        snap = store.get_estimator_snapshot(conversation_id=cid)
+        snap["action_result"] = pv
+        return {
+            "content": [{"type": "text", "text": json.dumps(pv, ensure_ascii=False)}],
+            "structuredContent": snap,
+            "isError": False,
+        }
+
+    if name == "app_preview_rollback":
+        cid = args.get("conversation_id")
+        wal_id = args.get("wal_id") or None
+        ws_root = args.get("workspace_root") or None
+        pv = guard.preview_rollback_apply_edits(
+            wal_id=wal_id,
+            conversation_id=None if not cid or cid == "__empty__" else cid,
+            workspace_root=ws_root,
+            require_scope=True,
+        )
+        snap = store.get_estimator_snapshot(conversation_id=cid)
+        snap["action_result"] = pv
+        return {
+            "content": [{"type": "text", "text": json.dumps(pv, ensure_ascii=False)}],
+            "structuredContent": snap,
+            "isError": False,
+        }
+
+    if name == "app_save_rollback_copy":
+        cid = args.get("conversation_id")
+        wal_id = str(args.get("wal_id") or "").strip()
+        ws_root = args.get("workspace_root") or None
+        res_copy = guard.save_rollback_copy(
+            wal_id=wal_id,
+            conversation_id=None if not cid or cid == "__empty__" else cid,
+            workspace_root=ws_root,
+            require_scope=True,
+        )
+        snap = store.get_estimator_snapshot(conversation_id=cid)
+        snap["action_result"] = res_copy
+        return {
+            "content": [{"type": "text", "text": json.dumps(res_copy, ensure_ascii=False)}],
+            "structuredContent": snap,
+            "isError": False,
+        }
+
+    if name == "app_rollback_edit":
+        cid = args.get("conversation_id")
+        wal_id = args.get("wal_id") or None
+        ws_root = args.get("workspace_root") or None
+        rb_res = guard.rollback_apply_edits(
+            wal_id=wal_id,
+            conversation_id=None if not cid or cid == "__empty__" else cid,
+            workspace_root=ws_root,
+            require_scope=True,
+        )
+        snap = store.get_estimator_snapshot(conversation_id=cid)
+        snap["action_result"] = rb_res
+        return {
+            "content": [{"type": "text", "text": json.dumps(rb_res, ensure_ascii=False)}],
+            "structuredContent": snap,
+            "isError": False,
+        }
+
+    if name == "app_add_skeleton_rule":
+        cid = args.get("conversation_id")
+        raw_path = str(args.get("path") or "").strip()
+        if not raw_path:
+            raise ValueError("Missing path for app_add_skeleton_rule")
+        rule_res = guard.add_force_skeleton_path(raw_path)
+        snap = store.get_estimator_snapshot(conversation_id=cid)
+        snap["action_result"] = rule_res
+        return {
+            "content": [{"type": "text", "text": json.dumps(rule_res, ensure_ascii=False)}],
+            "structuredContent": snap,
+            "isError": False,
+        }
+
+    if name == "app_remove_skeleton_rule":
+        cid = args.get("conversation_id")
+        raw_path = str(args.get("path") or "").strip()
+        rule_res = guard.remove_force_skeleton_path(raw_path)
+        snap = store.get_estimator_snapshot(conversation_id=cid)
+        snap["action_result"] = rule_res
+        return {
+            "content": [{"type": "text", "text": json.dumps(rule_res, ensure_ascii=False)}],
             "structuredContent": snap,
             "isError": False,
         }

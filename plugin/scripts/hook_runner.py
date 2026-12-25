@@ -33,6 +33,20 @@ from core.acp_store import ACPStore, default_data_dir, estimate_tokens, normaliz
 from core.guard_engine import analyze_kv_cache_and_loops, is_safe_filterable_command  # noqa: E402
 
 
+def _load_plugin_version() -> str:
+    try:
+        meta = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
+        v = str(meta.get("version") or "").strip()
+        if v:
+            return v
+    except Exception:
+        pass
+    return "unknown"
+
+
+PLUGIN_VERSION = _load_plugin_version()
+
+
 def _make_system_step(text: str) -> dict[str, Any]:
     return {"systemMessage": {"systemMessage": text}}
 
@@ -146,7 +160,7 @@ def handle_session_start(store: ACPStore, payload: dict[str, Any]) -> dict[str, 
     settings = guard.get_settings()
     lines = [
         f"<acp-session conversation_id=\"{cid}\" parent=\"{sess.get('parent_conversation_id') or 'root'}\">",
-        "Billion-Context v4.0.0 active (Extreme Auto-Compression Closed Loop: 18-Lang Skeleton Read Guard + Burst Cap + Idle Foreground Auto-/compact + One-Click Manual Checkpoint & /compact + Full agy-fast v0.3.5 Acceleration + Zero-LLM LSM T1/T2/T3 + Orchestrator-Aware KV-Cache Guard + Atomic WAL apply_edits + Crash Rescue). "
+        f"Billion-Context v{PLUGIN_VERSION} active (Extreme Auto-Compression Closed Loop: 18-Lang Skeleton Read Guard + Burst Cap + Idle Foreground Auto-/compact + One-Click Manual Checkpoint & /compact + Full agy-fast v0.3.5 Acceleration + Zero-LLM LSM T1/T2/T3 + Orchestrator-Aware KV-Cache Guard + Atomic WAL apply_edits + Crash Rescue). "
         "Core tools: `acp_status`, `compress`, `decompress`, `search_context`, `batch_search`, `quick_outline`, `read_slices`, "
         "`apply_edits`, `run_checks`, `ctx_index`, `ctx_execute`, `ctx_rescue`, `context_estimator_ui`.",
     ]

@@ -321,7 +321,8 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
             "cwd": str(self.tmp_path),
         }
         res_start = process_hook({**common, "hookEventName": "SessionStart"}, data_dir=self.data_dir)
-        self.assertIn("v4.0.0 active", res_start["injectSteps"][0]["systemMessage"]["systemMessage"])
+        cur_ver = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))["version"]
+        self.assertIn(f"v{cur_ver} active", res_start["injectSteps"][0]["systemMessage"]["systemMessage"])
 
         # 280000 + 9*3000 = 307000 / 512000 = 60.0% -> SOFT -> UI-only zero-prefix alert (systemMessage == "")!
         res_pre = process_hook({**common, "hookEventName": "PreInvocation", "invocationNum": 1}, data_dir=self.data_dir)
@@ -1420,7 +1421,8 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
 
         # 4) Dashboard UI contract: uses backend `dispatch_compact: true`, never broken `sendMessage("/compact")`
         html_ui = (PLUGIN_DIR / "ui" / "dashboard.html").read_text(encoding="utf-8")
-        self.assertIn("v4.0.0", html_ui)
+        cur_ver = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))["version"]
+        self.assertIn(f"v{cur_ver}", html_ui)
         self.assertIn("dispatch_compact: true", html_ui)
         self.assertNotIn("window.sidecar.agent.sendMessage", html_ui)
         self.assertIn("manualCompressInFlight", html_ui)
@@ -1877,7 +1879,8 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
             },
         )
         start_msg = start_v40["injectSteps"][0]["systemMessage"]["systemMessage"]
-        self.assertIn("v4.0.0 active", start_msg)
+        cur_ver = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))["version"]
+        self.assertIn(f"v{cur_ver} active", start_msg)
         self.assertIn("Extreme Auto-Compress Active", start_msg)
 
         # 5) Idle Over-Threshold Auto Real `/compact` Closed Loop + Safety Gates
@@ -2020,7 +2023,8 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         self.assertIn("dispatch_compact=True", buf_st.getvalue())
 
         ui_html = (PLUGIN_DIR / "ui" / "dashboard.html").read_text(encoding="utf-8")
-        for token in ("v4.0.0", "swExtremeAuto", "swAutoCompactDispatch", "extreme-12k", 'data-thresh="80"', "极致闭环"):
+        cur_ver = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))["version"]
+        for token in (f"v{cur_ver}", "swExtremeAuto", "swAutoCompactDispatch", "extreme-12k", 'data-thresh="80"', "极致闭环"):
             self.assertIn(token, ui_html)
         self.assertNotIn("上下文水位", ui_html)
         self.assertNotIn("物理:", ui_html)
@@ -2806,6 +2810,7 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, env_clean, clear=True),
             mock.patch("pathlib.Path.home", return_value=fake_home),
+            mock.patch.object(cw, "get_foreground_surface_app_data_dir", return_value=None),
         ):
             # 1) default_app_data_dir prefers the surface that actually has plugin_data/billion-context
             self.assertEqual(default_app_data_dir(), ide_dir)
@@ -3225,6 +3230,287 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         })
         ws_new = next(s for s in guard.list_watchdog_sessions() if s["conversation_id"] == cid)
         self.assertEqual(ws_new["keepalive_count"], 0)
+
+    def test_v41_roadmap_01_to_09_comprehensive(self) -> None:
+        import base64
+        import gzip
+        import io
+        import os
+        import re
+        from contextlib import redirect_stdout
+        from unittest import mock
+        import bili
+        from core.acp_store import pack_memory
+        from core.handoff_export import export_handoff_bundle
+        from server import mcp_server as ms
+        from sidecars.watchdog import bridge as br
+
+        ws = self.tmp_path / "roadmap_ws"
+        ws.mkdir(parents=True, exist_ok=True)
+        other_ws = self.tmp_path / "other_ws"
+        other_ws.mkdir(parents=True, exist_ok=True)
+        data_dir = self.tmp_path / "roadmap_data"
+        store = ACPStore(data_dir=data_dir)
+        guard = store.get_guard()
+
+        # --- Task 01: Strict session isolation for WAL list & rollback ---
+        f1 = ws / "alpha.txt"
+        f2 = ws / "beta.txt"
+        f1.write_text("line1\nline2\n", encoding="utf-8")
+        f2.write_text("keep\n", encoding="utf-8")
+        res_a = guard.apply_edits(
+            edits=[
+                {"path": "alpha.txt", "target": "line2", "replacement": "line2_ai"},
+                {"path": "new_file.txt", "create": "created_by_ai\n"},
+            ],
+            cwd=str(ws),
+            conversation_id="conv-A",
+        )
+        self.assertTrue(res_a["ok"], res_a)
+        wid_a = res_a["rollback_id"]
+        self.assertEqual(len(guard.list_edit_wal(conversation_id="conv-A", scope="session")), 1)
+        self.assertEqual(guard.list_edit_wal(conversation_id="conv-B", scope="session"), [])
+        self.assertEqual(guard.list_edit_wal(conversation_id="", scope="session"), [])
+        self.assertEqual(guard.list_edit_wal(conversation_id="__empty__", scope="session"), [])
+        self.assertEqual(len(guard.list_edit_wal(conversation_id=None, scope="global")), 1)
+        self.assertEqual(store.get_estimator_snapshot(conversation_id="__empty__")["wal_history"], [])
+
+        # Cross-session rollback & wrong workspace & unscoped CLI rejected with 0 writes
+        rb_cross = guard.rollback_apply_edits(wal_id=wid_a, conversation_id="conv-B")
+        self.assertFalse(rb_cross["ok"])
+        self.assertEqual(rb_cross["error_code"], "scope_mismatch")
+        rb_ws = guard.rollback_apply_edits(wal_id=wid_a, conversation_id="conv-A", workspace_root=str(other_ws))
+        self.assertFalse(rb_ws["ok"])
+        self.assertEqual(rb_ws["error_code"], "scope_mismatch")
+        rb_cli = guard.rollback_apply_edits(wal_id=wid_a, conversation_id=None, workspace_root=None)
+        self.assertFalse(rb_cli["ok"])
+        self.assertEqual(rb_cli["error_code"], "scope_required")
+        self.assertEqual(f1.read_text(encoding="utf-8"), "line1\nline2_ai\n")
+        self.assertFalse(guard.list_edit_wal(conversation_id="conv-A")[0]["rolled_back"])
+
+        # --- Task 02: Read-only preview, conflict detection, legacy copy-aside, mid-batch failure ---
+        pv_ok = guard.preview_rollback_apply_edits(wal_id=wid_a, conversation_id="conv-A")
+        self.assertTrue(pv_ok["ok"])
+        self.assertTrue(pv_ok["can_rollback"])
+        self.assertEqual(pv_ok["summary"]["restore_count"], 1)
+        self.assertEqual(pv_ok["summary"]["delete_count"], 1)
+
+        # Modify created file after preview -> whole batch must abort
+        (ws / "new_file.txt").write_text("user_edited_new\n", encoding="utf-8")
+        pv_conf = guard.preview_rollback_apply_edits(wal_id=wid_a, conversation_id="conv-A")
+        self.assertFalse(pv_conf["can_rollback"])
+        self.assertTrue(pv_conf["has_conflicts"])
+        self.assertEqual(pv_conf["summary"]["changed_count"], 1)
+        rb_conf = guard.rollback_apply_edits(wal_id=wid_a, conversation_id="conv-A")
+        self.assertFalse(rb_conf["ok"])
+        self.assertEqual(rb_conf["error_code"], "conflict_detected")
+        self.assertEqual(f1.read_text(encoding="utf-8"), "line1\nline2_ai\n")
+        self.assertEqual((ws / "new_file.txt").read_text(encoding="utf-8"), "user_edited_new\n")
+
+        # Restore created content so conflict clears, then simulate mid-batch unlink failure
+        (ws / "new_file.txt").write_bytes(b"created_by_ai\n")
+        orig_unlink = Path.unlink
+        def _fail_new_unlink(self_p: Path, *a: Any, **kw: Any) -> None:
+            if self_p.name == "new_file.txt":
+                raise PermissionError("locked for test")
+            return orig_unlink(self_p, *a, **kw)
+        with mock.patch.object(Path, "unlink", _fail_new_unlink):
+            rb_fail = guard.rollback_apply_edits(wal_id=wid_a, conversation_id="conv-A")
+        self.assertFalse(rb_fail["ok"])
+        self.assertEqual(rb_fail["error_code"], "rollback_failed")
+        self.assertEqual(f1.read_text(encoding="utf-8"), "line1\nline2_ai\n")  # compensated!
+        self.assertFalse(guard.list_edit_wal(conversation_id="conv-A")[0]["rolled_back"])
+
+        # Real clean rollback restores alpha.txt and deletes new_file.txt byte-for-byte
+        rb_good = guard.rollback_apply_edits(wal_id=wid_a, conversation_id="conv-A")
+        self.assertTrue(rb_good["ok"], rb_good)
+        self.assertEqual(f1.read_text(encoding="utf-8"), "line1\nline2\n")
+        self.assertFalse((ws / "new_file.txt").exists())
+        self.assertFalse(guard.rollback_apply_edits(wal_id=wid_a, conversation_id="conv-A")["ok"])
+
+        # Legacy snapshot without after_sha256 -> blocks overwrite, allows save_rollback_copy
+        leg_entries = [{
+            "path": str(f1).replace("\\", "/"),
+            "rel": "alpha.txt",
+            "existed": True,
+            "orig_mode": 0o644,
+            "orig_b64": base64.b64encode(b"legacy_orig").decode("ascii"),
+        }]
+        with store._connect() as conn:
+            conn.execute(
+                "INSERT INTO edit_wal (wal_id, conversation_id, workspace_root, files_json, payload_gzip, rolled_back, created_at, status, items_json) VALUES (?, ?, ?, ?, ?, 0, ?, 'legacy', '')",
+                ("wal_legacy_1", "conv-A", str(ws), '["alpha.txt"]', gzip.compress(json.dumps(leg_entries).encode("utf-8")), "2026-01-01T00:00:00+00:00"),
+            )
+        pv_leg = guard.preview_rollback_apply_edits(wal_id="wal_legacy_1", conversation_id="conv-A")
+        self.assertTrue(pv_leg["is_legacy"])
+        self.assertFalse(pv_leg["can_rollback"])
+        rb_leg = guard.rollback_apply_edits(wal_id="wal_legacy_1", conversation_id="conv-A")
+        self.assertEqual(rb_leg["error_code"], "legacy_snapshot")
+        cp_leg = guard.save_rollback_copy(wal_id="wal_legacy_1", conversation_id="conv-A")
+        self.assertTrue(cp_leg["ok"])
+        self.assertEqual((Path(cp_leg["backup_dir"]) / "alpha.txt").read_bytes(), b"legacy_orig")
+        self.assertEqual(f1.read_text(encoding="utf-8"), "line1\nline2\n")  # untouched!
+
+        # --- Task 03: WAL failure aborts before write, best_effort skips stale, write vs verify ---
+        with mock.patch.object(guard, "_record_edit_wal", side_effect=RuntimeError("disk full")):
+            res_wal_fail = guard.apply_edits(
+                edits=[{"path": "alpha.txt", "target": "line2", "replacement": "NO_TOUCH"}],
+                cwd=str(ws),
+                conversation_id="conv-A",
+            )
+        self.assertFalse(res_wal_fail["ok"])
+        self.assertEqual(res_wal_fail["error_code"], "wal_commit_failed")
+        self.assertEqual(f1.read_text(encoding="utf-8"), "line1\nline2\n")
+
+        # Mid-batch strict write failure on 2nd file compensates 1st and marks WAL aborted
+        f3 = ws / "gamma.txt"
+        f3.write_text("g1\n", encoding="utf-8")
+        orig_replace = os.replace
+        def _fail_gamma(src: str, dst: str) -> None:
+            if Path(dst).name == "gamma.txt":
+                raise PermissionError("busy gamma")
+            return orig_replace(src, dst)
+        with mock.patch("os.replace", side_effect=_fail_gamma):
+            res_mid = guard.apply_edits(
+                edits=[
+                    {"path": "beta.txt", "target": "keep", "replacement": "changed"},
+                    {"path": "gamma.txt", "target": "g1", "replacement": "g2"},
+                ],
+                cwd=str(ws),
+                conversation_id="conv-A",
+            )
+        self.assertFalse(res_mid["ok"])
+        self.assertEqual(res_mid["stage"], "write")
+        self.assertEqual(res_mid["files_modified"], 0)
+        self.assertEqual(f2.read_text(encoding="utf-8"), "keep\n")
+        self.assertEqual(f3.read_text(encoding="utf-8"), "g1\n")
+
+        # Verify failure distinguished from write failure
+        res_vfail = guard.apply_edits(
+            edits=[{"path": "beta.txt", "target": "keep", "replacement": "kept_v2"}],
+            cwd=str(ws),
+            conversation_id="conv-A",
+            verify=f'"{sys.executable}" -c "import sys; sys.exit(2)"',
+        )
+        self.assertTrue(res_vfail.get("verify_failed"))
+        self.assertEqual(res_vfail.get("stage"), "verify")
+        self.assertEqual(res_vfail["files_modified"], 1)
+
+        # --- Task 04: Dual-surface action parity contract ---
+        ui_html = (PLUGIN_DIR / "ui" / "dashboard.html").read_text(encoding="utf-8")
+        ui_actions = set(re.findall(r'callBackendAction\("(app_[a-z_]+)"', ui_html))
+        mcp_tools = {t["name"] for t in ms.TOOLS_SPEC}
+        self.assertTrue(ui_actions, "Expected callBackendAction app_* references")
+        for act in sorted(ui_actions):
+            self.assertIn(act, mcp_tools, f"Missing MCP tool for dashboard action: {act}")
+        # Verify both bridge & MCP return matching preview action_result
+        store.register_session("conv-A", transcript_path=None, cwd=str(ws))
+        b_pv = br.handle_action(store, "app_preview_rollback", {"conversation_id": "conv-A", "wal_id": res_vfail["rollback_id"]})
+        m_pv = ms._handle_tool_call(store, "app_preview_rollback", {"conversation_id": "conv-A", "wal_id": res_vfail["rollback_id"]})["structuredContent"]
+        self.assertEqual(b_pv["action_result"]["summary"], m_pv["action_result"]["summary"])
+
+        # --- Task 05: Pure `pack_memory` priority & boundary invariants ---
+        sample_sec = {
+            "conversation_id": "conv-pack",
+            "goal": [{"id": "cp1", "text": "交付全部 9 项优化任务 🚀"}],
+            "next_steps": [{"id": "ns1", "text": "运行完整测试并验证 ✅"}],
+            "pins": [{"id": "p1", "text": "超长固定约束 " + ("不要破坏兼容性。" * 120)}],
+            "blocks": [{"id": f"b{i}", "text": f"历史块 {i} " + ("细节摘要内容。" * 40)} for i in range(14)],
+            "meta": {"blocks_total": 14, "pins_total": 1, "vault_sources": 3},
+        }
+        p0 = pack_memory(sample_sec, max_chars=0)
+        self.assertTrue(p0["skipped"])
+        self.assertEqual(p0["chars"], 0)
+        for cap in (1000, 6000):
+            pk = pack_memory(sample_sec, max_chars=cap)
+            self.assertFalse(pk["skipped"])
+            self.assertLessEqual(pk["chars"], cap)
+            self.assertTrue(pk["text"].endswith("</acp-memory-rehydration>"))
+            self.assertIn("Recovery Protocol:", pk["text"])
+            self.assertIn("交付全部 9 项优化任务 🚀", pk["text"])
+            self.assertEqual(pk["text"], pack_memory(sample_sec, max_chars=cap)["text"])
+
+        # --- Task 06: Read-only compact preview & attempt receipts ---
+        tx_c = ws / "tx_compact.jsonl"
+        tx_c.write_text('{"step_index":0,"type":"USER_INPUT","content":"hi"}\n', encoding="utf-8")
+        store.register_session("conv-C", transcript_path=str(tx_c), cwd=str(ws))
+        pv_before_cps = len(store.list_checkpoints(limit=10))
+        pv_cmp = store.preview_compact("conv-C", max_chars=1500)
+        self.assertTrue(pv_cmp["ok"])
+        self.assertTrue(pv_cmp["read_only"])
+        self.assertEqual(len(store.list_checkpoints(limit=10)), pv_before_cps)
+
+        att = guard.record_compact_attempt(
+            conversation_id="conv-C", source="manual", pre_tokens=100000, checkpoint_id="cp1",
+            transcript_path=str(tx_c), dispatched=True, dispatch_result={"method": "uia"}, now_ts=1000.0,
+        )
+        # Cross-session event does not affect conv-C
+        guard.update_compact_attempt_events("conv-OTHER", transcript_path=str(tx_c), now_ts=1020.0)
+        self.assertEqual(guard.list_compact_attempts("conv-C")[0]["stage"], "dispatched")
+        # Timeout marks timeout without auto-resend
+        guard.update_compact_attempt_events("conv-C", transcript_path=str(tx_c), now_ts=1200.0)
+        self.assertEqual(guard.list_compact_attempts("conv-C")[0]["stage"], "timeout")
+        # Delayed CHECKPOINT updates the original attempt!
+        tx_c.write_text(
+            '{"step_index":0,"type":"USER_INPUT","content":"hi"}\n'
+            '{"step_index":1,"type":"CHECKPOINT","content":"compacted"}\n',
+            encoding="utf-8",
+        )
+        guard.update_compact_attempt_events("conv-C", transcript_path=str(tx_c), post_tokens=22000, now_ts=1210.0)
+        upd_att = guard.list_compact_attempts("conv-C")[0]
+        self.assertEqual(upd_att["attempt_id"], att["attempt_id"])
+        self.assertEqual(upd_att["stage"], "checkpoint_observed")
+        self.assertEqual(upd_att["delta_tokens"], -78000)
+        self.assertFalse(upd_att["model_read_confirmed"])
+
+        # --- Task 07: Cross-AI handoff export ---
+        no_cp = export_handoff_bundle(store, "conv-NO-CP", write=False)
+        self.assertEqual(no_cp["error_code"], "no_checkpoint")
+        store.create_checkpoint(
+            conversation_id="conv-C",
+            current_goal="完成交接包导出 sk-1234567890abcdef123456 位于 " + str(ws / "alpha.txt"),
+            next_steps=["验证 context.json"],
+            write_artifact=False,
+        )
+        out_cn = ws / "中文交接包"
+        pv_he = export_handoff_bundle(store, "conv-C", out_dir=out_cn, write=False)
+        self.assertTrue(pv_he["ok"])
+        self.assertFalse(out_cn.exists())
+        self.assertNotIn("sk-1234567890abcdef123456", pv_he["markdown_preview"])
+        self.assertIn("alpha.txt", pv_he["markdown_preview"])
+        wr_he = export_handoff_bundle(store, "conv-C", out_dir=out_cn, write=True)
+        self.assertTrue(wr_he["ok"])
+        self.assertTrue((out_cn / "HANDOFF.md").is_file())
+        self.assertTrue((out_cn / "context.json").is_file())
+        # Refuse overwrite
+        wr_dup = export_handoff_bundle(store, "conv-C", out_dir=out_cn, write=True)
+        self.assertEqual(wr_dup["error_code"], "output_exists")
+
+        # --- Task 08: Dashboard anti-stale & adaptive polling markers ---
+        for tok in ("sessionEpoch", "computeStabilitySig", "MAX_POLL_MS = 6000", "resetPollBackoff", "walPreviewBox", "compactReceiptStrip"):
+            self.assertIn(tok, ui_html)
+
+        # --- Task 09: Version single-source consistency & doctor JSON ---
+        src_ver = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))["version"]
+        sc_ver = json.loads((PLUGIN_DIR / "sidecars" / "watchdog" / "package.json").read_text(encoding="utf-8"))["version"]
+        self.assertEqual(src_ver, sc_ver)
+        self.assertIn(f"v{src_ver}", ui_html)
+        self.assertIn(f'version: "{src_ver}"', ui_html)
+        self.assertIn(f"v{src_ver}", (PLUGIN_DIR / "rules" / "AGENTS.md").read_text(encoding="utf-8"))
+        self.assertIn(f"v{src_ver}", (ROOT_DIR / "README.md").read_text(encoding="utf-8"))
+        self.assertIn(f"v{src_ver}", (PLUGIN_DIR / "README.md").read_text(encoding="utf-8"))
+        self.assertIn(f"## v{src_ver}", (ROOT_DIR / "CHANGELOG.md").read_text(encoding="utf-8"))
+
+        fake_installed = self.tmp_path / "old_installed"
+        fake_installed.mkdir()
+        (fake_installed / "plugin.json").write_text('{"version":"4.0.0"}', encoding="utf-8")
+        buf = io.StringIO()
+        with mock.patch.object(bili.installer, "TARGET_DIR", fake_installed), redirect_stdout(buf):
+            bili.cmd_doctor(store, as_json=True, workspace=str(ws))
+        doc = json.loads(buf.getvalue())
+        self.assertEqual(doc["source_version"], src_ver)
+        self.assertEqual(doc["installed_version"], "4.0.0")
+        self.assertTrue(doc["version_mismatch"])
 
 
 if __name__ == "__main__":

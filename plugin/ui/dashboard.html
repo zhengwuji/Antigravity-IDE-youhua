@@ -1067,7 +1067,7 @@
           </svg>
         </div>
         <div style="min-width:0;">
-          <div class="brand-title">Billion Context <span class="brand-ver">v4.0.0</span></div>
+          <div class="brand-title">Billion Context <span class="brand-ver">v4.1.0</span></div>
           <div id="lblModelSub" class="brand-sub">采样模型加载中 · 动态窗口引擎</div>
         </div>
       </div>
@@ -1171,6 +1171,7 @@
             </svg>
             <span id="lblManualCompress">手动压缩</span>
           </button>
+          <button id="btnPreviewCompact" class="btn" type="button" title="只读预览压缩后将保留/省略的内容（不创建续接点、不发送指令）">预览</button>
           <button id="btnQuickCheckpoint" class="btn" type="button">
             <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
@@ -1180,6 +1181,8 @@
           <button id="btnQuickFold" class="btn" type="button" style="display:none;">折叠推荐区间</button>
           <button id="btnQuickDistill" class="btn" type="button" style="display:none;">蒸馏 T1→T2</button>
         </div>
+        <div id="compactReceiptStrip" style="display:none;margin-top:8px;padding:7px 9px;border-radius:6px;background:rgba(94,106,210,0.08);border:1px solid rgba(94,106,210,0.22);font-size:11px;line-height:1.45;"></div>
+        <div id="compactPreviewBox" style="display:none;margin-top:8px;padding:8px 10px;border-radius:6px;background:var(--bg-subtle,rgba(128,128,128,0.08));border:1px solid var(--border-subtle,rgba(128,128,128,0.2));font-size:11px;"></div>
       </div>
     </div>
 
@@ -1354,6 +1357,7 @@
           </div>
           <span id="lblWalCount" class="mono" style="color:var(--text-dim);">0 条</span>
         </div>
+        <div id="walPreviewBox" style="display:none;margin-bottom:8px;padding:8px 10px;border-radius:6px;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.28);font-size:11px;"></div>
         <div id="walHistoryList" class="item-list"></div>
       </div>
     </div>
@@ -1537,6 +1541,12 @@
       let currentPane = "overview";
       let toastTimer = null;
       let pollInFlight = false;
+      let pendingRefreshAfterFlight = false;
+      let sessionEpoch = 0;
+      let pollTimerId = null;
+      let pollIntervalMs = 1500;
+      let stablePollStreak = 0;
+      let lastStabilitySig = "";
       let liveTtlSec = 0;
       let liveWarmth = "COLD";
       let hostCapabilities = {};
@@ -1544,6 +1554,8 @@
       let lastRenderedCid = "__init__";
       let initialized = false;
       let explicitHostTheme = null;
+      const BASE_POLL_MS = 1500;
+      const MAX_POLL_MS = 6000;
 
       // Automatic Host (Antigravity `preload.js` --background luminance) + OS `prefers-color-scheme` theme sync
       function syncSystemTheme() {
@@ -1712,6 +1724,59 @@
         return Boolean(hostCapabilities && (hostCapabilities.message || hostCapabilities.updateModelContext));
       }
 
+      function bumpSessionEpoch() {
+        sessionEpoch += 1;
+        resetPollBackoff();
+      }
+
+      function computeStabilitySig(data) {
+        if (!data || typeof data !== "object") return "";
+        const est = data.estimator || {};
+        const lsm = data.lsm || {};
+        const kv = data.kv_cache || {};
+        const wal = Array.isArray(data.wal_history) ? data.wal_history.map((w) => w.wal_id + ":" + (w.rolled_back ? 1 : 0) + ":" + (w.status || "")).join(",") : "";
+        const cmp = Array.isArray(data.compact_attempts) ? data.compact_attempts.map((a) => a.attempt_id + ":" + (a.stage || "") + ":" + (a.delta_tokens ?? "")).join(",") : "";
+        return [
+          data.conversation_id || "",
+          est.physical_prompt_tokens || 0,
+          est.active_input_tokens || 0,
+          est.compaction_count || 0,
+          est.last_measured_step || "",
+          lsm.active_blocks || 0,
+          lsm.pins_count || 0,
+          kv.warmth || "",
+          wal,
+          cmp,
+        ].join("|");
+      }
+
+      function scheduleNextPoll(delayMs) {
+        if (pollTimerId) {
+          clearTimeout(pollTimerId);
+          pollTimerId = null;
+        }
+        const wait = Math.max(BASE_POLL_MS, Math.min(MAX_POLL_MS, Number(delayMs) || pollIntervalMs));
+        pollTimerId = setTimeout(() => {
+          pollTimerId = null;
+          if (!document.hidden && initialized) {
+            refreshDashboard(true);
+          } else {
+            scheduleNextPoll(wait);
+          }
+        }, wait);
+      }
+
+      function resetPollBackoff(triggerImmediate) {
+        pollIntervalMs = BASE_POLL_MS;
+        stablePollStreak = 0;
+        lastStabilitySig = "";
+        if (triggerImmediate && initialized && !document.hidden) {
+          refreshDashboard(true);
+        } else if (initialized) {
+          scheduleNextPoll(BASE_POLL_MS);
+        }
+      }
+
       function resetSessionDom() {
         liveTtlSec = 0;
         liveWarmth = "COLD";
@@ -1723,6 +1788,16 @@
         if (vs) vs.value = "";
         const aw = document.getElementById("auditResultWrap");
         if (aw) { aw.style.display = "none"; aw.innerHTML = ""; }
+        const walEl = document.getElementById("walHistoryList");
+        if (walEl) walEl.innerHTML = '<div style="font-size:11px;color:var(--text-ter);">暂无 apply_edits WAL 快照记录。</div>';
+        const walLbl = document.getElementById("lblWalCount");
+        if (walLbl) walLbl.textContent = "0 条";
+        const walPv = document.getElementById("walPreviewBox");
+        if (walPv) { walPv.style.display = "none"; walPv.innerHTML = ""; }
+        const cpPv = document.getElementById("compactPreviewBox");
+        if (cpPv) { cpPv.style.display = "none"; cpPv.innerHTML = ""; }
+        const cpRc = document.getElementById("compactReceiptStrip");
+        if (cpRc) { cpRc.style.display = "none"; cpRc.innerHTML = ""; }
       }
 
       function applyHostContext(ctx) {
@@ -1734,6 +1809,7 @@
         const nextCid = extractHostCid(ctx);
         if (nextCid && nextCid !== boundConversationId) {
           boundConversationId = nextCid;
+          bumpSessionEpoch();
           resetSessionDom();
           if (initialized) refreshDashboard(true);
         }
@@ -2258,35 +2334,154 @@
           });
         }
 
-        // WAL Edit History panel
-        const walItems = Array.isArray(data.wal_history) ? data.wal_history : [];
+        // Compact Attempt Receipts strip (Task 06)
+        const cmpAttempts = Array.isArray(data.compact_attempts) ? data.compact_attempts : [];
+        const rcStrip = document.getElementById("compactReceiptStrip");
+        if (rcStrip) {
+          if (cmpAttempts.length === 0) {
+            rcStrip.style.display = "none";
+            rcStrip.innerHTML = "";
+          } else {
+            const latest = cmpAttempts[0];
+            const stageLabels = {
+              checkpoint_saved: "已存续接点",
+              dispatched: "已发送 /compact（待观测 CHECKPOINT）",
+              checkpoint_observed: "已观测新 CHECKPOINT",
+              rehydrated: "已生成回注（未确认模型已读）",
+              timeout: "超时未观测新 CHECKPOINT（不自动重发）",
+              created: "已创建记录",
+            };
+            const stTxt = stageLabels[latest.stage] || String(latest.stage || "");
+            let deltaTxt = "";
+            if (typeof latest.delta_tokens === "number") {
+              deltaTxt = " · 窗口变化 " + (latest.delta_tokens > 0 ? "+" : "") + fmtCompact(latest.delta_tokens) +
+                (latest.new_input_during_window ? "（含期间新增输入）" : "");
+            }
+            rcStrip.style.display = "block";
+            rcStrip.innerHTML = '<span class="mono" style="color:var(--text-dim);">' + esc(latest.attempt_id || "") + '</span> · <strong>' + esc(stTxt) + '</strong>' + esc(deltaTxt);
+          }
+        }
+
+        // WAL Edit History panel (Task 01 strict session scope + Task 02 read-only preview before confirm)
+        const activeCid = data.conversation_id ? String(data.conversation_id) : "";
+        const walItems = Array.isArray(data.wal_history)
+          ? data.wal_history.filter((w) => activeCid && String(w.conversation_id || "") === activeCid)
+          : [];
         const walLbl = document.getElementById("lblWalCount");
         const walEl = document.getElementById("walHistoryList");
+        const walPv = document.getElementById("walPreviewBox");
         if (walLbl) walLbl.textContent = walItems.length + " 条";
         if (walEl) {
           walEl.innerHTML = walItems.length === 0
-            ? '<div style="font-size:11px;color:var(--text-ter);">暂无 apply_edits WAL 快照记录。</div>'
+            ? '<div style="font-size:11px;color:var(--text-ter);">暂无当前会话的 apply_edits WAL 快照记录。</div>'
             : walItems.map((w) => {
                 const filesTxt = (w.files || []).slice(0, 3).join(", ") + ((w.file_count || 0) > 3 ? (" 等" + w.file_count + "文件") : "");
-                const rbBtn = w.rolled_back
+                const isBadStatus = w.status === "prepared" || w.status === "aborted" || w.status === "partial";
+                const canClick = Boolean(activeCid) && !w.rolled_back && String(w.conversation_id || "") === activeCid;
+                const statusBadge = w.rolled_back
                   ? '<span class="tag">已回退</span>'
-                  : '<button class="btn js-wal-rb" data-wal="' + esc(w.wal_id) + '" type="button" style="padding:2px 8px;font-size:10px;">回退</button>';
-                return '<div class="item-card"><div class="item-top"><span class="mono" style="font-size:11px;">' + esc(w.wal_id) + '</span>' + rbBtn + '</div>' +
+                  : (isBadStatus ? '<span class="tag warn">' + esc(w.status) + '</span>' : '');
+                const rbBtn = w.rolled_back
+                  ? statusBadge
+                  : (statusBadge + ' <button class="btn js-wal-rb" data-wal="' + esc(w.wal_id) + '" type="button"' + (canClick ? '' : ' disabled') + ' style="padding:2px 8px;font-size:10px;">预览回退</button>');
+                return '<div class="item-card"><div class="item-top"><span class="mono" style="font-size:11px;">' + esc(w.wal_id) + '</span><span>' + rbBtn + '</span></div>' +
                   '<div style="font-size:11px;color:var(--text-ter);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(filesTxt || "-") + ' · ' + esc(String(w.created_at || "").slice(11, 19)) + '</div></div>';
               }).join("");
           walEl.querySelectorAll(".js-wal-rb").forEach((btn) => {
             btn.addEventListener("click", async () => {
               const wid = btn.dataset.wal || "";
+              const reqCid = activeCid;
+              const reqEpoch = sessionEpoch;
+              if (!reqCid) {
+                showToast("缺少当前会话上下文，已禁用回退", true);
+                return;
+              }
+              resetPollBackoff();
               try {
-                const p = await callBackendAction("app_rollback_edit", {
-                  conversation_id: state && state.conversation_id ? state.conversation_id : undefined,
+                const pvResp = await callBackendAction("app_preview_rollback", {
+                  conversation_id: reqCid,
                   wal_id: wid,
                 });
-                const ar = p && p.action_result ? p.action_result : {};
-                if (p) renderAll(p);
-                showToast(ar.ok ? ("已回退 " + (ar.files_restored || 0) + " 个文件") : ("回退失败: " + (ar.error || "未知错误")), !ar.ok);
+                if (reqEpoch !== sessionEpoch) return;
+                const pv = pvResp && pvResp.action_result ? pvResp.action_result : {};
+                if (pv.error_code === "scope_mismatch") {
+                  showToast("快照不属于当前会话，已刷新列表", true);
+                  if (pvResp) renderAll(pvResp);
+                  return;
+                }
+                if (!pv.ok) {
+                  showToast("预览失败: " + (pv.error || "未知错误"), true);
+                  return;
+                }
+                if (walPv) {
+                  const s = pv.summary || {};
+                  const parts = [];
+                  if (s.restore_count) parts.push("恢复 " + s.restore_count + " 文件");
+                  if (s.delete_count) parts.push("删除新建 " + s.delete_count + " 文件");
+                  if (s.changed_count) parts.push("冲突已改动 " + s.changed_count + " 文件");
+                  if (s.missing_count) parts.push("已缺失 " + s.missing_count + " 文件");
+                  if (s.unknown_count) parts.push("旧快照未知 " + s.unknown_count + " 文件");
+                  const listNames = (arr, lbl) => (arr && arr.length)
+                    ? ('<div style="margin-top:3px;"><strong>' + lbl + '：</strong>' + arr.map((x) => esc(x.rel)).join("、") + '</div>')
+                    : "";
+                  const btnConfirm = pv.can_rollback
+                    ? '<button id="btnConfirmWalRb" class="btn primary" type="button" style="padding:2px 8px;font-size:10px;">确认回退</button>'
+                    : '';
+                  const btnSaveCopy = (pv.is_legacy || pv.has_conflicts)
+                    ? '<button id="btnSaveWalCopy" class="btn" type="button" style="padding:2px 8px;font-size:10px;">另存副本</button>'
+                    : '';
+                  walPv.style.display = "block";
+                  walPv.innerHTML =
+                    '<div><strong>回退预览 ' + esc(pv.wal_id) + '</strong> · ' + esc(parts.join(" · ") || "无待恢复项") + '</div>' +
+                    listNames(pv.restore, "将恢复") +
+                    listNames(pv.delete, "将删除") +
+                    listNames(pv.changed, "冲突（保留用户修改）") +
+                    listNames(pv.missing, "缺失") +
+                    listNames(pv.unknown, "缺指纹旧快照") +
+                    '<div style="color:var(--text-ter);margin-top:3px;">' + esc(pv.note || "") + '</div>' +
+                    '<div style="display:flex;gap:6px;margin-top:6px;">' + btnConfirm + btnSaveCopy +
+                    '<button id="btnCancelWalRb" class="btn" type="button" style="padding:2px 8px;font-size:10px;">取消</button></div>';
+                  const btnCancel = document.getElementById("btnCancelWalRb");
+                  if (btnCancel) btnCancel.onclick = () => { walPv.style.display = "none"; walPv.innerHTML = ""; };
+                  const btnCopy = document.getElementById("btnSaveWalCopy");
+                  if (btnCopy) {
+                    btnCopy.onclick = async () => {
+                      btnCopy.disabled = true;
+                      const cpRes = await callBackendAction("app_save_rollback_copy", { conversation_id: reqCid, wal_id: wid });
+                      if (reqEpoch !== sessionEpoch) return;
+                      const car = cpRes && cpRes.action_result ? cpRes.action_result : {};
+                      showToast(car.ok ? ("已另存副本至 " + (car.backup_dir || "")) : ("另存失败: " + (car.error || "")), !car.ok);
+                      walPv.style.display = "none";
+                    };
+                  }
+                  const btnOk = document.getElementById("btnConfirmWalRb");
+                  if (btnOk) {
+                    btnOk.onclick = async () => {
+                      btnOk.disabled = true;
+                      try {
+                        const p = await callBackendAction("app_rollback_edit", {
+                          conversation_id: reqCid,
+                          wal_id: wid,
+                        });
+                        if (reqEpoch !== sessionEpoch) return;
+                        const ar = p && p.action_result ? p.action_result : {};
+                        if (p) renderAll(p);
+                        walPv.style.display = "none";
+                        walPv.innerHTML = "";
+                        if (ar.error_code === "scope_mismatch") {
+                          showToast("快照不属于当前会话，已刷新列表", true);
+                          refreshDashboard(true);
+                          return;
+                        }
+                        showToast(ar.ok ? ("已回退 " + (ar.files_restored || 0) + " 个文件") : ("回退中止: " + (ar.error || "检测到冲突")), !ar.ok);
+                      } catch (e2) {
+                        showToast("回退失败: " + e2.message, true);
+                      }
+                    };
+                  }
+                }
               } catch (err) {
-                showToast("回退失败: " + err.message, true);
+                showToast("回退预览失败: " + err.message, true);
               }
             });
           });
@@ -2351,6 +2546,7 @@
             const nextCid = inpArgs.conversation_id.trim();
             if (nextCid !== boundConversationId) {
               boundConversationId = nextCid;
+              bumpSessionEpoch();
               resetSessionDom();
             }
           }
@@ -2365,25 +2561,67 @@
       });
 
       async function refreshDashboard(silent) {
-        if (pollInFlight) return;
+        if (pollInFlight) {
+          pendingRefreshAfterFlight = true;
+          return;
+        }
         pollInFlight = true;
+        pendingRefreshAfterFlight = false;
+        const reqEpoch = sessionEpoch;
+        let reqCid = null;
         try {
           if (isSidecarMode()) {
-            const curCid = getSidecarConvId() || null;
-            if (lastRenderedCid !== "__init__" && curCid !== lastRenderedCid) {
+            reqCid = getSidecarConvId() || null;
+            if (lastRenderedCid !== "__init__" && reqCid !== lastRenderedCid) {
+              bumpSessionEpoch();
               resetSessionDom();
             }
-            const p = await callBackendAction("app_refresh_estimator", { conversation_id: curCid || "__empty__" });
-            if (p) renderAll(p);
+            const curEpoch = sessionEpoch;
+            const p = await callBackendAction("app_refresh_estimator", { conversation_id: reqCid || "__empty__" });
+            // Drop stale responses if session switched while request was in flight
+            const latestCid = getSidecarConvId() || null;
+            if (curEpoch !== sessionEpoch || latestCid !== reqCid) {
+              pendingRefreshAfterFlight = true;
+              return;
+            }
+            if (p) {
+              const sig = computeStabilitySig(p);
+              if (sig && sig === lastStabilitySig) {
+                stablePollStreak += 1;
+                pollIntervalMs = Math.min(MAX_POLL_MS, BASE_POLL_MS + Math.min(3, stablePollStreak) * 1500);
+              } else {
+                lastStabilitySig = sig;
+                stablePollStreak = 0;
+                pollIntervalMs = BASE_POLL_MS;
+              }
+              renderAll(p);
+            }
           } else {
             let args = {};
             if (boundConversationId) {
+              reqCid = boundConversationId;
               args = { conversation_id: boundConversationId };
             } else if (initialized && !hasActiveConversationSurface()) {
+              reqCid = "__empty__";
               args = { conversation_id: "__empty__" };
             }
             const p = await callBackendAction("app_refresh_estimator", args);
-            if (p) renderAll(p);
+            if (reqEpoch !== sessionEpoch) {
+              pendingRefreshAfterFlight = true;
+              return;
+            }
+            if (p) {
+              const sig = computeStabilitySig(p);
+              if (sig && sig === lastStabilitySig) {
+                stablePollStreak += 1;
+                pollIntervalMs = Math.min(MAX_POLL_MS, BASE_POLL_MS + Math.min(3, stablePollStreak) * 1500);
+              } else {
+                lastStabilitySig = sig;
+                stablePollStreak = 0;
+                pollIntervalMs = BASE_POLL_MS;
+              }
+              renderAll(p);
+            }
           }
         } catch (err) {
           if (!state) {
@@ -2402,6 +2640,12 @@
           if (!silent) showToast("刷新失败: " + err.message, true);
         } finally {
           pollInFlight = false;
+          if (pendingRefreshAfterFlight && initialized && !document.hidden) {
+            pendingRefreshAfterFlight = false;
+            scheduleNextPoll(BASE_POLL_MS);
+          } else if (initialized) {
+            scheduleNextPoll(pollIntervalMs);
+          }
         }
       }
 
@@ -2412,16 +2656,22 @@
         return mm + ":" + ss;
       }
 
-      // Live 1.5s automatic synchronization + 1s TTL ticker
+      // Fast local-only session switch detector (zero HTTP traffic while idle!)
       setInterval(() => {
-        if (!document.hidden && initialized) refreshDashboard(true);
-      }, 1500);
+        if (document.hidden || !initialized || !isSidecarMode()) return;
+        const curCid = getSidecarConvId() || null;
+        if (lastRenderedCid !== "__init__" && curCid !== lastRenderedCid) {
+          bumpSessionEpoch();
+          resetSessionDom();
+          refreshDashboard(true);
+        }
+      }, BASE_POLL_MS);
 
       document.addEventListener("visibilitychange", () => {
-        if (!document.hidden && initialized) refreshDashboard(true);
+        if (!document.hidden && initialized) resetPollBackoff(true);
       });
       window.addEventListener("focus", () => {
-        if (initialized) refreshDashboard(true);
+        if (initialized) resetPollBackoff(true);
       });
 
       setInterval(() => {
@@ -2472,12 +2722,53 @@
 
       let manualCompressInFlight = false;
 
+      document.getElementById("btnPreviewCompact").addEventListener("click", async () => {
+        const box = document.getElementById("compactPreviewBox");
+        if (!state || !state.conversation_id) {
+          showToast("新会话尚无对话记录，无法预览", true);
+          return;
+        }
+        const reqEpoch = sessionEpoch;
+        const reqCid = state.conversation_id;
+        resetPollBackoff();
+        try {
+          const p = await callBackendAction("app_preview_compact", { conversation_id: reqCid });
+          if (reqEpoch !== sessionEpoch) return;
+          const pv = (p && p.action_result) || {};
+          if (!pv.ok) {
+            showToast("预览失败: " + (pv.error || "未知错误"), true);
+            return;
+          }
+          const inc = pv.included || {};
+          const omi = pv.omitted || {};
+          const incTxt = Object.entries(inc).filter(([, v]) => v > 0).map(([k, v]) => k + ":" + v).join(" · ") || "无";
+          const omiTxt = Object.entries(omi).filter(([, v]) => v > 0).map(([k, v]) => k + ":" + v).join(" · ") || "无";
+          if (box) {
+            box.style.display = "block";
+            box.innerHTML =
+              '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+              '<strong>只读压缩预览（' + esc(String(pv.chars || 0)) + '/' + esc(String(pv.max_chars || 6000)) + ' 字符）</strong>' +
+              '<button id="btnCloseCompactPv" class="btn" type="button" style="padding:1px 6px;font-size:10px;">收起</button></div>' +
+              '<div style="margin-top:4px;">保留：' + esc(incTxt) + '</div>' +
+              '<div>省略：' + esc(omiTxt) + '</div>' +
+              '<div style="color:var(--text-ter);margin-top:2px;">未折叠部分：' + esc(pv.unfolded_status || "unknown") + '（' + esc(pv.unfolded_note || "") + '）</div>';
+            const btnClose = document.getElementById("btnCloseCompactPv");
+            if (btnClose) btnClose.onclick = () => { box.style.display = "none"; box.innerHTML = ""; };
+          }
+        } catch (err) {
+          showToast("预览失败: " + err.message, true);
+        }
+      });
+
       document.getElementById("btnManualCompress").addEventListener("click", async () => {
         if (manualCompressInFlight) return;
         if (!state || !state.conversation_id) {
           showToast("新会话尚无对话记录，发送首条消息后可用", true);
           return;
         }
+        const reqEpoch = sessionEpoch;
+        const reqCid = state.conversation_id;
+        resetPollBackoff();
         const btn = document.getElementById("btnManualCompress");
         const lbl = document.getElementById("lblManualCompress");
         manualCompressInFlight = true;
@@ -2487,9 +2778,10 @@
         if (lbl) lbl.textContent = "压缩并发送中…";
         try {
           const p = await callBackendAction("app_manual_compress", {
-            conversation_id: state.conversation_id,
+            conversation_id: reqCid,
             dispatch_compact: true,
           });
+          if (reqEpoch !== sessionEpoch) return;
           if (p) renderAll(p);
           const ar = (p && p.action_result) || {};
           const cpId = ar.checkpoint_id || "";
@@ -2704,7 +2996,7 @@
         try {
           const res = await requestHost("ui/initialize", {
             protocolVersion: "2026-01-26",
-            appInfo: { name: "billion-context-studio", version: "4.0.0" },
+            appInfo: { name: "billion-context-studio", version: "4.1.0" },
             appCapabilities: { availableDisplayModes: ["inline"] }
           });
           if (res) {

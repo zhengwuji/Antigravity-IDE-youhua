@@ -348,6 +348,8 @@ if sys.platform == "win32":
                 ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=6,
                 check=False,
                 creationflags=subprocess.CREATE_NO_WINDOW,
