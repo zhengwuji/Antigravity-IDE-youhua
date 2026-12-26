@@ -2397,6 +2397,11 @@ def run_apply_edits(
                         os.chmod(tmp_path, item["orig_mode"])
                     except OSError:
                         pass
+                    # Final TOCTOU check immediately before atomic replace
+                    if item["existed"] and item.get("orig_mtime_ns") is not None:
+                        latest_st = write_target.stat()
+                        if latest_st.st_mtime_ns != item["orig_mtime_ns"] or latest_st.st_size != item["orig_size"]:
+                            raise OSError("File modified concurrently immediately before replace")
                     os.replace(str(tmp_path), str(write_target))
                 except OSError as exc:
                     write_failed = True

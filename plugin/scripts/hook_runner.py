@@ -952,7 +952,55 @@ def handle_stop(store: ACPStore, payload: dict[str, Any]) -> dict[str, Any]:
     return {"decision": "allow"}
 
 
+_POST_TOOL_ALLOWLIST = frozenset({
+    "read_file",
+    "view_file",
+    "edit_file",
+    "write_file",
+    "replace_file_content",
+    "write_to_file",
+    "multi_replace_file_content",
+    "run_command",
+    "batch_search",
+    "apply_edits",
+    "run_checks",
+    "quick_outline",
+    "read_slices",
+    "compress",
+    "decompress",
+    "ctx_index",
+    "ctx_execute",
+    "ctx_rescue",
+})
+
+
+def _extract_tool_name(payload: dict[str, Any]) -> str:
+    tc = payload.get("toolCall")
+    if isinstance(tc, dict) and tc.get("name"):
+        return str(tc.get("name"))
+    return str(payload.get("toolName") or payload.get("tool_name") or "")
+
+
+def _is_fast_skip_post_tool(payload: dict[str, Any]) -> bool:
+    if payload.get("hookEventName") != "PostToolUse" and payload.get("hook_event_name") != "PostToolUse":
+        return False
+    tn = _extract_tool_name(payload)
+    # Strip MCP server prefix if present (e.g. `billion-context_acp_batch_search` -> `batch_search`)
+    if not tn:
+        return True
+    if tn in _POST_TOOL_ALLOWLIST:
+        return False
+    short = tn.rsplit("_", 1)[-1] if tn.startswith("mcp_") else tn
+    if short in _POST_TOOL_ALLOWLIST:
+        return False
+    return not any(tn.endswith(f"_{k}") for k in _POST_TOOL_ALLOWLIST)
+
+
 def process_hook(payload: dict[str, Any], data_dir: str | Path | None = None) -> dict[str, Any]:
+    if _is_fast_skip_post_tool(payload):
+        return {}
+    from core.acp_store import ACPStore  # noqa: E402
+
     store = ACPStore(data_dir=data_dir)
     event = payload.get("hookEventName", "")
     if event == "SessionStart":
@@ -975,6 +1023,10 @@ def main() -> None:
         return
     try:
         payload = json.loads(raw)
+        if _is_fast_skip_post_tool(payload):
+            sys.stdout.buffer.write(b"{}\n")
+            sys.stdout.buffer.flush()
+            return
         out = process_hook(payload)
     except Exception:
         # Strict 0-byte stderr & Fail-Open invariant

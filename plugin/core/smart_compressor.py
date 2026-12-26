@@ -674,14 +674,14 @@ def build_extractive_episode_fold(
 
         if stype == "USER_INPUT" and content:
             if cur_turn_conclusion:
-                _push_unique(turn_conclusions, cur_turn_conclusion, 4)
+                _push_unique(turn_conclusions, cur_turn_conclusion, 24)
                 cur_turn_conclusion = ""
             m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, flags=re.DOTALL)
             body = m.group(1) if m else content
             body = re.sub(r"<[^>]+>", " ", body)
             body = re.sub(r"\s+", " ", body).strip()
             if body and not body.startswith("/compact"):
-                _push_unique(user_goals, body[:160], 4)
+                _push_unique(user_goals, body[:160], 24)
 
         elif stype == "PLANNER_RESPONSE":
             for tc in s.get("tool_calls") or []:
@@ -726,13 +726,16 @@ def build_extractive_episode_fold(
                 ls = ln.strip()
                 if re.search(r"(?:Ran \d+ tests? in|OK$|\d+ passed|\d+ failed|Command exited with code [1-9])", ls):
                     _push_unique(test_verdicts, ls[:110], 4)
-                    if "OK" in ls or "passed" in ls.lower():
+                    has_fail_marker = bool(
+                        re.search(r"(?i)\b(?:[1-9]\d*\s+failed|failed|error|errors|exception|traceback|exit(?:ed)? with code [1-9])\b", ls)
+                    )
+                    if not has_fail_marker and (re.search(r"(?:^OK$|\bOK$|\b[1-9]\d*\s+passed\b)", ls, re.I)):
                         unresolved_errors.clear()
                 elif ERROR_ANCHOR_RE.search(ls) and len(unresolved_errors) < 3:
                     _push_unique(unresolved_errors, ls[:120], 3)
 
     if cur_turn_conclusion:
-        _push_unique(turn_conclusions, cur_turn_conclusion, 4)
+        _push_unique(turn_conclusions, cur_turn_conclusion, 24)
 
     entities = harvested.get("entities") or []
     all_files = [e for e in entities if not e.startswith(("cmd:", "mcp:", "subagent:"))]
@@ -749,14 +752,23 @@ def build_extractive_episode_fold(
     # 3-level escalation budget (LCM guaranteed convergence: target <= 16% of raw_tokens, max 1850 chars)
     max_summary_chars = max(280, min(1850, int(raw_tokens * 3.8 * 0.16)))
 
+    def _pick_chronological_with_latest(items: list[str], limit: int) -> list[str]:
+        if limit <= 0 or not items:
+            return []
+        if len(items) <= limit:
+            return list(items)
+        if limit == 1:
+            return [items[-1]]
+        return list(items[: limit - 1]) + [items[-1]]
+
     def _render_level(level: int) -> str:
         parts: list[str] = []
         if user_goals:
             g_lim = 3 if level == 1 else (2 if level == 2 else 1)
-            parts.append("Intent: " + " | ".join(user_goals[:g_lim]))
+            parts.append("Intent: " + " | ".join(_pick_chronological_with_latest(user_goals, g_lim)))
         if turn_conclusions:
             o_lim = 3 if level == 1 else (2 if level == 2 else 1)
-            parts.append("Conclusions: " + " | ".join(turn_conclusions[:o_lim]))
+            parts.append("Conclusions: " + " | ".join(_pick_chronological_with_latest(turn_conclusions, o_lim)))
         if edited_files:
             parts.append("Edited: " + ", ".join(edited_files[: (10 if level == 1 else 6)]))
         if read_files and level <= 2:

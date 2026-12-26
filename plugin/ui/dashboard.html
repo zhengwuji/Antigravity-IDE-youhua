@@ -1067,7 +1067,7 @@
           </svg>
         </div>
         <div style="min-width:0;">
-          <div class="brand-title">Billion Context <span class="brand-ver">v4.1.0</span></div>
+          <div class="brand-title">Billion Context <span class="brand-ver">v4.2.0</span></div>
           <div id="lblModelSub" class="brand-sub">采样模型加载中 · 动态窗口引擎</div>
         </div>
       </div>
@@ -2210,7 +2210,7 @@
                   '<div class="item-top">' +
                     '<div><span class="tag ' + pCls + '">' + esc(w.phase) + '</span> ' +
                     '<strong class="mono">' + esc(String(w.conversation_id).slice(0, 12)) + '…</strong></div>' +
-                    '<span style="font-size:11px;color:var(--text-dim);">窗口 ' + w.usage_percent + '% · 测试: ' + esc(w.last_test_status) + '</span>' +
+                    '<span style="font-size:11px;color:var(--text-dim);">窗口 ' + esc(w.usage_percent) + '% · 测试: ' + esc(w.last_test_status) + '</span>' +
                   '</div>' +
                   '<div style="font-size:11px;color:var(--text-ter);">最近更改: ' + esc(mods) + '</div>' +
                 '</div>'
@@ -2606,7 +2606,8 @@
               args = { conversation_id: "__empty__" };
             }
             const p = await callBackendAction("app_refresh_estimator", args);
-            if (reqEpoch !== sessionEpoch) {
+            const curMcpCid = boundConversationId || ((initialized && !hasActiveConversationSurface()) ? "__empty__" : null);
+            if (reqEpoch !== sessionEpoch || curMcpCid !== reqCid) {
               pendingRefreshAfterFlight = true;
               return;
             }
@@ -2996,7 +2997,7 @@
         try {
           const res = await requestHost("ui/initialize", {
             protocolVersion: "2026-01-26",
-            appInfo: { name: "billion-context-studio", version: "4.1.0" },
+            appInfo: { name: "billion-context-studio", version: "4.2.0" },
             appCapabilities: { availableDisplayModes: ["inline"] }
           });
           if (res) {

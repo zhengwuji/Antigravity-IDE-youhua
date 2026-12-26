@@ -570,8 +570,15 @@ if sys.platform == "win32":
             }
 
         # Step 3: Wait for slash-command menu to filter to `/compact`, press Enter #1 to
-        # convert into the native `/compact` slash-command pill, then Enter #2 to submit!
+        # convert into the native `/compact` slash-command pill, then re-verify focus before Enter #2!
         time.sleep(0.28)
+        _, exe4, title4 = _win32_foreground_hwnd_info()
+        if not is_antigravity_window(exe4, title4):
+            return {
+                "dispatched": False,
+                "method": focus_method,
+                "reason": "确认斜杠命令前焦点已离开 Antigravity 窗口",
+            }
         if not _win32_send_key(_VK_RETURN):
             return {
                 "dispatched": False,
@@ -579,6 +586,13 @@ if sys.platform == "win32":
                 "reason": "确认 /compact 斜杠命令失败",
             }
         time.sleep(0.24)
+        _, exe5, title5 = _win32_foreground_hwnd_info()
+        if not is_antigravity_window(exe5, title5):
+            return {
+                "dispatched": False,
+                "method": focus_method,
+                "reason": "提交指令前焦点已离开 Antigravity 窗口",
+            }
         if not _win32_send_key(_VK_RETURN):
             return {
                 "dispatched": False,
@@ -639,6 +653,13 @@ def probe_composer_uia() -> dict[str, Any]:
         return {"supported": False, "ok": False, "reason": f"os={sys.platform}"}
     hwnd, exe_path, title = _win32_foreground_hwnd_info()
     target_hwnd = hwnd if is_antigravity_window(exe_path, title) else _LAST_GOOD_HWND
+    if target_hwnd and not is_antigravity_window(exe_path, title):
+        try:
+            import ctypes
+            if not ctypes.windll.user32.IsWindow(int(target_hwnd)):
+                target_hwnd = 0
+        except Exception:
+            target_hwnd = 0
     if not target_hwnd:
         return {"supported": True, "ok": False, "reason": "no_foreground_antigravity_window"}
     res = _win32_uia_focus_composer(target_hwnd, focus=False)

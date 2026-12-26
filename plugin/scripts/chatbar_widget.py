@@ -1326,13 +1326,41 @@ class ContextEstimatorApp:
         ph = self.popover.winfo_reqheight()
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
+        work_left, work_top, work_right, work_bottom = 0, 0, sw, sh
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                class _POINT(ctypes.Structure):
+                    _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+                class _RECT(ctypes.Structure):
+                    _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG), ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+
+                class _MONITORINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", _RECT), ("rcWork", _RECT), ("dwFlags", wintypes.DWORD)]
+
+                hmon = ctypes.windll.user32.MonitorFromPoint(_POINT(int(self.orb_x), int(self.orb_y)), 2)
+                if hmon:
+                    mi = _MONITORINFO()
+                    mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                    if ctypes.windll.user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                        work_left, work_top, work_right, work_bottom = (
+                            int(mi.rcWork.left),
+                            int(mi.rcWork.top),
+                            int(mi.rcWork.right),
+                            int(mi.rcWork.bottom),
+                        )
+            except Exception:
+                pass
 
         px = self.orb_x - 4
         py = self.orb_y - ph - 10
-        if py < 12:
+        if py < work_top + 12:
             py = self.orb_y + self.BTN_SIZE + 10
-        px = max(12, min(sw - pw - 12, px))
-        py = max(12, min(sh - ph - 12, py))
+        px = max(work_left + 12, min(work_right - pw - 12, px))
+        py = max(work_top + 12, min(work_bottom - ph - 12, py))
         self.popover.geometry(f"{pw}x{ph}+{px}+{py}")
 
     def _update_cache_pill_text(self) -> None:

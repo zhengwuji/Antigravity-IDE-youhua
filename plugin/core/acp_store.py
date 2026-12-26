@@ -289,6 +289,7 @@ def _clean_user_request_preview(text: str) -> str:
 
 
 _PACK_PRIORITY_ORDER: tuple[tuple[str, str], ...] = (
+    ("latest_request", "Latest User Instruction"),
     ("goal", "Active Goal"),
     ("next_steps", "Next Steps"),
     ("pins", "Pinned Invariants"),
@@ -297,6 +298,70 @@ _PACK_PRIORITY_ORDER: tuple[tuple[str, str], ...] = (
     ("blocks", "Hierarchical LSM Memory Tree"),
     ("vault_info", "FTS5 Archived Vault"),
 )
+
+_PERSISTENT_INVARIANT_RE = re.compile(
+    r"(全程|始终|永远|永久|一直|以后默认|以后一律|只读|不写盘|禁止写盘|不改源码|严禁|禁止|绝不|千万不要|"
+    r"\b(?:ALWAYS|NEVER|READ[- ]ONLY|NO[- ]WRITES?|MUST\s+NOT|DO\s+NOT|STRICTLY)\b)",
+    re.I,
+)
+_TASK_STEP_VERB_RE = re.compile(
+    r"(先修改|修改模块|改一下|实现|添加|重构|删除|修复|排查|查看|统计|运行|检查|\b(?:edit|modify|implement|fix|add|refactor)\b)",
+    re.I,
+)
+_REDIRECTION_RE = re.compile(
+    r"(改口|不要改|别改|先不改|取消修改|停止修改|改成|改为|改为只|只排查|只查|只看|只读分析|\b(?:instead|stop modifying|do not edit|only check|only inspect)\b)",
+    re.I,
+)
+
+
+def _classify_pin_kind(text: str, category: str = "") -> str:
+    """Distinguish persistent invariants (`invariant`) from stage-specific task directives (`task_goal`)."""
+    cat = (category or "").strip().lower()
+    if cat == "auto_goal":
+        return "task_goal"
+    t = str(text or "")
+    has_persist = bool(_PERSISTENT_INVARIANT_RE.search(t))
+    has_verb = bool(_TASK_STEP_VERB_RE.search(t))
+    # Explicit read-only/never/always constraints stay persistent even if paired with verbs
+    has_global_scope = bool(
+        re.search(r"(全程|始终|永远|永久|一直|以后默认|以后一律|只读|不写盘|不改源码|严禁|禁止|绝不|\b(?:ALWAYS|NEVER|READ[- ]ONLY|MUST\s+NOT)\b)", t, re.I)
+    )
+    if has_global_scope:
+        return "invariant"
+    if has_verb and not has_persist:
+        return "task_goal"
+    if has_verb and re.search(r"(必须|务必|铁律|must)", t, re.I) and not has_global_scope:
+        return "task_goal"
+    return "invariant"
+
+
+def _extract_latest_user_instruction(steps: list[dict[str, Any]]) -> tuple[str, int | None]:
+    """Return `(text, step_index)` of the newest non-`/compact` USER_INPUT in `steps`."""
+    for idx in range(len(steps) - 1, -1, -1):
+        st = steps[idx]
+        if str(st.get("type") or "") != "USER_INPUT":
+            continue
+        raw_txt = str(st.get("content") or st.get("text") or "").strip()
+        m_req = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", raw_txt)
+        body = m_req.group(1) if m_req else raw_txt
+        body = re.sub(r"<[^>]+>", " ", body)
+        body = re.sub(r"\s+", " ", body).strip()
+        if not body or body.startswith("/compact"):
+            continue
+        sidx = st.get("step_index")
+        return body[:240], (int(sidx) if isinstance(sidx, int) else idx)
+    return "", None
+
+
+def _tokens_overlap(a: str, b: str) -> bool:
+    """Lightweight heuristic checking whether a redirection instruction references the same target object."""
+    toks_a = {t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_.-]{0,24}|模块\s*[A-Za-z0-9]+", a)}
+    toks_b = {t.lower() for t in re.findall(r"[A-Za-z_][A-Za-z0-9_.-]{0,24}|模块\s*[A-Za-z0-9]+", b)}
+    if not toks_a or not toks_b:
+        return False
+    # Check standalone uppercase target labels (A/B/C...) or shared identifiers
+    stop = {"the", "and", "for", "not", "only", "must", "never", "always", "file", "code", "fix", "edit", "check"}
+    return bool((toks_a - stop) & (toks_b - stop))
 
 
 def _normalize_pack_item(raw: Any, fallback_id: str) -> tuple[str, str]:
@@ -425,7 +490,7 @@ def pack_memory(sections: dict[str, Any], max_chars: int = 6000) -> dict[str, An
                 continue
             # Oversized single item fallback: only truncate the FIRST item of a section or high-priority entries
             avail_here = usable - used - 1
-            if idx == 0 or key in ("goal", "next_steps", "pins"):
+            if idx == 0 or key in ("latest_request", "goal", "next_steps", "pins"):
                 short_line = _format_truncated_item(iid, txt, min(avail_here, 220))
                 if short_line and used + len(short_line) + 1 <= usable:
                     body_lines.append(short_line)
@@ -493,6 +558,9 @@ class TranscriptStats:
     has_user_input: bool = False
 
 
+_SCHEMA_USER_VERSION = 410
+
+
 class ACPStore:
     """SQLite + FTS5 backed Active Context Pruning (acp-kernel) store."""
 
@@ -508,7 +576,6 @@ class ACPStore:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=10000")
             with conn:
@@ -523,6 +590,14 @@ class ACPStore:
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            uv = conn.execute("PRAGMA user_version").fetchone()
+            if uv and int(uv[0] or 0) == _SCHEMA_USER_VERSION:
+                fts_row = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='blocks_fts' LIMIT 1"
+                ).fetchone()
+                self._fts_available = bool(fts_row)
+                return
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -618,10 +693,6 @@ class ACPStore:
             self._ensure_column(conn, "sessions", "physical_nudge_sent", "INTEGER DEFAULT 0")
             self._ensure_column(conn, "sessions", "last_seen_physical_tokens", "INTEGER DEFAULT 0")
             self._ensure_column(conn, "sessions", "last_rehydrated_at", "TEXT")
-            if not (os.environ.get("BILLION_CONTEXT_SOFT_BUDGET") or os.environ.get("BILLION_CONTEXT_WINDOW")):
-                conn.execute(
-                    "UPDATE sessions SET context_window = 512000, last_nudge_tier = 'OK', urgent_nudge_counter = 0 WHERE context_window IN (100000, 128000)"
-                )
             self._ensure_column(conn, "blocks", "workspace_key", "TEXT DEFAULT ''")
             self._ensure_column(conn, "blocks", "operation", "TEXT DEFAULT 'capture'")
             self._ensure_column(conn, "blocks", "range_ref", "TEXT")
@@ -675,6 +746,7 @@ class ACPStore:
                 self._fts_available = True
             except sqlite3.OperationalError:
                 self._fts_available = False
+            conn.execute(f"PRAGMA user_version = {_SCHEMA_USER_VERSION}")
 
     # ------------------------------------------------------------------
     # Session & Lineage Registration
@@ -2679,14 +2751,16 @@ class ACPStore:
                     continue
                 digest = hashlib.sha256(norm_ln.encode("utf-8")).hexdigest()[:6]
                 short_preview = re.sub(r"\s+", " ", ln)[:28].strip()
-                title = f"[自动铁律:{digest}] {short_preview}"
+                title_prefix = "[自动目标" if _classify_pin_kind(ln) == "task_goal" else "[自动铁律"
+                pin_cat = "auto_goal" if title_prefix == "[自动目标" else "auto_rule"
+                title = f"{title_prefix}:{digest}] {short_preview}"
                 step_num = st.get("step_index")
                 self.pin(
                     title=title,
                     content=ln,
                     conversation_id=cid,
                     scope=scope,
-                    category="auto_rule",
+                    category=pin_cat,
                     step_ref=int(step_num) if isinstance(step_num, int) else None,
                 )
                 existing_contents.add(norm_ln)
@@ -3380,6 +3454,55 @@ class ACPStore:
         if not isinstance(ns_list, list):
             ns_list = []
 
+        layering_on = os.environ.get("ACP_DISABLE_CONSTRAINT_LAYERING") != "1"
+        latest_req_text = ""
+        latest_req_step: int | None = None
+        if layering_on and sess.get("transcript_path"):
+            try:
+                tx_steps = self.read_transcript_steps(sess.get("transcript_path"), prefer_full=False)
+                latest_req_text, latest_req_step = _extract_latest_user_instruction(tx_steps)
+            except Exception:
+                pass
+
+        # Classify pins & detect suspected redirection conflicts without ever deleting originals
+        is_redirect = bool(latest_req_text and _REDIRECTION_RE.search(latest_req_text))
+        conflicts: list[dict[str, str]] = []
+        prioritized_pins: list[dict[str, str]] = []
+        normal_pins: list[dict[str, str]] = []
+        superseded_pins: list[dict[str, str]] = []
+        for p in pins:
+            p_raw = f"{p.get('title') or ''}: {p.get('content') or ''}"
+            p_kind = _classify_pin_kind(p_raw, str(p.get("category") or ""))
+            p_text = f"[{p['pin_id']}|{p['scope']}:{p['category']}] {p['title']}: {p['content']}"
+            is_superseded = False
+            if layering_on and is_redirect and p_kind == "task_goal":
+                p_step = p.get("step_ref")
+                older = (latest_req_step is None) or (p_step is None) or (int(p_step) < int(latest_req_step))
+                if older and _tokens_overlap(p_raw, latest_req_text):
+                    is_superseded = True
+            if is_superseded:
+                conflicts.append({"kind": "pin_suspected_superseded", "id": str(p.get("pin_id") or ""), "title": str(p.get("title") or "")})
+                superseded_pins.append({"id": str(p.get("pin_id") or ""), "text": f"[SUSPECTED_SUPERSEDED] {p_text}"})
+            elif layering_on and p_kind == "invariant":
+                prioritized_pins.append({"id": str(p.get("pin_id") or ""), "text": p_text})
+            else:
+                normal_pins.append({"id": str(p.get("pin_id") or ""), "text": p_text})
+
+        ordered_pins = prioritized_pins + normal_pins + superseded_pins
+
+        # Flag historical checkpoint goal if newer user instruction differs/redirects
+        goal_items: list[dict[str, str]] = []
+        if goal:
+            cp_id = str(latest_cp.get("checkpoint_id") or "cp") if latest_cp else "cp"
+            if layering_on and latest_req_text and goal.strip() != latest_req_text.strip() and (
+                is_redirect or not _tokens_overlap(goal, latest_req_text) or goal[:40] not in latest_req_text
+            ):
+                if is_redirect:
+                    conflicts.append({"kind": "checkpoint_goal_historical", "id": cp_id, "title": goal[:60]})
+                goal_items.append({"id": cp_id, "text": f"[historical] {goal}"})
+            else:
+                goal_items.append({"id": cp_id, "text": goal})
+
         decisions: list[dict[str, str]] = []
         for b in blocks[:14]:
             for d in (b.get("decisions") or [])[:3]:
@@ -3391,15 +3514,14 @@ class ACPStore:
         sections = {
             "conversation_id": cid,
             "covered_tokens": total_raw_covered,
-            "goal": [{"id": str(latest_cp.get("checkpoint_id") or "cp"), "text": goal}] if goal else [],
+            "latest_request": (
+                [{"id": f"u_{latest_req_step}" if latest_req_step is not None else "latest_user", "text": latest_req_text}]
+                if latest_req_text
+                else []
+            ),
+            "goal": goal_items,
             "next_steps": [{"id": f"ns{i+1}", "text": str(x).strip()} for i, x in enumerate(ns_list) if str(x).strip()],
-            "pins": [
-                {
-                    "id": str(p.get("pin_id") or ""),
-                    "text": f"[{p['pin_id']}|{p['scope']}:{p['category']}] {p['title']}: {p['content']}",
-                }
-                for p in pins
-            ],
+            "pins": ordered_pins,
             "decisions": decisions,
             "modified_files": [
                 {
@@ -3438,6 +3560,8 @@ class ACPStore:
                 "pins_total": len(pins),
                 "vault_sources": vault_count,
                 "checkpoint_id": str(latest_cp.get("checkpoint_id") or "") if latest_cp else "",
+                "conflicts": conflicts,
+                "latest_request_present": bool(latest_req_text),
             },
         }
         return sess, sections
@@ -3471,6 +3595,8 @@ class ACPStore:
             "reason": str(packed.get("reason") or ""),
             "included": packed["included"],
             "omitted": packed["omitted"],
+            "conflicts": (sections.get("meta") or {}).get("conflicts") or [],
+            "latest_request_present": bool((sections.get("meta") or {}).get("latest_request_present")),
             "unfolded_status": unfolded_status,
             "unfolded_tokens_estimate": unfolded_tokens,
             "unfolded_note": "未折叠内容将保留待压缩，实际内容以执行压缩时为准。" if unfolded_tokens > 0 else "当前已折叠部分可直接预览。",
@@ -3484,7 +3610,7 @@ class ACPStore:
             return ""
         has_content = any(
             sections.get(k)
-            for k in ("goal", "next_steps", "pins", "decisions", "modified_files", "blocks")
+            for k in ("latest_request", "goal", "next_steps", "pins", "decisions", "modified_files", "blocks")
         )
         if not has_content:
             return ""

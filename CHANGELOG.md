@@ -1,5 +1,32 @@
 # 更新日志 (Changelog)
 
+## v4.2.0 (2026-12-27)
+
+### AI 互相论证（方案 C）全量落地：P0 止血修复、记忆分层与槽位预留、Hook 5.3x 提速与安全体验加固
+- **P0 确定性缺陷修复（`acp_store.py`、`smart_compressor.py`、`guard_engine.py`、`handoff_export.py`）**：
+  - 移除 `_init_db()` 启动时无条件将 `100000/128000` 会话预算重置回 `512000` 并清空 `last_nudge_tier`/`urgent_nudge_counter` 的破坏性迁移。
+  - `build_extractive_episode_fold()` 混合测试结果（如 `2 passed, 1 failed`）不再清空 `unresolved_errors`；`user_goals` 与 `turn_conclusions` 改为固定保留最新有效项，其余按时间顺序在预算余量内补入（杜绝丢末轮纠偏）。
+  - `set_session_keepalive_mode()` 改为原子 UPSERT，不再将 `TOOL_RUNNING`/`LLM_INFLIGHT` 覆盖为 `IDLE`。
+  - `wal_id` 与 `att_id` 追加 `secrets.token_hex(3)` 杜绝同进程 1ms 主键碰撞。
+  - `inspect_compact_dispatch_safety()` 在延迟到达的 `CHECKPOINT` 落地时自动解除 `circuit_broken`；`tick_auto_compact()` 记录真实 `sealed_cp_id`。
+  - `run_watchdog_cycle()` 接入共享 `.watchdog_cycle.lock` 非阻塞文件锁，序列化 `sidecar:watchdog` 与 `mcp:watchdog` 防止双巡检竞态。
+  - `handoff_export.py` 脱敏规则补齐 JWT (`eyJ...`)、`github_pat_`/`ghu_`/`ghs_`、Slack `xoxb-`、HTTP `Basic `、URL `user:pass@` 与数据库 URI 凭据。
+- **记忆恢复包预留与约束分层（`acp_store.py`）**：
+  - `pack_memory` 新增最高优先级独立槽位 `latest_request`，确保在 `800 / 1200 / 2000 / 6000` 字预算下即使存在旧检查点与多条长 Pin 也同时保留最新用户指令与只读铁律。
+  - 区分持久铁律（`invariant` / `auto_rule`）与阶段性目标（`task_goal` / `auto_goal`）；当最新指令含改口/否定/转向词时，对命中的旧目标 Pin 仅标注 `[SUSPECTED_SUPERSEDED]` 并降权（绝不删除原文），旧检查点目标标注 `[historical]`，并在 `preview_compact` 返回 `conflicts` 与 `latest_request_present`；支持 `ACP_DISABLE_CONSTRAINT_LAYERING=1` 一键回退。
+- **Hook 端到端性能提速 5.3x–7.5x（`hooks.json`、`hook_runner.py`、`acp_store.py`）**：
+  - `PostToolUse` 收窄 `matcher` 至实际需要状态追踪/失效/遥测/经验沉淀的工具，并在 `hook_runner.py` 延迟导入核心模块与 fast-skip 无关工具；`ACPStore._init_db()` 引入 `PRAGMA user_version = 410` 快路径并仅在初始化时设置持久化 `PRAGMA journal_mode=WAL`。
+  - 隔离实测（8 次）：`PostToolUse`（`node -> python`）中位数由 `1269.2ms`（P95 `1866.1ms`）降至 `240.0ms`（P95 `249.5ms`）。
+- **双端动作对齐、桌面悬浮窗/UIA/前端与规则瘦身（`bridge.py`、`dashboard.html`、`context_estimator.html`、`chatbar_widget.py`、`composer_dispatch.py`、`agy_fast.py`、`agy_utils.py`、`rules/AGENTS.md`）**：
+  - `bridge.py` `app_set_keepalive` 补齐 `max_pings` 参数对齐 MCP 端。
+  - `dashboard.html` 转义 `usage_percent` 并在 MCP-App 轮询补齐 `reqCid` 校验；`context_estimator.html` 补齐 `"`/`'` 转义并统一版本号。
+  - `chatbar_widget.py` popover 定位改为基于所在显示器的 Win32 工作区（防副屏裁切）。
+  - `composer_dispatch.py` 在两次 `Enter` 间均复核前台窗口仍为 Antigravity，并在 `probe_composer_uia` 校验 `_LAST_GOOD_HWND` 存活。
+  - `agy_fast.py` 在 `os.replace` 前复核 `orig_mtime_ns`/`orig_size` 缩小 TOCTOU 窗口；`agy_utils.py` 扩展裸 PowerShell cmdlet 走 `-EncodedCommand` 路由。
+  - 精简 `rules/AGENTS.md`（约减重 57% Turn-0 体积），对齐 `extreme-12k` 12KB 首读规则并改用 `py -3` / `run_py.mjs` 示例避免 Windows Store 桩报错。
+
+---
+
 ## v4.1.0 (2026-12-25)
 
 ### 全量采纳 AI-ROADMAP 优化任务（01–09）：WAL 安全闭环、双端一致、压缩回执、离线交接包、面板稳定性与版本统一

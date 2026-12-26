@@ -3512,6 +3512,144 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         self.assertEqual(doc["installed_version"], "4.0.0")
         self.assertTrue(doc["version_mismatch"])
 
+    def test_v42_council_option_c_fixes(self) -> None:
+        """Regression suite for AI Council Option C (v4.2.0) fixes & Codex counterexamples."""
+        from core.acp_store import ACPStore
+        from core.handoff_export import redact_sensitive_text
+        from core.smart_compressor import build_extractive_episode_fold
+        import sys as _sys
+
+        data_dir = self.tmp_path / "v42_db"
+        s1 = ACPStore(data_dir=data_dir)
+        cid = "conv_v42_main"
+        tx = self.tmp_path / "v42_tx.jsonl"
+        steps = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "铁律：全程只读分析，禁止写盘"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "收到，全程只读分析。"},
+            {"step_index": 2, "type": "USER_INPUT", "content": "先修改模块 A 的配置 OLD_A"},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "正在准备修改模块 A。"},
+            {"step_index": 4, "type": "USER_INPUT", "content": "铁律：必须先修改模块 A 的参数"},
+            {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "准备修改 A 参数。"},
+            {"step_index": 6, "type": "USER_INPUT", "content": "改口：不要改 A 了，只排查模块 B 的报错 NEW_B"},
+            {"step_index": 7, "type": "PLANNER_RESPONSE", "content": "收到，转向只排查模块 B。"},
+        ]
+        tx.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in steps), encoding="utf-8")
+        with s1._connect() as c:
+            c.execute(
+                "INSERT INTO sessions (conversation_id, transcript_path, context_window, physical_window, last_nudge_tier, urgent_nudge_counter) "
+                "VALUES (?, ?, 100000, 512000, 'SOFT', 2)",
+                (cid, str(tx)),
+            )
+            c.execute(
+                "INSERT INTO checkpoints (checkpoint_id, conversation_id, workspace_key, reason, current_goal, next_steps, packet_markdown, created_at) "
+                "VALUES (?, ?, '', 'old', '先修改模块 A 的配置 OLD_A', '[]', 'old', '2026-12-27T00:00:00+00:00')",
+                ("cp_old_a", cid),
+            )
+        s1.get_guard().update_settings({"target_context_budget": 0})
+
+        # 1) Small window budget survives reopen (no silent reset to 512K)
+        s2 = ACPStore(data_dir=data_dir)
+        with s2._connect() as c:
+            row = c.execute(
+                "SELECT context_window, last_nudge_tier, urgent_nudge_counter FROM sessions WHERE conversation_id = ?",
+                (cid,),
+            ).fetchone()
+        self.assertEqual(int(row["context_window"]), 100000)
+        self.assertEqual(str(row["last_nudge_tier"]), "SOFT")
+        self.assertEqual(int(row["urgent_nudge_counter"]), 2)
+        self.assertEqual(int(s2.get_status(cid, detail="compact")["telemetry"]["effective_budget_tokens"]), 100000)
+
+        # 2) Mixed test output must NOT clear unresolved_errors; latest user turn & conclusion kept
+        mixed_steps = steps + [
+            {"step_index": 8, "type": "GENERIC", "content": "AssertionError: boom\nTraceback (most recent call last):\n2 passed, 1 failed"},
+        ]
+        hv = s2.harvest_step_metadata(mixed_steps)
+        fold = build_extractive_episode_fold(mixed_steps, hv, 4000, "s00000..s00008")
+        self.assertIn("NEW_B", fold["summary"])
+        self.assertIn("只排查模块 B", fold["summary"])
+        self.assertTrue(any("AssertionError" in e or "Traceback" in e for e in fold["open_questions"]))
+
+        # 3) set_session_keepalive_mode preserves busy phase (TOOL_RUNNING / LLM_INFLIGHT)
+        g2 = s2.get_guard()
+        for busy_phase in ("TOOL_RUNNING", "LLM_INFLIGHT"):
+            g2.update_lease(cid, phase=busy_phase, detail="busy")
+            g2.set_session_keepalive_mode(cid, "off")
+            with s2._connect() as c:
+                lrow = c.execute("SELECT phase, keepalive_mode FROM watchdog_leases WHERE conversation_id = ?", (cid,)).fetchone()
+            self.assertEqual(str(lrow["phase"]), busy_phase)
+            self.assertEqual(str(lrow["keepalive_mode"]), "off")
+
+        # 4) WAL ID uniqueness within same ms & delayed CHECKPOINT circuit-breaker self-heal
+        wids = {g2._record_edit_wal(cid, str(self.tmp_path), []) for _ in range(10)}
+        self.assertEqual(len(wids), 10)
+        cb_before = g2.inspect_compact_dispatch_safety(
+            steps,
+            str(tx),
+            now_ts=time.time(),
+            prev_state={"ts": time.time(), "last_real_activity_idx": 7, "last_checkpoint_count": 0, "last_verified": False, "fail_streak": 2},
+            check_file_mtime=False,
+        )
+        self.assertEqual(cb_before["reason"], "circuit_broken")
+        steps_with_cp = steps + [{"step_index": 8, "type": "CHECKPOINT", "content": "done"}]
+        cb_after = g2.inspect_compact_dispatch_safety(
+            steps_with_cp,
+            str(tx),
+            now_ts=time.time(),
+            prev_state={"ts": time.time(), "last_real_activity_idx": 7, "last_checkpoint_count": 0, "last_verified": False, "fail_streak": 2},
+            check_file_mtime=False,
+        )
+        self.assertNotEqual(cb_after["reason"], "circuit_broken")
+
+        # 5) Rehydration matrix (800/1200/2000/6000) keeps NEW_B + READ_ONLY & flags OLD_A [historical]
+        s2.pin(title="[只读铁律]", content="READ_ONLY 全程只读禁止写盘 " + "x" * 90, conversation_id=cid, scope="conversation", category="auto_rule", step_ref=0)
+        s2.pin(title="[自动目标]", content="铁律：必须先修改模块 A 的参数", conversation_id=cid, scope="conversation", category="auto_goal", step_ref=4)
+        for i in range(6):
+            s2.pin(title=f"[Pin{i}]", content=f"rule_{i} " + "y" * 115, conversation_id=cid, scope="conversation", category="manual", step_ref=1)
+        for b in (800, 1200, 2000, 6000):
+            txt = s2.build_memory_rehydration_block(cid, max_chars=b)
+            self.assertIn("NEW_B", txt, f"NEW_B missing at budget={b}")
+            self.assertIn("READ_ONLY", txt, f"READ_ONLY missing at budget={b}")
+            self.assertIn("[historical]", txt, f"[historical] missing at budget={b}")
+        pv = s2.preview_compact(cid, max_chars=2000)
+        self.assertTrue(pv["latest_request_present"])
+        self.assertTrue(len(pv["conflicts"]) >= 1)
+
+        # 6) Handoff redaction covers JWT, github_pat_, xoxb-, Basic, DB URI
+        secret_sample = (
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c "
+            "github_pat_11ABCDE1234567890abcdef "
+            "xoxb-1234567890-1234567890-abcdef "
+            "Basic dXNlcjpzZWNyZXRwYXNz "
+            "postgres://admin:supersecret@db.internal:5432/prod"
+        )
+        red, cnt = redact_sensitive_text(secret_sample)
+        self.assertGreaterEqual(cnt, 5)
+        for leak in ("supersecret", "github_pat_", "xoxb-", "SflKxwRJSMeKKF2", "dXNlcjpzZWNyZXRwYXNz"):
+            self.assertNotIn(leak, red)
+
+        # 7) Dual-watchdog shared cycle lock & bridge max_pings parity
+        from core.guard_engine import acquire_nonblocking_file_lock, release_nonblocking_file_lock
+        held = acquire_nonblocking_file_lock(data_dir / ".watchdog_cycle.lock")
+        self.assertIsNotNone(held)
+        try:
+            skipped = g2.run_watchdog_cycle(worker_id="mcp:watchdog")
+            self.assertEqual(skipped.get("status"), "skipped_locked")
+        finally:
+            release_nonblocking_file_lock(held)
+
+        sc_dir = str(PLUGIN_DIR / "sidecars" / "watchdog")
+        if sc_dir not in _sys.path:
+            _sys.path.insert(0, sc_dir)
+        import bridge
+        bridge.handle_action(s2, "app_set_keepalive", {"conversation_id": cid, "mode": "auto", "max_pings": 7})
+        self.assertEqual(int(g2.get_settings()["keepalive_max_pings"]), 7)
+
+        # 8) Fast-skip PostToolUse ignores noisy UI tools without loading DB
+        from scripts.hook_runner import _is_fast_skip_post_tool
+        self.assertTrue(_is_fast_skip_post_tool({"hookEventName": "PostToolUse", "toolName": "update_focus"}))
+        self.assertFalse(_is_fast_skip_post_tool({"hookEventName": "PostToolUse", "toolName": "read_file"}))
+        self.assertFalse(_is_fast_skip_post_tool({"hookEventName": "PostToolUse", "toolName": "billion-context_acp_apply_edits"}))
+
 
 if __name__ == "__main__":
     unittest.main()

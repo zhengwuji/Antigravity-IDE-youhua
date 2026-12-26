@@ -2243,11 +2243,16 @@ class GuardEngine:
     def set_session_keepalive_mode(self, conversation_id: str, mode: str) -> dict[str, Any]:
         valid = {"inherit", "off", "auto", "4m", "9m", "15m", "55m"}
         m = mode if mode in valid else "off"
-        self.update_lease(conversation_id, phase="IDLE")
         with self.store._connect() as conn:
             conn.execute(
-                "UPDATE watchdog_leases SET keepalive_mode = ?, keepalive_count = 0 WHERE conversation_id = ?",
-                (m, conversation_id),
+                """
+                INSERT INTO watchdog_leases (conversation_id, phase, keepalive_mode, keepalive_count, updated_wall_ts)
+                VALUES (?, 'IDLE', ?, 0, ?)
+                ON CONFLICT(conversation_id) DO UPDATE SET
+                    keepalive_mode = excluded.keepalive_mode,
+                    keepalive_count = 0
+                """,
+                (conversation_id, m, time.time()),
             )
         return {"conversation_id": conversation_id, "keepalive_mode": m}
 
@@ -2553,6 +2558,11 @@ class GuardEngine:
         prev_verified = prev_state.get("last_verified") if isinstance(prev_state, dict) else None
         prev_ts = float(prev_state.get("ts") or 0.0) if isinstance(prev_state, dict) else 0.0
         prev_fail_streak = int(prev_state.get("fail_streak") or 0) if isinstance(prev_state, dict) else 0
+        prev_cp_count = int(prev_state.get("last_checkpoint_count", -1)) if isinstance(prev_state, dict) else -1
+        # Self-heal pending checkpoint circuit break if the delayed CHECKPOINT finally landed
+        if prev_verified is False and prev_cp_count >= 0 and checkpoint_count > prev_cp_count:
+            prev_verified = True
+            prev_fail_streak = 0
 
         sig = {
             "step_count": step_count,
@@ -2712,6 +2722,7 @@ class GuardEngine:
                 ).fetchone()
             last_compact_ts = float(lease_row["last_auto_compact_ts"] or 0.0) if lease_row else 0.0
             sealed_now = False
+            sealed_cp_id = ""
             if (now - last_compact_ts) >= 600.0:
                 try:
                     sw_seal = self.store.auto_compress_sweep(
@@ -2721,8 +2732,11 @@ class GuardEngine:
                         include_prior_epochs=True,
                         reason="auto_compact_pre_seal",
                     )
-                    if not sw_seal.get("checkpoint_id"):
-                        self.store.create_checkpoint(cid, reason="auto_compact_pre_seal", write_artifact=True)
+                    sealed_cp_id = str(sw_seal.get("checkpoint_id") or "")
+                    if not sealed_cp_id:
+                        cp_res = self.store.create_checkpoint(cid, reason="auto_compact_pre_seal", write_artifact=True)
+                        if isinstance(cp_res, dict):
+                            sealed_cp_id = str(cp_res.get("checkpoint_id") or cp_res.get("id") or "")
                     if callable(send_fn):
                         send_fn(cid, "sealed")
                     with self.store._connect() as conn:
@@ -2760,8 +2774,14 @@ class GuardEngine:
                 and safety.get("safe")
             ):
                 try:
-                    if not sealed_now and not self.store.get_latest_checkpoint(conversation_id=cid):
-                        self.store.create_checkpoint(cid, reason="auto_compact_dispatch", write_artifact=True)
+                    if not sealed_now:
+                        latest_cp = self.store.get_latest_checkpoint(conversation_id=cid)
+                        if latest_cp:
+                            sealed_cp_id = str(latest_cp.get("checkpoint_id") or latest_cp.get("id") or "")
+                        else:
+                            cp_res = self.store.create_checkpoint(cid, reason="auto_compact_dispatch", write_artifact=True)
+                            if isinstance(cp_res, dict):
+                                sealed_cp_id = str(cp_res.get("checkpoint_id") or cp_res.get("id") or "")
                     if callable(dispatch_fn):
                         dres = dispatch_fn("/compact")
                     else:
@@ -2820,7 +2840,7 @@ class GuardEngine:
                                 conversation_id=cid,
                                 source="auto",
                                 pre_tokens=phys_tokens,
-                                checkpoint_id="",
+                                checkpoint_id=sealed_cp_id,
                                 transcript_path=ws_sess.get("transcript_path"),
                                 dispatched=True,
                                 dispatch_result=dres,
@@ -2919,7 +2939,8 @@ class GuardEngine:
         ts = float(now_ts if now_ts is not None else time.time())
         iso = datetime.fromtimestamp(ts, tz=timezone.utc).replace(microsecond=0).isoformat()
         markers = self._transcript_compact_markers(transcript_path)
-        att_id = f"cmp_{int(ts * 1000) % 10_000_000:07d}_{os.getpid() % 1000:03d}"
+        import secrets as _secrets
+        att_id = f"cmp_{int(ts * 1000) % 10_000_000:07d}_{os.getpid() % 1000:03d}_{_secrets.token_hex(3)}"
         events: list[dict[str, Any]] = []
         stage = "created"
         if checkpoint_id:
@@ -3275,42 +3296,57 @@ class GuardEngine:
                 (worker_id, time.time(), has_api, stalled_count, detail[:160]),
             )
 
-    def run_watchdog_cycle(self, worker_id: str = "sidecar:watchdog") -> dict[str, int]:
-        """Run one complete Watchdog tick: keepalive + auto_compact + stalled rescue + heartbeat."""
-        ka_res = self.tick_auto_keepalive()
-        ac_res = self.tick_auto_compact()
-        sessions = self.list_watchdog_sessions()
-        stalled = [s for s in sessions if s.get("stalled")]
-        for st in stalled:
-            cid = st["conversation_id"]
-            sess = self.store.resolve_session(cid)
-            if sess and sess.get("artifact_dir"):
-                try:
-                    rb = self.build_rescue_brief(cid)
-                    out_path = Path(sess["artifact_dir"]) / "acp_rescue.md"
-                    out_path.parent.mkdir(parents=True, exist_ok=True)
-                    out_path.write_text(rb["rescue_markdown"], encoding="utf-8")
-                except Exception:
-                    pass
-        self.record_watchdog_heartbeat(
-            worker_id=worker_id,
-            stalled_count=len(stalled),
-            detail=(
-                f"pinged={len(ka_res.get('pinged', []))}, "
-                f"folded={len(ac_res.get('folded', []))}, "
-                f"compacted={len(ac_res.get('compacted', []))}, "
-                f"dispatched_compact={len(ac_res.get('dispatched_compact', []))}, "
-                f"sessions={len(sessions)}"
-            ),
-        )
-        return {
-            "evaluated": len(sessions),
-            "pinged": len(ka_res.get("pinged", [])),
-            "folded": len(ac_res.get("folded", [])),
-            "compacted": len(ac_res.get("compacted", [])),
-            "dispatched_compact": len(ac_res.get("dispatched_compact", [])),
-            "stalled": len(stalled),
-        }
+    def run_watchdog_cycle(self, worker_id: str = "sidecar:watchdog") -> dict[str, Any]:
+        """Run one complete Watchdog tick serialized across sidecar & MCP fallback via shared file lock."""
+        lock_path = Path(self.store.data_dir) / ".watchdog_cycle.lock"
+        fh = acquire_nonblocking_file_lock(lock_path)
+        if fh is None:
+            return {
+                "status": "skipped_locked",
+                "evaluated": 0,
+                "pinged": 0,
+                "folded": 0,
+                "compacted": 0,
+                "dispatched_compact": 0,
+                "stalled": 0,
+            }
+        try:
+            ka_res = self.tick_auto_keepalive()
+            ac_res = self.tick_auto_compact()
+            sessions = self.list_watchdog_sessions()
+            stalled = [s for s in sessions if s.get("stalled")]
+            for st in stalled:
+                cid = st["conversation_id"]
+                sess = self.store.resolve_session(cid)
+                if sess and sess.get("artifact_dir"):
+                    try:
+                        rb = self.build_rescue_brief(cid)
+                        out_path = Path(sess["artifact_dir"]) / "acp_rescue.md"
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        out_path.write_text(rb["rescue_markdown"], encoding="utf-8")
+                    except Exception:
+                        pass
+            self.record_watchdog_heartbeat(
+                worker_id=worker_id,
+                stalled_count=len(stalled),
+                detail=(
+                    f"pinged={len(ka_res.get('pinged', []))}, "
+                    f"folded={len(ac_res.get('folded', []))}, "
+                    f"compacted={len(ac_res.get('compacted', []))}, "
+                    f"dispatched_compact={len(ac_res.get('dispatched_compact', []))}, "
+                    f"sessions={len(sessions)}"
+                ),
+            )
+            return {
+                "evaluated": len(sessions),
+                "pinged": len(ka_res.get("pinged", [])),
+                "folded": len(ac_res.get("folded", [])),
+                "compacted": len(ac_res.get("compacted", [])),
+                "dispatched_compact": len(ac_res.get("dispatched_compact", [])),
+                "stalled": len(stalled),
+            }
+        finally:
+            release_nonblocking_file_lock(fh)
 
     def run_watchdog_fallback_tick(
         self,
@@ -3964,9 +4000,10 @@ class GuardEngine:
     ) -> str:
         """Persist exact pre-edit bytes and post-edit sha256 fingerprints in SQLite WAL."""
         import base64
+        import secrets as _secrets
 
         now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-        wal_id = f"wal_{int(time.time() * 1000) % 10_000_000:07d}_{os.getpid() % 1000:03d}"
+        wal_id = f"wal_{int(time.time() * 1000) % 10_000_000:07d}_{os.getpid() % 1000:03d}_{_secrets.token_hex(3)}"
         entries = []
         for item in planned_writes:
             orig_bytes = item.get("orig_bytes") or b""

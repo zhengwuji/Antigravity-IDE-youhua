@@ -1336,9 +1336,19 @@ def run_shell_command(
     }
     if sys.platform == "win32":
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        # Route Windows PowerShell-specific commands (`$env:`, unquoted `;` chains) cleanly via -EncodedCommand
-        # with explicit PowerShell 5.1 `$LASTEXITCODE` & `$?` propagation so failures never collapse to exit 0.
-        needs_ps = "$env:" in effective_cmd or _has_unquoted_semicolon(effective_cmd)
+        # Route Windows PowerShell-specific commands (`$env:`, unquoted `;` chains, bare PS cmdlets)
+        # cleanly via -EncodedCommand with explicit PowerShell 5.1 `$LASTEXITCODE` & `$?` propagation.
+        needs_ps = (
+            "$env:" in effective_cmd
+            or _has_unquoted_semicolon(effective_cmd)
+            or bool(
+                re.match(
+                    r"^\s*(?:Get|Set|New|Remove|Select|Where|ForEach|Test|Resolve|Start|Stop|Write|Out|Measure|Compare|ConvertFrom|ConvertTo|Import|Export|Invoke)-[A-Za-z]+\b",
+                    effective_cmd,
+                    re.I,
+                )
+            )
+        )
         if needs_ps and not re.match(r"^(?:powershell|pwsh)\b", effective_cmd.strip(), re.I):
             ps_exe = shutil.which("powershell") or shutil.which("pwsh") or "powershell"
             ps_script = (

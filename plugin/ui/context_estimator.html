@@ -360,7 +360,12 @@
       let latestState = null;
 
       function escHtml(s) {
-        return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        return String(s || "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
       }
 
       function nextId() { rpcId += 1; return rpcId; }
@@ -615,7 +620,7 @@
         try {
           const res = await requestHost("ui/initialize", {
             protocolVersion: "2026-01-26",
-            appInfo: { name: "billion-context-estimator", version: "2.1.0" },
+            appInfo: { name: "billion-context-estimator", version: "4.2.0" },
             appCapabilities: { availableDisplayModes: ["inline"] }
           });
           if (res) {

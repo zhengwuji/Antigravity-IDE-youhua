@@ -38,6 +38,8 @@ def handle_action(
 
     if action == "app_set_keepalive":
         mode = str(args.get("mode") or "off")
+        if args.get("max_pings") is not None:
+            guard.update_settings({"keepalive_max_pings": int(args["max_pings"])})
         if cid and cid != "__empty__":
             guard.set_session_keepalive_mode(cid, mode)
         else:
