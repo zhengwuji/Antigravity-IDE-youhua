@@ -666,6 +666,70 @@ def probe_composer_uia() -> dict[str, Any]:
     return {"supported": True, "hwnd": target_hwnd, **res}
 
 
+def notify_compact_ready(
+    command_text: str = "/compact",
+    *,
+    title: str = "Billion Context Studio",
+    copy_clipboard: bool = True,
+    send_notification: bool = True,
+) -> dict[str, Any]:
+    """Cross-platform fallback helper: copy `/compact` to clipboard and emit a desktop notification."""
+    import shutil
+
+    copied = False
+    clipboard_tool = ""
+    notified = False
+    notify_tool = ""
+    cmd = str(command_text or "/compact").strip() or "/compact"
+
+    if copy_clipboard:
+        if sys.platform == "darwin" and shutil.which("pbcopy"):
+            clipboard_tool = "pbcopy"
+            try:
+                copied = subprocess.run(["pbcopy"], input=cmd.encode("utf-8"), timeout=3, check=False).returncode == 0
+            except Exception:
+                copied = False
+        elif sys.platform == "win32":
+            clipboard_tool = "win32_clipboard"
+            copied = _win32_set_clipboard_text(cmd) if "_win32_set_clipboard_text" in globals() else False
+        else:
+            for tool_args in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+                if shutil.which(tool_args[0]):
+                    clipboard_tool = tool_args[0]
+                    try:
+                        copied = subprocess.run(tool_args, input=cmd.encode("utf-8"), timeout=3, check=False).returncode == 0
+                    except Exception:
+                        copied = False
+                    break
+
+    msg = f"上下文封存已就绪，请发送 {cmd}" + ("（已复制）" if copied else "")
+    if send_notification:
+        if sys.platform == "darwin" and shutil.which("osascript"):
+            notify_tool = "osascript"
+            try:
+                script = f'display notification "{msg}" with title "{title}"'
+                notified = subprocess.run(["osascript", "-e", script], timeout=3, check=False).returncode == 0
+            except Exception:
+                notified = False
+        elif sys.platform.startswith("linux") and shutil.which("notify-send"):
+            notify_tool = "notify-send"
+            try:
+                notified = subprocess.run(["notify-send", title, msg], timeout=3, check=False).returncode == 0
+            except Exception:
+                notified = False
+
+    return {
+        "platform": sys.platform,
+        "copied": copied,
+        "clipboard_tool": clipboard_tool or "none",
+        "notified": notified,
+        "notify_tool": notify_tool or "none",
+        "command": cmd,
+        "message": msg,
+        "manual_copy_required": not copied,
+    }
+
+
 def dispatch_composer_compact(
     command_text: str = "/compact",
     *,
@@ -698,8 +762,18 @@ def dispatch_composer_compact(
             return {"dispatched": False, "method": "win32_composer_uia", "reason": str(exc)[:120]}
     elif sys.platform == "darwin":
         res = _dispatch_macos(cmd, allow_hotkey_fallback=allow_hotkey_fallback)
+        if not res.get("dispatched"):
+            fb = notify_compact_ready(cmd)
+            res["fallback"] = fb
+            res["reason"] = f"{res.get('reason', '')}；{fb['message']}".strip("；")
     else:
-        return {"dispatched": False, "method": "unsupported_os", "reason": f"当前系统 ({sys.platform}) 请手动粘贴发送 /compact"}
+        fb = notify_compact_ready(cmd)
+        return {
+            "dispatched": False,
+            "method": "cross_platform_notify_fallback",
+            "reason": fb["message"],
+            "fallback": fb,
+        }
 
     if res.get("dispatched") and transcript_path and verify_checkpoint_sec > 0:
         res["checkpoint_verify"] = verify_compact_checkpoint(

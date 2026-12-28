@@ -151,8 +151,9 @@ def handle_action(
                 )
                 sw_res["attempt_id"] = att.get("attempt_id")
                 sw_res["compact_attempt"] = att
-            except Exception:
-                pass
+            except Exception as exc:
+                from core.error_journal import record_silent_error
+                record_silent_error("bridge.record_compact_attempt", exc, data_dir=store.data_dir, context={"cid": str(cid or "")})
         snap = store.get_estimator_snapshot(conversation_id=cid)
         snap["action_result"] = sw_res
         return snap
@@ -162,6 +163,14 @@ def handle_action(
         pv = store.preview_compact(conversation_id=cid, max_chars=max_c)
         snap = store.get_estimator_snapshot(conversation_id=cid)
         snap["action_result"] = pv
+        return snap
+
+    if action == "app_resolve_pin_conflict":
+        pin_id = str(args.get("pin_id") or "").strip()
+        resolution = str(args.get("resolution") or "").strip()
+        res = store.resolve_pin_conflict(pin_id=pin_id, resolution=resolution)
+        snap = store.get_estimator_snapshot(conversation_id=cid)
+        snap["action_result"] = res
         return snap
 
     if action == "app_preview_rollback":

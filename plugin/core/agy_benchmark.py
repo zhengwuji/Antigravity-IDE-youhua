@@ -136,6 +136,7 @@ def stream_analyze_transcript(
     total_logical_ops = 0
     uncached_in = 0
     cache_read = 0
+    cache_write_tok = 0
     output_tok = 0
     timed_output_tok = 0
     timed_duration_s = 0.0
@@ -154,6 +155,9 @@ def stream_analyze_transcript(
     had_compact = False
     had_err_since = False
     prev_model = ""
+    last_model_seen = ""
+    usage_events: list[dict[str, Any]] = []
+    checkpoint_steps_excluded = 0
     mm_tool_turns = 0
     mm_user_turns = 0
     rc_total = 0
@@ -200,6 +204,7 @@ def stream_analyze_transcript(
 
                 if stype == "CHECKPOINT":
                     had_compact = True
+                    checkpoint_steps_excluded += 1
                     prev_total_ctx = 0
                     prev_model = ""
                     had_real_sys_msg = False
@@ -230,6 +235,13 @@ def stream_analyze_transcript(
                     cr_t = int(st.get("cache_read_tokens") or st.get("cacheReadTokens") or 0)
                     out_t = int(st.get("output_tokens") or st.get("outputTokens") or 0)
                     cur_model = str(st.get("model") or "")
+                    if cur_model:
+                        last_model_seen = cur_model
+                    from core.cost_model import parse_billable_usage_step
+                    ev = parse_billable_usage_step(st)
+                    if ev is not None:
+                        usage_events.append(ev)
+                        cache_write_tok += int(ev["cache_write_tokens"])
                     uncached_in += in_t
                     cache_read += cr_t
                     output_tok += out_t
@@ -342,8 +354,13 @@ def stream_analyze_transcript(
         "fast_logical_ops": fast_logical_ops,
         "uncached_input_tokens": uncached_in,
         "cache_read_tokens": cache_read,
+        "cache_write_tokens": cache_write_tok,
         "output_tokens": output_tok,
-        "cumulative_tokens": tot_in + output_tok,
+        "core_tokens_excl_cache_write": tot_in + output_tok,
+        "cumulative_tokens": tot_in + cache_write_tok + output_tok,
+        "model_name": last_model_seen,
+        "usage_events": usage_events,
+        "checkpoint_steps_excluded": checkpoint_steps_excluded,
         "cache_hit_pct": hit_pct,
         "prefix_aligned_num": prefix_aligned_num,
         "prefix_aligned_den": prefix_aligned_den,
@@ -465,6 +482,7 @@ def aggregate_sessions(rows: list[dict[str, Any]]) -> dict[str, Any]:
     flops = sum(r["fast_logical_ops"] for r in rows)
     uncached = sum(r["uncached_input_tokens"] for r in rows)
     cread = sum(r["cache_read_tokens"] for r in rows)
+    cwrite = sum(int(r.get("cache_write_tokens") or 0) for r in rows)
     out_t = sum(r["output_tokens"] for r in rows)
     cum_tok = sum(r["cumulative_tokens"] for r in rows)
     p_num = sum(r["prefix_aligned_num"] for r in rows)
@@ -509,6 +527,12 @@ def aggregate_sessions(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "rc_full": sum(r["rc_full"] for r in rows),
         "rc_single": sum(r["rc_single"] for r in rows),
         "solo_ui_turns": sum(r["solo_ui_turns"] for r in rows),
+        "uncached_input_tokens": uncached,
+        "cache_read_tokens": cread,
+        "cache_write_tokens": cwrite,
+        "output_tokens": out_t,
+        "core_tokens_excl_cache_write": uncached + cread + out_t,
+        "total_tokens": uncached + cread + cwrite + out_t,
     }
 
 
@@ -594,6 +618,37 @@ def run_benchmark_analysis(
         except Exception:
             pass
 
+    cost_estimate: dict[str, Any] = {}
+    try:
+        from core.cost_model import compute_events_cost
+        # Resolve registered session fallback models from store (unified fallback order with `bili.py cost`)
+        path_to_model: dict[str, str] = {}
+        if store is not None:
+            try:
+                target_paths = [str(r.get("path") or "").strip() for r in rows if str(r.get("path") or "").strip()]
+                path_to_model = store.lookup_session_models_by_paths(target_paths)
+            except Exception:
+                path_to_model = {}
+        all_events: list[dict[str, Any]] = []
+        total_ckpt_excl = 0
+        for r in rows:
+            rp = str(r.get("path") or "").strip()
+            sess_fb = path_to_model.get(str(Path(rp).resolve()).lower(), "") if rp else ""
+            for ev in (r.get("usage_events") or []):
+                ev_m = str(ev.get("model") or "").strip()
+                if (not ev_m or ev_m.lower() == "auto") and sess_fb:
+                    all_events.append({**ev, "model": sess_fb})
+                else:
+                    all_events.append(ev)
+            total_ckpt_excl += int(r.get("checkpoint_steps_excluded") or 0)
+        cost_estimate = compute_events_cost(
+            all_events,
+            guard_saved_tokens=guard_saved,
+            checkpoint_steps_excluded=total_ckpt_excl,
+        )
+    except Exception:
+        cost_estimate = {}
+
     return {
         "sessions_analyzed": len(rows),
         "skipped_files": skipped[:10],
@@ -604,6 +659,7 @@ def run_benchmark_analysis(
         "by_surface": by_surface,
         "diagnostics": evaluate_actionable_diagnostics(overall),
         "global_guard_saved_tokens": guard_saved,
+        "cost_estimate": cost_estimate,
         "split_usage": split_usage,
         "sessions": [
             {
@@ -636,6 +692,15 @@ def format_benchmark_markdown(report: dict[str, Any], version: str) -> str:
         f"Context & SSE       : >=150k={ov['high_150k_turns']} | >=300k={ov['high_300k_turns']} | SSE>=60s={ov['long_sse_60_turns']} | SSE>=120s={ov['long_sse_120_turns']} | errors={ov.get('total_errors', ov['sse_errors'])} | collapses={ov.get('mid_turn_collapses', 0)} (rebill={ov.get('uncached_rebill_tokens', 0):,})",
         f"Total Guard Saved   : {report['global_guard_saved_tokens']:,} tokens",
     ]
+    ce = report.get("cost_estimate") or {}
+    if ce:
+        ct = ce.get("tokens") or {}
+        lines.append(
+            f"Est. Cost (USD)     : actual=${ce.get('actual_usd', 0.0):.6f} | "
+            f"cache_saved=${ce.get('cache_saved_usd', 0.0):.6f} | "
+            f"compress_saved=${ce.get('compress_saved_usd', 0.0):.6f} | "
+            f"tokens={ct.get('input', 0):,}/{ct.get('cached', 0):,}/{ct.get('output', 0):,} ({ce.get('model_key', 'default')})"
+        )
     if report.get("diagnostics"):
         lines.append("Actionable Diagnostics:")
         for d in report["diagnostics"]:

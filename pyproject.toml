@@ -1,0 +1,20 @@
+[project]
+name = "billion-context-studio"
+version = "4.3.0"
+description = "Lossless context compression, KV-Cache guard, local batch acceleration & rescue suite for Antigravity IDE"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[tool.ruff]
+line-length = 140
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+ignore = ["E501"]
+
+[tool.unittest]
+start-dir = "tests"
+pattern = "test_*.py"

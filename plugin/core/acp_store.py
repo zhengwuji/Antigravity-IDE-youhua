@@ -81,6 +81,15 @@ def estimate_tokens(text: str) -> int:
     return max(1, int(round(cjk_chars / 1.5 + other_chars / 3.8)))
 
 
+def estimate_tokens_calibrated(text: str, scale: float = 1.0) -> int:
+    """Estimate token count scaled by a session-calibrated multiplier (clamped to [0.6, 1.8])."""
+    base = estimate_tokens(text)
+    if base <= 0:
+        return 0
+    s = max(0.6, min(1.8, float(scale or 1.0)))
+    return max(1, int(round(base * s)))
+
+
 _APP_DATA_PRODUCT_DIRS = ("antigravity", "antigravity-ide", "antigravity-cli")
 
 
@@ -462,6 +471,7 @@ def pack_memory(sections: dict[str, Any], max_chars: int = 6000) -> dict[str, An
 
     body_lines: list[str] = []
     used = 0
+    slot_chars: dict[str, int] = {k: 0 for k, _ in _PACK_PRIORITY_ORDER}
     for key, label, items in norm_sections:
         if not items or usable <= 0:
             continue
@@ -476,6 +486,7 @@ def pack_memory(sections: dict[str, Any], max_chars: int = 6000) -> dict[str, An
             first_line = _format_truncated_item(first_iid, first_txt, avail_for_first)
         if not first_line:
             continue
+        sec_start = used
         body_lines.append(sec_header)
         used += len(sec_header) + 1
 
@@ -500,6 +511,7 @@ def pack_memory(sections: dict[str, Any], max_chars: int = 6000) -> dict[str, An
             break
         included[key] = inc_here
         omitted[key] = max(0, len(items) - inc_here)
+        slot_chars[key] = max(0, used - sec_start)
 
     omit_parts = [f"{k}:{omitted[k]}" for k, _ in _PACK_PRIORITY_ORDER if omitted[k] > 0]
     omit_line = f"Omitted (recoverable via search_context/decompress): {', '.join(omit_parts)}" if omit_parts else ""
@@ -527,6 +539,12 @@ def pack_memory(sections: dict[str, Any], max_chars: int = 6000) -> dict[str, An
         "min_required_chars": min_required,
         "included": included,
         "omitted": omitted,
+        "slot_budget": {
+            "fixed_chars": fixed_len,
+            "usable_chars": usable,
+            "used_body_chars": used,
+            "by_slot": slot_chars,
+        },
     }
 
 
@@ -556,6 +574,15 @@ class TranscriptStats:
     epoch_models: dict[str, int] = field(default_factory=dict)
     has_rehydration_after_checkpoint: bool = False
     has_user_input: bool = False
+    total_input_tokens: int = 0
+    total_cache_read_tokens: int = 0
+    total_output_tokens: int = 0
+    checkpoint_steps_excluded: int = 0
+    usage_events: list[dict[str, Any]] = field(default_factory=list)
+    token_scale: float = 1.0
+    token_calibration: dict[str, Any] = field(
+        default_factory=lambda: {"calibrated": False, "scale": 1.0, "sample_count": 0, "raw_median": 1.0}
+    )
 
 
 _SCHEMA_USER_VERSION = 410
@@ -930,6 +957,86 @@ class ACPStore:
             ).fetchone()
             return dict(row)
 
+    def list_sessions(self, limit: int = 200) -> list[dict[str, Any]]:
+        lim = max(1, min(1000, int(limit or 200)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT conversation_id, transcript_path, model_name, updated_at FROM sessions ORDER BY updated_at DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def lookup_session_models_by_paths(self, transcript_paths: list[str], *, batch_size: int = 250) -> dict[str, str]:
+        """Match normalized transcript paths to registered `model_name` with NO total row-count cap.
+
+        Uses exact batched `IN` lookup first, then falls back to keyset-paginated (`rowid > ?`)
+        scanning for any remaining paths that differ only by casing or slash style.
+        """
+        targets: dict[str, str] = {}
+        raw_list: list[str] = []
+        for rp in transcript_paths or []:
+            s = str(rp or "").strip()
+            if not s:
+                continue
+            try:
+                norm = str(Path(s).resolve()).lower()
+            except OSError:
+                norm = s.lower()
+            if norm not in targets:
+                targets[norm] = s
+                raw_list.append(s)
+        if not targets:
+            return {}
+
+        found: dict[str, str] = {}
+        bsz = max(1, min(500, int(batch_size or 250)))
+        with self._connect() as conn:
+            # 1) Fast exact-path batched IN lookup
+            for i in range(0, len(raw_list), bsz):
+                chunk = raw_list[i : i + bsz]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT transcript_path, model_name, updated_at FROM sessions WHERE transcript_path IN ({placeholders}) ORDER BY updated_at DESC",
+                    tuple(chunk),
+                ).fetchall()
+                for r in rows:
+                    tp = str(r["transcript_path"] or "").strip()
+                    sm = str(r["model_name"] or "").strip()
+                    if not tp or not sm or sm.lower() == "auto":
+                        continue
+                    try:
+                        norm = str(Path(tp).resolve()).lower()
+                    except OSError:
+                        norm = tp.lower()
+                    if norm in targets and norm not in found:
+                        found[norm] = sm
+
+            # 2) Keyset-paginated scan (no hard total limit) for unmatched paths differing in case/slashes
+            remaining = set(targets.keys()) - set(found.keys())
+            if remaining:
+                last_rowid = 0
+                while remaining:
+                    rows = conn.execute(
+                        "SELECT rowid, transcript_path, model_name FROM sessions WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
+                        (last_rowid, bsz),
+                    ).fetchall()
+                    if not rows:
+                        break
+                    last_rowid = int(rows[-1]["rowid"])
+                    for r in rows:
+                        tp = str(r["transcript_path"] or "").strip()
+                        sm = str(r["model_name"] or "").strip()
+                        if not tp or not sm or sm.lower() == "auto":
+                            continue
+                        try:
+                            norm = str(Path(tp).resolve()).lower()
+                        except OSError:
+                            norm = tp.lower()
+                        if norm in remaining:
+                            found[norm] = sm
+                            remaining.discard(norm)
+        return found
+
     def resolve_session(self, conversation_id: str | None = None) -> dict[str, Any] | None:
         if conversation_id in ("__empty__", "__none__", "__new__"):
             return None
@@ -1056,7 +1163,13 @@ class ACPStore:
         last_in = 0
         last_cache = 0
         last_out = 0
+        total_in = 0
+        total_cache = 0
+        total_out = 0
         cumulative = 0
+        prev_prompt_for_cal: int | None = None
+        est_delta_since_cal = 0
+        cal_samples: list[tuple[int, int]] = []
         model_name = "auto"
         last_model_name = "auto"
         epoch_models: dict[str, int] = {}
@@ -1101,6 +1214,8 @@ class ACPStore:
                 last_measured_step = None
                 has_measured_in_epoch = False
                 has_rehydration_after_checkpoint = False
+                prev_prompt_for_cal = None
+                est_delta_since_cal = 0
                 epoch_models.clear()
             elif in_tok > 0 or cache_tok > 0:
                 last_in = in_tok
@@ -1144,7 +1259,18 @@ class ACPStore:
                 m_tr = re.search(r"<truncated\s+(\d+)\s+bytes>", str(s["content"]))
                 if m_tr:
                     trunc_bonus = max(0, int(int(m_tr.group(1)) / 3.8))
-            weights[idx] = max(8, estimate_tokens("\n".join(parts)) + trunc_bonus)
+            raw_w = max(8, estimate_tokens("\n".join(parts)) + trunc_bonus)
+            weights[idx] = raw_w
+            if stype != "CHECKPOINT":
+                est_delta_since_cal += raw_w
+                if in_tok > 0 or cache_tok > 0:
+                    cur_prompt = in_tok + cache_tok
+                    if prev_prompt_for_cal is not None:
+                        act_delta = cur_prompt - prev_prompt_for_cal
+                        if est_delta_since_cal >= 50 and act_delta >= 50:
+                            cal_samples.append((est_delta_since_cal, act_delta))
+                    prev_prompt_for_cal = cur_prompt
+                    est_delta_since_cal = 0
 
             t_names: list[str] = []
             if s.get("tool_calls") and isinstance(s["tool_calls"], list):
@@ -1173,6 +1299,32 @@ class ACPStore:
             except Exception:
                 pass
 
+        usage_events: list[dict[str, Any]] = []
+        checkpoint_excluded = 0
+        try:
+            from core.cost_model import extract_billable_usage_events
+
+            usage_events, checkpoint_excluded = extract_billable_usage_events(steps)
+            total_in = sum(int(e["input_tokens"]) for e in usage_events)
+            total_cache = sum(int(e["cached_tokens"]) for e in usage_events)
+            total_out = sum(int(e["output_tokens"]) for e in usage_events)
+        except Exception:
+            usage_events = []
+            checkpoint_excluded = 0
+
+        token_cal = {"calibrated": False, "scale": 1.0, "sample_count": 0, "raw_median": 1.0}
+        token_scale = 1.0
+        if cal_samples:
+            try:
+                from core.cost_model import calibrate_token_ratio
+
+                token_cal = calibrate_token_ratio(cal_samples)
+                token_scale = float(token_cal.get("scale") or 1.0)
+            except Exception:
+                token_scale = 1.0
+        if token_cal.get("calibrated") and token_scale != 1.0:
+            weights = {k: max(8, int(round(v * token_scale))) for k, v in weights.items()}
+
         return TranscriptStats(
             total_steps=len(steps),
             min_step=min_step,
@@ -1195,6 +1347,13 @@ class ACPStore:
             last_measured_step=last_measured_step,
             has_measured_in_epoch=has_measured_in_epoch,
             last_model_name=last_model_name,
+            total_input_tokens=total_in,
+            total_cache_read_tokens=total_cache,
+            total_output_tokens=total_out,
+            checkpoint_steps_excluded=checkpoint_excluded,
+            usage_events=usage_events,
+            token_scale=token_scale,
+            token_calibration=token_cal,
             epoch_models=epoch_models,
             has_rehydration_after_checkpoint=has_rehydration_after_checkpoint,
             has_user_input=len(user_turns) > 0,
@@ -1644,6 +1803,8 @@ class ACPStore:
                 "last_output_tokens": last_out,
                 "cache_hit_percent": f"{cache_hit * 100:.1f}%",
                 "approx_tok_per_sec": sess.get("approx_tok_per_sec") or None,
+                "token_scale": stats.token_scale,
+                "token_calibration": stats.token_calibration,
                 "cumulative_session_tokens": int(sess.get("cumulative_tokens") or 0),
                 "workspace_cumulative_tokens": ws_ledger["workspace_cumulative_tokens"],
                 "workspace_sessions_count": ws_ledger["workspace_sessions_count"],
@@ -2115,6 +2276,20 @@ class ACPStore:
         bullets = [f"- [{b['block_id']}|{b['range_ref']}] {b['title']}: {b['summary'].splitlines()[0][:130]}" for b in chosen]
         summary = f"Deterministic Milestone ({len(chosen)} blocks merged, {span_ref}):\n" + "\n".join(bullets)
         op = "condense" if target_tier >= 3 else "distill"
+        used_llm = False
+        llm_reason = "not_applicable"
+        if target_tier >= 3:
+            try:
+                from core.llm_distill import maybe_distill_epoch_llm
+                g_settings = self.get_guard().get_settings()
+                d_res = maybe_distill_epoch_llm(chosen, fallback_summary=summary, settings=g_settings)
+                summary = str(d_res.get("summary") or summary)
+                used_llm = bool(d_res.get("used_llm"))
+                llm_reason = str(d_res.get("reason") or "")
+            except Exception as exc:
+                from core.error_journal import record_silent_error
+                record_silent_error("acp_store.llm_distill", exc, data_dir=self.data_dir, context={"cid": cid})
+                llm_reason = f"fallback:{type(exc).__name__}"
         res = self.compress_blocks(
             conversation_id=cid,
             block_ids=block_ids,
@@ -2122,7 +2297,8 @@ class ACPStore:
             summary=summary,
             operation=op,
         )
-        res["zero_llm"] = True
+        res["zero_llm"] = not used_llm
+        res["llm_distill_reason"] = llm_reason
         return res
 
     def auto_compress_sweep(
@@ -2693,6 +2869,39 @@ class ACPStore:
             if cur.rowcount == 0:
                 raise ValueError(f"Pin {pin_id} not found.")
         return {"status": "UNPINNED", "pin_id": pin_id}
+
+    def resolve_pin_conflict(self, pin_id: str, resolution: str) -> dict[str, Any]:
+        """Resolve a flagged Pin conflict (`keep_invariant`, `archive`, or `mark_historical`)."""
+        pid = str(pin_id or "").strip()
+        mode = str(resolution or "").strip().lower()
+        if mode not in ("keep_invariant", "archive", "mark_historical"):
+            raise ValueError(f"Unsupported resolution: {mode}")
+        now = utc_now_iso()
+        with self._connect() as conn:
+            row = conn.execute("SELECT pin_id, category, title, content, active FROM pins WHERE pin_id = ?", (pid,)).fetchone()
+            if not row:
+                return {"ok": False, "error": f"Pin {pid} not found.", "pin_id": pid}
+            title = str(row["title"] or "")
+            if mode == "archive":
+                conn.execute("UPDATE pins SET active = 0, updated_at = ? WHERE pin_id = ?", (now, pid))
+                return {"ok": True, "pin_id": pid, "resolution": mode, "active": 0}
+            if mode == "keep_invariant":
+                new_title = title.replace("[SUSPECTED_SUPERSEDED]", "").replace("[historical]", "").strip()
+                conn.execute(
+                    "UPDATE pins SET category = 'invariant', title = ?, active = 1, updated_at = ? WHERE pin_id = ?",
+                    (new_title or title, now, pid),
+                )
+                return {"ok": True, "pin_id": pid, "resolution": mode, "category": "invariant", "title": new_title or title}
+            # mark_historical
+            if "[historical]" not in title.lower():
+                new_title = f"[historical] {title}".strip()
+            else:
+                new_title = title
+            conn.execute(
+                "UPDATE pins SET category = 'task_goal', title = ?, updated_at = ? WHERE pin_id = ?",
+                (new_title, now, pid),
+            )
+            return {"ok": True, "pin_id": pid, "resolution": mode, "category": "task_goal", "title": new_title}
 
     def extract_auto_rule_pins(
         self,
@@ -3579,10 +3788,16 @@ class ACPStore:
         packed = pack_memory(sections, max_chars=max_chars)
         unfolded_status = "unknown"
         unfolded_tokens = 0
+        token_scale = 1.0
+        token_calibration: dict[str, Any] = {"calibrated": False, "scale": 1.0, "sample_count": 0, "raw_median": 1.0}
         try:
             st = self.get_status(cid, detail="compact")
             unfolded_tokens = int((st.get("lsm_memory") or {}).get("unfolded_compressible_tokens") or 0)
             unfolded_status = "has_unfolded" if unfolded_tokens > 0 else "folded"
+            tel = st.get("telemetry") or {}
+            token_scale = float(tel.get("token_scale") or 1.0)
+            if isinstance(tel.get("token_calibration"), dict):
+                token_calibration = tel["token_calibration"]
         except Exception:
             unfolded_status = "unknown"
         return {
@@ -3595,8 +3810,11 @@ class ACPStore:
             "reason": str(packed.get("reason") or ""),
             "included": packed["included"],
             "omitted": packed["omitted"],
+            "slot_budget": packed.get("slot_budget") or {},
             "conflicts": (sections.get("meta") or {}).get("conflicts") or [],
             "latest_request_present": bool((sections.get("meta") or {}).get("latest_request_present")),
+            "token_scale": token_scale,
+            "token_calibration": token_calibration,
             "unfolded_status": unfolded_status,
             "unfolded_tokens_estimate": unfolded_tokens,
             "unfolded_note": "未折叠内容将保留待压缩，实际内容以执行压缩时为准。" if unfolded_tokens > 0 else "当前已折叠部分可直接预览。",

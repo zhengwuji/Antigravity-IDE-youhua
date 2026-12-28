@@ -46,7 +46,7 @@ def _load_plugin_version() -> str:
             return v
     except Exception:
         pass
-    return "3.5.0"
+    return "4.3.0"
 
 
 PLUGIN_VERSION = _load_plugin_version()
@@ -537,6 +537,20 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
                 "conversation_id": {"type": "string"},
                 "max_chars": {"type": "integer"},
             },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "app_resolve_pin_conflict",
+        "description": "App-only: resolve a suspected superseded Pin conflict (keep_invariant / archive / mark_historical).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string"},
+                "pin_id": {"type": "string"},
+                "resolution": {"type": "string", "enum": ["keep_invariant", "archive", "mark_historical"]},
+            },
+            "required": ["pin_id", "resolution"],
         },
         "_meta": {"ui": {"visibility": ["app"]}},
     },
@@ -1054,6 +1068,19 @@ def _handle_tool_call(store: ACPStore, name: str, args: dict[str, Any]) -> dict[
         snap["action_result"] = pv
         return {
             "content": [{"type": "text", "text": json.dumps(pv, ensure_ascii=False)}],
+            "structuredContent": snap,
+            "isError": False,
+        }
+
+    if name == "app_resolve_pin_conflict":
+        cid = args.get("conversation_id")
+        pin_id = str(args.get("pin_id") or "").strip()
+        resolution = str(args.get("resolution") or "").strip()
+        res = store.resolve_pin_conflict(pin_id=pin_id, resolution=resolution)
+        snap = store.get_estimator_snapshot(conversation_id=cid)
+        snap["action_result"] = res
+        return {
+            "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}],
             "structuredContent": snap,
             "isError": False,
         }

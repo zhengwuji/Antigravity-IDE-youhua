@@ -2747,8 +2747,9 @@ class GuardEngine:
                     self.record_saving(cid, "auto_compact_seal", max(2000, int(unfolded_tok * 3)), f"auto pre-compact seal at {occ_pct:.1f}%")
                     compacted.append(cid)
                     sealed_now = True
-                except Exception:
-                    pass
+                except Exception as exc:
+                    from core.error_journal import record_silent_error
+                    record_silent_error("guard.auto_compact_seal", exc, data_dir=self.store.data_dir, context={"cid": cid})
 
             # 3) Closed-loop idle over-threshold real `/compact` dispatch (strict active-tab + post-compact + bg-task safety gates)
             # Automatically accelerates idle threshold down to <= 8s at >= 88% high-watermark pressure

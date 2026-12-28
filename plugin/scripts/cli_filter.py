@@ -143,6 +143,7 @@ def main() -> int:
     parser.add_argument("--cmd-b64", default="", help="Base64-encoded UTF-8 original command string")
     parser.add_argument("--max-bytes", type=int, default=6144, help="Max inline UTF-8 bytes before semantic compression")
     parser.add_argument("--timeout", type=float, default=None, help="Optional command execution timeout in seconds")
+    parser.add_argument("--min-saved-bytes", type=int, default=int(os.environ.get("BILLION_CONTEXT_CLI_MIN_SAVED", "256")), help="Minimum net bytes saved (after footer overhead) required before truncating/archiving")
     args = parser.parse_args()
 
     cmd_str = args.cmd
@@ -192,19 +193,29 @@ def main() -> int:
                 pass
     else:
         trimmed, saved = compress_cli_output(raw, exit_code=returncode, max_bytes=max_b, cmd=cmd_str)
-        if saved > 0 and guard is not None:
-            try:
-                idx_res = guard.ctx_index(
-                    text=raw,
-                    label=f"cmd:{cmd_str[:50]}",
-                    conversation_id=args.cid,
-                )
-                vault_sid = str(idx_res.get("source_id") or "")
-                guard.update_cli_dedup_source(args.cid, raw, vault_sid)
-                guard.record_saving(args.cid or "global", "cli_noise_filter", saved, cmd_str[:120])
-                trimmed += f"\n[Billion-Context CLI Guard: archived full {len(raw.encode('utf-8')):,}B log in FTS5 vault `{vault_sid}`, saved {saved:,}B]"
-            except Exception:
-                pass
+        raw_bytes = len(raw.encode("utf-8"))
+        min_saved = max(0, int(args.min_saved_bytes))
+        footer_est = 105
+        net_saved = saved - footer_est if saved > 0 else 0
+        if saved > 0 and net_saved >= min_saved:
+            if guard is not None:
+                try:
+                    idx_res = guard.ctx_index(
+                        text=raw,
+                        label=f"cmd:{cmd_str[:50]}",
+                        conversation_id=args.cid,
+                    )
+                    vault_sid = str(idx_res.get("source_id") or "")
+                    guard.update_cli_dedup_source(args.cid, raw, vault_sid)
+                    guard.record_saving(args.cid or "global", "cli_noise_filter", max(0, net_saved), cmd_str[:120])
+                    footer = f"\n[Billion-Context CLI Guard: archived full {raw_bytes:,}B log in FTS5 vault `{vault_sid}`, saved {saved:,}B]"
+                    if len((trimmed + footer).encode("utf-8")) < raw_bytes:
+                        trimmed += footer
+                except Exception:
+                    pass
+        else:
+            trimmed = raw
+            saved = 0
 
     if incomplete and "[Billion-Context CLI WARNING:" not in trimmed:
         trimmed += "\n[Billion-Context CLI WARNING: stream incomplete or command timed out]"

@@ -1,5 +1,23 @@
 # 更新日志 (Changelog)
 
+## v4.3.0 (2026-12-28)
+
+### 全面采纳 6 项核心优化 + 6 项新功能
+- **R1 `cli_filter` 最小净收益门槛（`plugin/scripts/cli_filter.py`）**：默认 `--min-saved-bytes 256`；扣除 ~105B 尾注开销后无净收益时直接透传，根治 `2,401B` 输出追加 `saved 1B` 尾注反而净增上下文与冗余写 vault 的问题。
+- **R2 版本与文档/工具清单统一（`mcp_server.py`、`context-curator.md`、`SKILL.md`、`AGENTS.md`、`plugin.json`、`package.json`）**：全部统一至 `4.3.0`（移除 `mcp_server.py` `"3.5.0"` fallback），补齐全部 16 个公开 MCP 工具及 `v4.1–v4.3` 能力说明，并新增自动化一致性测试。
+- **R3 `install.py` 安全卸载与多客户端检测**：默认 `uninstall()` 仅删除受管插件文件并保留 `data/` 与 `rules/*.local.md`；新增 `--purge`、`--target` 与 `--dry-run`。
+- **R4 关键路径异常可观测化（`plugin/core/error_journal.py`）**：新增线程安全有界内存环 + `silent_errors.jsonl` 持久化记录；接入 `bridge.py`、`guard_engine.py`、`hook_runner.py`、`acp_store.py` 关键异常站点，并在 `bili.py doctor --json` 暴露 `recent_errors`。
+- **R5 工程化基础设施（`pyproject.toml`、`.github/workflows/ci.yml`、`tests/test_v43_suite.py`）**：补充跨平台 CI 矩阵、ruff 基础配置与独立 v4.3 测试套。
+- **R6 会话级动态 Token 估算校准（`cost_model.py`、`acp_store.py`）**：新增 `calibrate_token_ratio()`（中位数比率，夹紧 `[0.6, 1.8]`，样本不足返回 `1.0`）与 `estimate_tokens_calibrated()`。
+- **R7 真实成本估算 USD 与模式报表（`cost_model.py`、`agy_benchmark.py`、`bili.py cost`）**：内置主流模型家族单价（支持 `pricing.json` 覆写），输出 `actual_usd`、`cache_saved_usd`、`compress_saved_usd` 与 `total_saved_usd`。
+- **R8 压缩保真度黄金评测集（`eval_harness.py`、`bili.py eval`）**：在 `800/1200/2000/6000` 预算下量化评估改口纠偏、铁律保留与混合测试失败抽取召回率。
+- **R9 可选 `T2→T3` 混合语义蒸馏（`llm_distill.py`、`acp_store.py`）**：默认严格关闭（零 LLM 消耗）；启用后支持 OpenAI 兼容/本地 Ollama 语义合并，失败或返回过短自动回退零耗蒸馏。
+- **R10 记忆槽位可视化与冲突交互（`acp_store.py`、`mcp_server.py`、`bridge.py`、`dashboard.html`）**：`pack_memory`/`preview_compact` 返回 `slot_budget` 槽位分布；控制台渲染预算堆叠条与 `[SUSPECTED_SUPERSEDED]` 冲突处理按钮，双端对齐 `app_resolve_pin_conflict`。
+- **R11 跨会话经验联邦检索（`global_lessons.py`、`bili.py lessons`）**：轻量 SQLite + FTS5（带 LIKE 回退）全球经验库，支持去重写入、标签/工作区过滤检索与清理。
+- **R12 非 Windows 平台降级闭环（`composer_dispatch.py`）**：新增 `notify_compact_ready()` 跨平台剪贴板复制（`pbcopy`/`wl-copy`/`xclip`/`xsel`）与桌面通知（`osascript`/`notify-send`）降级引导。
+
+---
+
 ## v4.2.0 (2026-12-27)
 
 ### AI 互相论证（方案 C）全量落地：P0 止血修复、记忆分层与槽位预留、Hook 5.3x 提速与安全体验加固

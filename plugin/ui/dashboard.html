@@ -1067,7 +1067,7 @@
           </svg>
         </div>
         <div style="min-width:0;">
-          <div class="brand-title">Billion Context <span class="brand-ver">v4.2.0</span></div>
+          <div class="brand-title">Billion Context <span class="brand-ver">v4.3.0</span></div>
           <div id="lblModelSub" class="brand-sub">采样模型加载中 · 动态窗口引擎</div>
         </div>
       </div>
@@ -2745,16 +2745,61 @@
           const incTxt = Object.entries(inc).filter(([, v]) => v > 0).map(([k, v]) => k + ":" + v).join(" · ") || "无";
           const omiTxt = Object.entries(omi).filter(([, v]) => v > 0).map(([k, v]) => k + ":" + v).join(" · ") || "无";
           if (box) {
+            const sb = (pv.slot_budget && pv.slot_budget.by_slot) || {};
+            const usable = Math.max(1, Number((pv.slot_budget && pv.slot_budget.usable_chars) || pv.max_chars || 6000));
+            const slotColors = { latest_request: "#5e6ad2", goal: "#7170ff", next_steps: "#56b6f6", pins: "#34c77b", decisions: "#e5a00d", modified_files: "#8a8f98", blocks: "#62666d", vault_info: "#3e3e44" };
+            const barSegs = Object.entries(sb).filter(([, v]) => Number(v) > 0).map(([k, v]) => {
+              const pct = Math.max(2, Math.round((Number(v) / usable) * 100));
+              const col = slotColors[k] || "#5e6ad2";
+              return '<span title="' + esc(k + ": " + v + " chars") + '" style="display:inline-block;height:6px;width:' + pct + '%;background:' + col + ';"></span>';
+            }).join("");
+            const conflicts = Array.isArray(pv.conflicts) ? pv.conflicts : [];
+            const conflictHtml = conflicts.length ? (
+              '<div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border-pri);">' +
+              '<div style="font-weight:600;margin-bottom:4px;">冲突/过期提示（' + conflicts.length + '）</div>' +
+              conflicts.map((cf) => {
+                const pid = String(cf.id || "");
+                const isPin = String(cf.kind || "") === "pin_suspected_superseded" && pid;
+                const btns = isPin
+                  ? ' <button class="btn js-pin-resolve" data-pin="' + esc(pid) + '" data-res="keep_invariant" type="button" style="padding:1px 5px;font-size:10px;">保留为铁律</button>' +
+                    ' <button class="btn js-pin-resolve" data-pin="' + esc(pid) + '" data-res="mark_historical" type="button" style="padding:1px 5px;font-size:10px;">标为历史</button>' +
+                    ' <button class="btn js-pin-resolve" data-pin="' + esc(pid) + '" data-res="archive" type="button" style="padding:1px 5px;font-size:10px;">归档</button>'
+                  : "";
+                return '<div style="margin:3px 0;font-size:11px;">[' + esc(cf.kind || "conflict") + '] ' + esc(cf.title || pid) + btns + '</div>';
+              }).join("") +
+              '</div>'
+            ) : "";
             box.style.display = "block";
             box.innerHTML =
               '<div style="display:flex;justify-content:space-between;align-items:center;">' +
               '<strong>只读压缩预览（' + esc(String(pv.chars || 0)) + '/' + esc(String(pv.max_chars || 6000)) + ' 字符）</strong>' +
               '<button id="btnCloseCompactPv" class="btn" type="button" style="padding:1px 6px;font-size:10px;">收起</button></div>' +
+              (barSegs ? '<div style="display:flex;overflow:hidden;border-radius:999px;background:var(--bg-well);margin:6px 0 4px;">' + barSegs + '</div>' : '') +
               '<div style="margin-top:4px;">保留：' + esc(incTxt) + '</div>' +
               '<div>省略：' + esc(omiTxt) + '</div>' +
-              '<div style="color:var(--text-ter);margin-top:2px;">未折叠部分：' + esc(pv.unfolded_status || "unknown") + '（' + esc(pv.unfolded_note || "") + '）</div>';
+              '<div style="color:var(--text-ter);margin-top:2px;">未折叠部分：' + esc(pv.unfolded_status || "unknown") + '（' + esc(pv.unfolded_note || "") + '）</div>' +
+              conflictHtml;
             const btnClose = document.getElementById("btnCloseCompactPv");
             if (btnClose) btnClose.onclick = () => { box.style.display = "none"; box.innerHTML = ""; };
+            box.querySelectorAll(".js-pin-resolve").forEach((el) => {
+              el.addEventListener("click", async () => {
+                const pinId = el.getAttribute("data-pin") || "";
+                const resolution = el.getAttribute("data-res") || "";
+                if (!pinId || !resolution) return;
+                try {
+                  const r = await callBackendAction("app_resolve_pin_conflict", { conversation_id: reqCid, pin_id: pinId, resolution });
+                  const ar = (r && r.action_result) || {};
+                  if (ar.ok) {
+                    showToast("已处理 Pin " + pinId + " -> " + resolution);
+                    document.getElementById("btnPreviewCompact").click();
+                  } else {
+                    showToast("处理失败: " + (ar.error || "未知错误"), true);
+                  }
+                } catch (e) {
+                  showToast("处理失败: " + e.message, true);
+                }
+              });
+            });
           }
         } catch (err) {
           showToast("预览失败: " + err.message, true);
@@ -2997,7 +3042,7 @@
         try {
           const res = await requestHost("ui/initialize", {
             protocolVersion: "2026-01-26",
-            appInfo: { name: "billion-context-studio", version: "4.2.0" },
+            appInfo: { name: "billion-context-studio", version: "4.3.0" },
             appCapabilities: { availableDisplayModes: ["inline"] }
           });
           if (res) {

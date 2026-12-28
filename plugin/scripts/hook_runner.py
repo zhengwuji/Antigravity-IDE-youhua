@@ -938,8 +938,9 @@ def handle_stop(store: ACPStore, payload: dict[str, Any]) -> dict[str, Any]:
                     include_prior_epochs=True,
                     reason=f"auto_stop_{'collapse' if severe_collapse else level.lower()}",
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                from core.error_journal import record_silent_error
+                record_silent_error("hook_runner.stop_auto_sweep", exc, data_dir=store.data_dir, context={"cid": str(cid)})
         elif need_ckpt_stop:
             try:
                 store.create_checkpoint(
@@ -947,8 +948,9 @@ def handle_stop(store: ACPStore, payload: dict[str, Any]) -> dict[str, Any]:
                     reason=f"auto_stop_{'collapse' if severe_collapse else level.lower()}",
                     write_artifact=True,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                from core.error_journal import record_silent_error
+                record_silent_error("hook_runner.stop_checkpoint", exc, data_dir=store.data_dir, context={"cid": str(cid)})
     return {"decision": "allow"}
 
 

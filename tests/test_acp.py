@@ -347,6 +347,9 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         self.assertEqual(res_stop, {"decision": "allow"})
 
     def test_mcp_deterministic_tools_zero_stderr_and_studio_ui(self) -> None:
+        demo_sk = self.tmp_path / ".agents" / "skills" / "demo-skill" / "SKILL.md"
+        demo_sk.parent.mkdir(parents=True, exist_ok=True)
+        demo_sk.write_text("---\nname: demo-skill\ndescription: isolated test skill\n---\n# Demo\n", encoding="utf-8")
         process_hook(
             {
                 "hookEventName": "SessionStart",
@@ -403,7 +406,7 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
             self.assertEqual(ui_call["result"]["structuredContent"]["estimator"]["sample_model_display"], "Gemini 4 Carbon 高")
 
             audit_call = send(
-                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "app_audit_prefix", "arguments": {}}}
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "app_audit_prefix", "arguments": {"conversation_id": "conv-mcp-v3"}}}
             )
             self.assertGreater(audit_call["result"]["structuredContent"]["mcp_turn0_tokens"], 0)
             self.assertGreaterEqual(audit_call["result"]["structuredContent"]["skills_scanned"], 1)
@@ -493,8 +496,12 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         self.assertTrue(health["watchdog_active"])
         self.assertEqual(health["worker_id"], "sidecar:watchdog-test")
 
-        # Turn-0 audit & agentapi probe
-        audit = guard.audit_prefix_and_skills(str(PLUGIN_DIR))
+        # Turn-0 audit & agentapi probe (isolated workspace skill, no dependency on host-installed skills)
+        audit_ws = self.tmp_path / "audit_ws"
+        audit_sk = audit_ws / ".agents" / "skills" / "isolated-skill" / "SKILL.md"
+        audit_sk.parent.mkdir(parents=True, exist_ok=True)
+        audit_sk.write_text("---\nname: isolated-skill\ndescription: isolated test skill\n---\n# Test\n", encoding="utf-8")
+        audit = guard.audit_prefix_and_skills(str(audit_ws))
         self.assertGreater(audit["mcp_turn0_tokens"], 0)
         self.assertGreaterEqual(audit["skills_scanned"], 1)
         cmd_probe = guard.resolve_agentapi_executable()

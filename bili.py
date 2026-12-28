@@ -1,4 +1,4 @@
-"""bili — CLI for Billion-Context Studio v4.2.0 (ACP + KV-Cache Guard + Fast Batch + Rescue)."""
+"""bili — CLI for Billion-Context Studio v4.3.0 (ACP + KV-Cache Guard + Fast Batch + Rescue)."""
 
 from __future__ import annotations
 
@@ -238,6 +238,7 @@ def cmd_doctor(store: ACPStore, as_json: bool = True, workspace: str | None = No
             "transcript_mb": round(brain_bytes / (1024 * 1024), 2),
         },
         "watchdog_health": guard.get_watchdog_health(),
+        "recent_errors": (lambda _ej: _ej.read_recent_errors(data_dir=store.data_dir, limit=10))(__import__("core.error_journal", fromlist=["read_recent_errors"])),
         "settings": guard.get_settings(),
     }
     print(json.dumps(checks, indent=2, ensure_ascii=False))
@@ -534,6 +535,36 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cfg.add_argument("--reset", action="store_true")
 
     sub.add_parser("widget", help="Launch the DWM anti-aliased chat-bar HUD")
+
+    sp_cost = sub.add_parser("cost", help="Estimate USD spend, cache savings & compression savings")
+    sp_cost.add_argument("--cid", default=None, help="Conversation ID (defaults to latest active)")
+    sp_cost.add_argument("--model", default=None, help="Override model pricing key")
+    sp_cost.add_argument("--pricing", default=None, help="Optional custom pricing.json path")
+    sp_cost.add_argument("--json", action="store_true")
+
+    sp_ev = sub.add_parser("eval", help="Run golden compression fidelity evaluation harness")
+    sp_ev.add_argument("--json", action="store_true")
+
+    sp_ls = sub.add_parser("lessons", help="Cross-session federated engineering lessons store")
+    ls_sub = sp_ls.add_subparsers(dest="lessons_cmd", required=True)
+    sp_ls_add = ls_sub.add_parser("add", help="Record or deduplicate a lesson")
+    sp_ls_add.add_argument("--title", required=True)
+    sp_ls_add.add_argument("--symptom", default="")
+    sp_ls_add.add_argument("--root-cause", default="")
+    sp_ls_add.add_argument("--fix", default="")
+    sp_ls_add.add_argument("--tags", default="")
+    sp_ls_add.add_argument("--workspace", default="")
+    sp_ls_s = ls_sub.add_parser("search", help="Search global lessons")
+    sp_ls_s.add_argument("query")
+    sp_ls_s.add_argument("--tag", default=None)
+    sp_ls_s.add_argument("--workspace", default=None)
+    sp_ls_s.add_argument("--limit", type=int, default=10)
+    sp_ls_s.add_argument("--json", action="store_true")
+    sp_ls_l = ls_sub.add_parser("list", help="List recent global lessons")
+    sp_ls_l.add_argument("--limit", type=int, default=20)
+    sp_ls_l.add_argument("--json", action="store_true")
+    sp_ls_p = ls_sub.add_parser("prune", help="Delete a global lesson by ID")
+    sp_ls_p.add_argument("lesson_id")
     return p
 
 
@@ -548,13 +579,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "install":
-        installer.install()
+        res = installer.install()
+        if not res.get("ok"):
+            return 1
         if _refresh_mcp_server():
             print("[bili] Hot-reloaded running MCP server: billion-context_acp")
         return 0
     if args.cmd == "uninstall":
-        installer.uninstall()
-        return 0
+        res = installer.uninstall()
+        return 0 if res.get("ok") else 1
     if args.cmd == "widget":
         runner = sys.executable
         popen_kw: dict = {
@@ -646,6 +679,74 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_kv_audit(store, args)
     if args.cmd == "benchmark":
         return cmd_benchmark(store, args)
+    if args.cmd == "cost":
+        from core.cost_model import compute_events_cost, format_cost_report_markdown, load_pricing_table
+
+        sess = store.resolve_session(args.cid)
+        stats = store.parse_transcript_stats(sess.get("transcript_path")) if sess else None
+        guard_saved = int(guard.get_savings_summary().get("global_guard_saved_tokens", 0))
+        events = list(stats.usage_events) if stats is not None else []
+        ckpt_excl = int(stats.checkpoint_steps_excluded) if stats is not None else 0
+        sess_model = (sess.get("model_name") if sess else None) or ""
+        rep = compute_events_cost(
+            events,
+            model_override=args.model,
+            fallback_model=sess_model,
+            guard_saved_tokens=guard_saved,
+            pricing_table=load_pricing_table(args.pricing),
+            checkpoint_steps_excluded=ckpt_excl,
+        )
+        if stats is not None:
+            rep["token_calibration"] = stats.token_calibration
+        if args.json:
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+        else:
+            print(format_cost_report_markdown(rep, version=PLUGIN_VERSION))
+        return 0
+    if args.cmd == "eval":
+        from core.eval_harness import format_eval_markdown, run_eval_harness
+
+        rep = run_eval_harness()
+        if args.json:
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+        else:
+            print(format_eval_markdown(rep))
+        return 0 if rep.get("ok") else 1
+    if args.cmd == "lessons":
+        from core.global_lessons import GlobalLessonsStore
+
+        gls = GlobalLessonsStore(Path(store.data_dir) / "global_lessons.db")
+        if args.lessons_cmd == "add":
+            res = gls.record_lesson(
+                title=args.title,
+                symptom=args.symptom,
+                root_cause=args.root_cause,
+                fix_summary=args.fix,
+                tags=args.tags,
+                workspace_key=args.workspace,
+            )
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+        if args.lessons_cmd == "search":
+            rows = gls.search_lessons(args.query, tag=args.tag, workspace_key=args.workspace, limit=args.limit)
+            if args.json:
+                print(json.dumps(rows, indent=2, ensure_ascii=False))
+            else:
+                for r in rows:
+                    print(f"[{r['lesson_id']}] {r['title']} (hits={r['hit_count']}, tags={r['tags']})")
+            return 0
+        if args.lessons_cmd == "list":
+            rows = gls.list_lessons(limit=args.limit)
+            if args.json:
+                print(json.dumps(rows, indent=2, ensure_ascii=False))
+            else:
+                for r in rows:
+                    print(f"[{r['lesson_id']}] {r['title']} (hits={r['hit_count']}, tags={r['tags']})")
+            return 0
+        if args.lessons_cmd == "prune":
+            res = gls.prune_lesson(args.lesson_id)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0 if res.get("deleted") else 1
     if args.cmd == "undo":
         res = guard.rollback_apply_edits(
             wal_id=args.wal_id,
