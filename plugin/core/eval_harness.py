@@ -12,7 +12,7 @@ DEFAULT_BUDGETS = (800, 1200, 2000, 6000)
 
 def build_golden_scenarios() -> list[dict[str, Any]]:
     """Return built-in synthetic scenarios verifying recall of critical facts under tight budgets."""
-    return [
+    cases = [
         {
             "id": "redirect_plus_invariant",
             "title": "最新改口纠偏 + 只读铁律 + 长 Pin 挤压",
@@ -54,6 +54,27 @@ def build_golden_scenarios() -> list[dict[str, Any]]:
             "require_unresolved_error": True,
         },
     ]
+    # Different critical slots compete with long historical context at four budgets.
+    fixtures = [
+        ("latest_request", "撤销部署，只写测试"), ("latest_request", "Stop editing. Audit only."),
+        ("latest_request", "不要修改 PATH，改为检查 C:/项目"), ("latest_request", "只保留第二次改口"),
+        ("pins", "禁止删除任何未提交改动"), ("pins", "Never publish credentials"),
+        ("pins", "保留 v1.0 API"), ("pins", "只读模式不可写盘"),
+        ("goal", "修复中文文件名乱码"), ("goal", "恢复昨天中断的迁移"),
+        ("goal", "验证跨会话恢复"), ("goal", "修复超时但保留重试"),
+        ("next_steps", "重新执行 pytest -k checkout"), ("next_steps", "核对 git status"),
+        ("next_steps", "待办：补偿失败事务"), ("next_steps", "验证回滚结果"),
+        ("decisions", "保留 SQLite WAL"), ("decisions", "使用 UTC+8"),
+        ("decisions", "禁用外部 API"), ("decisions", "基线取第二个检查点"),
+        ("modified_files", "tests/带空格 文件.py"), ("modified_files", "src/α.ts"),
+        ("modified_files", "last_test=FAIL"), ("modified_files", "pkg/core.go"),
+        ("blocks", "TimeoutError: transport"), ("blocks", "T3 保留祖先节点"),
+        ("blocks", "T2 请求按时间排序"), ("blocks", "Error ENOENT"),
+    ]
+    for i, (key, text) in enumerate(fixtures):
+        cases.append(dict(id=f"{key}_{i}", title=text, must_include=[text], must_not_break_tags=True,
+                          sections={key: [text, "历史记录"*1800], "vault_info": ["older"*800]}))
+    return cases
 
 
 def run_eval_harness(budgets: tuple[int, ...] = DEFAULT_BUDGETS) -> dict[str, Any]:

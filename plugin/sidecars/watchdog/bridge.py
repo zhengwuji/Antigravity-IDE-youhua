@@ -124,9 +124,13 @@ def handle_action(
             sw_res["checkpoint_id"] = cp.get("checkpoint_id")
             sw_res["artifact_path"] = cp.get("artifact_path")
             sw_res["checkpoint_created"] = bool(sw_res["checkpoint_id"])
-        sw_res["rehydration_ready"] = True
+        audit = store.preview_compact(cid).get("audit", {})
+        sw_res["audit"] = audit
+        sw_res["rehydration_ready"] = bool(audit.get("safe"))
         sw_res["compact_command"] = "/compact"
-        if bool(args.get("dispatch_compact", False)):
+        if not sw_res["rehydration_ready"]:
+            sw_res["compact_dispatch"] = {"dispatched": False, "reason": "恢复包未通过完整性检查"}
+        elif bool(args.get("dispatch_compact", False)):
             if callable(dispatch_fn):
                 sw_res["compact_dispatch"] = dispatch_fn("/compact")
             else:
@@ -157,6 +161,10 @@ def handle_action(
         snap = store.get_estimator_snapshot(conversation_id=cid)
         snap["action_result"] = sw_res
         return snap
+
+    if action == "app_continuity":
+        from core.continuity import studio
+        return {"action_result": studio(store, cid, args)}
 
     if action == "app_preview_compact":
         max_c = int(args.get("max_chars") or 6000)

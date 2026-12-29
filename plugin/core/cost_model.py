@@ -254,6 +254,7 @@ def compute_events_cost(
         },
         "by_model": by_model_out,
         "checkpoint_steps_excluded": int(checkpoint_steps_excluded or 0),
+        "basis": "telemetry × configured rates; savings are hypothetical, not billed amounts",
         "actual_usd": round(actual_sum, 6),
         "cache_saved_usd": round(cache_saved_sum, 6),
         "compress_saved_usd": round(compress_saved_sum, 6),
@@ -304,6 +305,7 @@ def estimate_usage_cost(
             "output": out,
             "guard_saved": saved_tok,
         },
+        "basis": "estimated tokens × configured rates; savings are hypothetical, not billed amounts",
         "actual_usd": round(total_actual, 6),
         "cache_saved_usd": round(cache_saved_usd, 6),
         "compress_saved_usd": round(compress_saved_usd, 6),
@@ -355,7 +357,7 @@ def calibrate_token_ratio(
     }
 
 
-def format_cost_report_markdown(report: dict[str, Any], version: str = "4.3.0") -> str:
+def format_cost_report_markdown(report: dict[str, Any], version: str = "4.4.0") -> str:
     """Format a compact CLI/Markdown cost & savings report."""
     tok = report.get("tokens") or {}
     inp = int(tok.get("input") or 0)
@@ -367,7 +369,8 @@ def format_cost_report_markdown(report: dict[str, Any], version: str = "4.3.0") 
         f"Pricing Profile : {report.get('model_key')} ({'estimated/alias' if report.get('estimated_pricing') else 'exact'})",
         f"Tokens          : input={inp:,} | cached={cac:,} | output={out:,} | total={inp + cac + out:,}",
         f"Checkpoints Excl: {ckpt_excl} (excluded from regular turn billing)",
-        f"Actual Spend    : ${report.get('actual_usd', 0.0):.6f}",
+        f"Basis: {report.get('basis', 'estimated')}",
+        f"Estimated Spend : ${report.get('actual_usd', 0.0):.6f}",
         f"Cache Saved     : ${report.get('cache_saved_usd', 0.0):.6f}",
         f"Compress Saved  : ${report.get('compress_saved_usd', 0.0):.6f}",
         f"Total Saved     : ${report.get('total_saved_usd', 0.0):.6f} (vs ${report.get('without_opt_usd', 0.0):.6f} unoptimized)",

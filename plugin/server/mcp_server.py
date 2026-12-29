@@ -46,7 +46,7 @@ def _load_plugin_version() -> str:
             return v
     except Exception:
         pass
-    return "4.3.0"
+    return "4.4.0"
 
 
 PLUGIN_VERSION = _load_plugin_version()
@@ -526,6 +526,13 @@ _RAW_TOOLS_SPEC: list[dict[str, Any]] = [
                 "dispatch_compact": {"type": "boolean", "default": False},
             },
         },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "app_continuity",
+        "description": "App-only: local continuity dashboard.",
+        "inputSchema": {"type": "object", "required": ["conversation_id"],
+                        "properties": {k: {"type": "string"} for k in ("conversation_id", "op", "value", "before", "after")}},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
@@ -1024,9 +1031,13 @@ def _handle_tool_call(store: ACPStore, name: str, args: dict[str, Any]) -> dict[
             sw_res["checkpoint_id"] = cp.get("checkpoint_id")
             sw_res["artifact_path"] = cp.get("artifact_path")
             sw_res["checkpoint_created"] = bool(sw_res["checkpoint_id"])
-        sw_res["rehydration_ready"] = True
+        audit = store.preview_compact(cid).get("audit", {})
+        sw_res["audit"] = audit
+        sw_res["rehydration_ready"] = bool(audit.get("safe"))
         sw_res["compact_command"] = "/compact"
-        if bool(args.get("dispatch_compact", False)):
+        if not sw_res["rehydration_ready"]:
+            sw_res["compact_dispatch"] = {"dispatched": False, "reason": "恢复包未通过完整性检查"}
+        elif bool(args.get("dispatch_compact", False)):
             from core.composer_dispatch import dispatch_composer_compact
 
             sw_res["compact_dispatch"] = dispatch_composer_compact(
@@ -1059,6 +1070,12 @@ def _handle_tool_call(store: ACPStore, name: str, args: dict[str, Any]) -> dict[
             "structuredContent": snap,
             "isError": False,
         }
+
+    if name == "app_continuity":
+        from core.continuity import studio
+        data = studio(store, args.get("conversation_id"), args)
+        return {"content": [{"type": "text", "text": "Continuity"}],
+                "structuredContent": {"action_result": data}, "isError": False}
 
     if name == "app_preview_compact":
         cid = args.get("conversation_id")

@@ -1,6 +1,6 @@
 [project]
 name = "billion-context-studio"
-version = "4.3.0"
+version = "4.4.0"
 description = "Lossless context compression, KV-Cache guard, local batch acceleration & rescue suite for Antigravity IDE"
 readme = "README.md"
 requires-python = ">=3.10"

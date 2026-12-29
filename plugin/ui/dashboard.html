@@ -335,6 +335,17 @@
       min-width: 0;
     }
 
+    #continuity summary { cursor: pointer; font-weight: 600; }
+    #continuityBody { color: var(--text-sec); }
+    #continuityBody > div { margin: 5px 0; }
+    #continuityBody select, #continuityBody textarea {
+      font: inherit; color: var(--text-main); background: var(--bg-inset);
+      border: 1px solid var(--border-secondary); border-radius: 6px; max-width: 100%;
+      padding: 4px 8px; margin: 5px 4px 5px 0; box-sizing: border-box;
+    }
+    #continuityBody progress { accent-color: #6878de; max-width: 45%; }
+    #continuityBody details[open] summary { margin-bottom: 6px; color: var(--text-main); }
+
     .card-kicker {
       font-size: 11px;
       font-weight: 500;
@@ -1067,7 +1078,7 @@
           </svg>
         </div>
         <div style="min-width:0;">
-          <div class="brand-title">Billion Context <span class="brand-ver">v4.3.0</span></div>
+          <div class="brand-title">Billion Context <span class="brand-ver">v4.4.0</span></div>
           <div id="lblModelSub" class="brand-sub">采样模型加载中 · 动态窗口引擎</div>
         </div>
       </div>
@@ -1185,6 +1196,11 @@
         <div id="compactPreviewBox" style="display:none;margin-top:8px;padding:8px 10px;border-radius:6px;background:var(--bg-subtle,rgba(128,128,128,0.08));border:1px solid var(--border-subtle,rgba(128,128,128,0.2));font-size:11px;"></div>
       </div>
     </div>
+
+        <details id="continuity" class="bento-card" style="display:block;font-size:12px;line-height:1.8">
+          <summary style="cursor:pointer;font-weight:600">任务与记忆 · 预测、续接和诊断</summary>
+          <div id="continuityBody" style="overflow-wrap:anywhere"></div>
+        </details>
 
     <!-- Command-Style Dropdown Navigation (Zero Horizontal Scrollbar) -->
     <div id="navDropdown" class="nav-dropdown">
@@ -1794,6 +1810,8 @@
         if (walLbl) walLbl.textContent = "0 条";
         const walPv = document.getElementById("walPreviewBox");
         if (walPv) { walPv.style.display = "none"; walPv.innerHTML = ""; }
+        document.getElementById("continuity").open = false;
+        document.getElementById("continuityBody").replaceChildren();
         const cpPv = document.getElementById("compactPreviewBox");
         if (cpPv) { cpPv.style.display = "none"; cpPv.innerHTML = ""; }
         const cpRc = document.getElementById("compactReceiptStrip");
@@ -2723,6 +2741,117 @@
 
       let manualCompressInFlight = false;
 
+      const continuity = document.getElementById("continuity");
+      let studioRequest = 0;
+      continuity.ontoggle = () => { if (continuity.open) loadStudio(); };
+      async function loadStudio(op = "view", value = "", extra = {}) {
+        const box = document.getElementById("continuityBody");
+        const cid = state && state.conversation_id;
+        const epoch = sessionEpoch, request = ++studioRequest;
+        if (!cid) { box.textContent = "请先选择会话"; return; }
+        box.textContent = "正在读取本地记录…";
+        try {
+          const response = await callBackendAction("app_continuity", {conversation_id:cid, op, value, ...extra});
+          if (sessionEpoch !== epoch || request !== studioRequest) return;
+          const data = response.action_result;
+          if (!data) throw new Error("请重新加载插件后重试");
+          box.replaceChildren();
+          function add(parent, tag, text = "") {
+            const el = document.createElement(tag);
+            el.textContent = text;
+            parent.append(el);
+            return el;
+          }
+          function button(parent, text, fn) {
+            const b = add(parent, "button", text);
+            b.type = "button"; b.className = "btn"; b.style.margin = "4px 4px 4px 0"; b.onclick = fn;
+          }
+          function section(label) {
+            const group = add(box, "details");
+            group.style.cssText = "border-top:1px solid rgba(128,128,128,.22);padding:6px 0";
+            add(group,"summary",label).style.cursor = "pointer";
+            return group;
+          }
+          function select(parent, entries, current) {
+            const el = add(parent, "select");
+            for (const [k,v] of entries) add(el,"option",v).value = k;
+            el.value = current;
+            return el;
+          }
+          const f = data.forecast;
+          add(box,"div", f.rate ? "每轮约 "+f.rate+" tokens · 预计剩余 "+f.remaining+" 轮 · 约 "+f.until_compact+" 轮后达 "+f.threshold+"% 阈值" : "增长样本不足 3 个，暂不预测剩余轮次");
+          const modes = Object.entries({auto:"自动",code:"编程",debug:"调试",research:"研究",plan:"规划",economy:"省钱",fidelity:"保真"});
+          const mode = select(box,modes,data.mode);
+          add(box,"span"," 当前策略 · "+Object.fromEntries(modes)[data.effective]+" ");
+          mode.onchange = () => loadStudio("mode",mode.value);
+          button(box,"刷新",()=>loadStudio());
+          button(box,"生成换会话包",()=>loadStudio("handoff"));
+          if (data.handoff) {
+            add(box,"div","同项目新会话可在 24 小时内输入「继续上次任务」，也可复制下方内容。");
+            const area = add(box,"textarea");
+            area.readOnly = true; area.value = data.handoff; area.style.cssText = "width:100%;height:130px";
+            button(box,"复制到新会话",async()=>{
+              area.select();
+              try { await navigator.clipboard.writeText(area.value); showToast("已复制，请在新会话中粘贴"); }
+              catch { showToast("已选中，请按 Ctrl+C 复制"); }
+            });
+          }
+          for (const line of data.quality) add(box,"div","⚠ "+line);
+          if (data.audit.missing.length) add(box,"div","未能完整保留："+data.audit.missing.join("、"));
+          const done = data.tasks.filter(x=>x.startsWith("[完成]")).length;
+          const tasks = section("任务 "+done+"/"+data.tasks.length+" · "+(data.audit.safe?"关键项已保留":"检查未通过"));
+          tasks.open = true;
+          if (!data.tasks.length) add(tasks,"div","用 - [ ]、- [~]、- [x] 标记待办、进行中和完成");
+          for (const t of data.tasks) add(tasks,"div",t);
+          const labels = {latest_request:"最新要求",pins:"固定记忆",goal:"目标",next_steps:"下一步",decisions:"决策",modified_files:"修改记录",blocks:"摘要"};
+          add(tasks,"div",Object.entries(data.audit.coverage).filter(([,v])=>v[1]).map(([k,v])=>labels[k]+" "+v.join("/")).join(" · "));
+          const notes = section("项目笔记与历史经验");
+          const input = add(notes,"textarea");
+          input.maxLength = 500; input.placeholder = "项目约定、验证命令、历史决策…";
+          input.style.width = "100%";
+          button(notes,"保存到当前项目",()=>{if (input.value.trim()) loadStudio("note",input.value);});
+          for (const n of data.notes) {
+            add(notes,"div",n.updated_at+" · "+n.content);
+            button(notes,"停用笔记",()=>loadStudio("forget",n.pin_id));
+          }
+          for (const l of data.lessons) {
+            add(notes,"div",l.text);
+            button(notes,data.muted.includes(l.id)?"恢复推荐":"停用推荐",()=>loadStudio("mute",l.id));
+          }
+          notes.open = ["mute","note","forget"].includes(op);
+          const rank = section("消耗排行与趋势 · 最近 200 次工具调用估算");
+          add(rank,"div","最近各轮提示 tokens："+(f.trend.join(" → ")||"暂无遥测"));
+          for (const [tool,n] of data.ranking) {
+            const item = add(rank,"div",tool+" · "+n+" ");
+            const bar = add(item,"progress"); bar.max = data.ranking[0][1]||1; bar.value = n;
+          }
+          add(rank,"div","重复参数涉及约 "+data.repeated+" tokens，包含正常重试");
+          for (const s of data.peers) add(rank,"div",s.conversation_id.slice(0,12)+" · 最近记录 "+s.last_seen_physical_tokens+" tokens");
+          const history = section("操作时间线与检查点对比");
+          const opts = data.timeline.map(c=>[c.checkpoint_id,c.checkpoint_id+" · "+c.created_at]);
+          if (opts.length) {
+            const a = select(history,opts,extra.before||opts[0][0]);
+            const b = select(history,[["","当前工作区"],...opts],extra.after||"");
+            button(history,"对比",()=>loadStudio("compare","",{before:a.value,after:b.value}));
+            for (const [k,v] of Object.entries(data.diff)) {
+              add(history,"div",({files:"文件",memory:"记忆",tasks:"任务",git:"Git"})[k]+" · "+(v ? [...v.added.map(x=>"+ "+x),...v.removed.map(x=>"− "+x),...(v.changed||[]).map(x=>"~ "+x)].join(" / ")||"无变化" : "缺少快照"));
+            }
+          }
+          for (const point of data.timeline.slice(0,8)) add(history,"div",point.created_at+" · "+point.reason+" · "+point.current_goal);
+          history.open = op === "compare" || op === "handoff";
+          add(history,"div","Git 已跟踪文件状态："+(data.git===null?"不可用":data.git.join(" / ")||"无修改"));
+          for (const e of data.events.slice().reverse()) add(history,"div",new Date(e.at*1000).toLocaleTimeString()+" · "+e.tool+" "+(e.error?"失败":e.test)+" · "+e.tokens);
+          const health = section("诊断与维护 · SQLite "+data.health);
+          add(health,"div","数据库 "+(data.db_bytes/1048576).toFixed(1)+" MiB · 近期异常来源 "+(data.errors.join(", ")||"无"));
+          add(health,"div","可清理全部会话中超过 7 天的缓存："+Object.entries(data.stale).map(([k,n])=>k+" "+n).join(" / "));
+          button(health,"清理上述缓存",()=>loadStudio("repair"));
+          health.open = op === "repair";
+          reportSize();
+        } catch (e) {
+          if (sessionEpoch === epoch && request === studioRequest) box.textContent = String(e);
+        }
+      }
+
       document.getElementById("btnPreviewCompact").addEventListener("click", async () => {
         const box = document.getElementById("compactPreviewBox");
         if (!state || !state.conversation_id) {
@@ -3042,7 +3171,7 @@
         try {
           const res = await requestHost("ui/initialize", {
             protocolVersion: "2026-01-26",
-            appInfo: { name: "billion-context-studio", version: "4.3.0" },
+            appInfo: { name: "billion-context-studio", version: "4.4.0" },
             appCapabilities: { availableDisplayModes: ["inline"] }
           });
           if (res) {

@@ -318,7 +318,7 @@ _TASK_STEP_VERB_RE = re.compile(
     re.I,
 )
 _REDIRECTION_RE = re.compile(
-    r"(改口|不要改|别改|先不改|取消修改|停止修改|改成|改为|改为只|只排查|只查|只看|只读分析|\b(?:instead|stop modifying|do not edit|only check|only inspect)\b)",
+    r"(改口|撤销|作废|取消|放弃|推翻|不再|不要改|别改|先不改|取消修改|停止修改|改成|改为|改为只|只排查|只查|只看|只读分析|\b(?:instead|stop modifying|do not edit|only check|only inspect)\b)",
     re.I,
 )
 
@@ -353,12 +353,12 @@ def _extract_latest_user_instruction(steps: list[dict[str, Any]]) -> tuple[str, 
         raw_txt = str(st.get("content") or st.get("text") or "").strip()
         m_req = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", raw_txt)
         body = m_req.group(1) if m_req else raw_txt
-        body = re.sub(r"<[^>]+>", " ", body)
+        body = re.sub(r"</?(?:USER_REQUEST|USER_INPUT)>", " ", body)
         body = re.sub(r"\s+", " ", body).strip()
         if not body or body.startswith("/compact"):
             continue
         sidx = st.get("step_index")
-        return body[:240], (int(sidx) if isinstance(sidx, int) else idx)
+        return body, (int(sidx) if isinstance(sidx, int) else idx)
     return "", None
 
 
@@ -453,7 +453,7 @@ def pack_memory(sections: dict[str, Any], max_chars: int = 6000) -> dict[str, An
     # Reserve space for omission note if we have more items than could trivially fit
     total_raw_len = 0
     norm_sections: list[tuple[str, str, list[tuple[str, str]]]] = []
-    for key, label in _PACK_PRIORITY_ORDER:
+    for key, label in sorted(_PACK_PRIORITY_ORDER, key=lambda item: sections.get("order", {}).get(item[0], 100)):
         raw_items = sections.get(key) or []
         if isinstance(raw_items, str):
             raw_items = [raw_items] if raw_items.strip() else []
@@ -3183,6 +3183,13 @@ class ACPStore:
                 ),
             )
 
+        try:
+            from core.continuity import snapshot, task_list
+            snapshot(self, cid, cp_id, (ws_list_parsed or [sess.get("cwd")])[0], mod_files,
+                     task_list(self.read_transcript_steps(sess.get("transcript_path"), prefer_full=False)), self.list_pins(cid))
+        except Exception as exc:
+            from core.error_journal import record_silent_error
+            record_silent_error("continuity.snapshot", exc, data_dir=self.data_dir)
         artifact_path: str | None = None
         if write_artifact:
             target_dir = Path(sess["artifact_dir"]) if sess.get("artifact_dir") else self.data_dir
@@ -3208,7 +3215,7 @@ class ACPStore:
         with self._connect() as conn:
             if conversation_id:
                 row = conn.execute(
-                    "SELECT * FROM checkpoints WHERE conversation_id = ? ORDER BY created_at DESC LIMIT 1",
+                    "SELECT * FROM checkpoints WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
                     (conversation_id,),
                 ).fetchone()
                 if row:
@@ -3220,6 +3227,8 @@ class ACPStore:
                 ).fetchone()
                 if row:
                     return dict(row)
+            if conversation_id or workspace_key:
+                return None
             row = conn.execute(
                 "SELECT * FROM checkpoints ORDER BY created_at DESC LIMIT 1"
             ).fetchone()
@@ -3665,6 +3674,7 @@ class ACPStore:
 
         layering_on = os.environ.get("ACP_DISABLE_CONSTRAINT_LAYERING") != "1"
         latest_req_text = ""
+        tx_steps = []
         latest_req_step: int | None = None
         if layering_on and sess.get("transcript_path"):
             try:
@@ -3692,11 +3702,32 @@ class ACPStore:
             if is_superseded:
                 conflicts.append({"kind": "pin_suspected_superseded", "id": str(p.get("pin_id") or ""), "title": str(p.get("title") or "")})
                 superseded_pins.append({"id": str(p.get("pin_id") or ""), "text": f"[SUSPECTED_SUPERSEDED] {p_text}"})
-            elif layering_on and p_kind == "invariant":
-                prioritized_pins.append({"id": str(p.get("pin_id") or ""), "text": p_text})
+            elif layering_on and p_kind == "invariant" and p["category"] != "project_note":
+                prioritized_pins.append({"required": p["category"] in ("auto_rule", "invariant") or bool(_PERSISTENT_INVARIANT_RE.search(p_raw)), "id": str(p.get("pin_id") or ""), "text": p_text})
             else:
                 normal_pins.append({"id": str(p.get("pin_id") or ""), "text": p_text})
 
+        from core.continuity import setting, strategy, task_list
+        mode = strategy(setting(self, "continuity.mode."+cid, "auto"), latest_req_text)
+        priorities = {
+            "code": ["modified_files", "next_steps", "goal"],
+            "debug": ["modified_files", "blocks", "next_steps"],
+            "research": ["decisions", "blocks", "goal"],
+            "plan": ["goal", "next_steps", "decisions"],
+            "fidelity": ["next_steps", "goal", "modified_files", "decisions"],
+            "economy": ["next_steps", "goal"],
+        }
+        order = (["latest_request", "goal", "pins", "next_steps"] if mode == "auto" or is_redirect
+                 else ["latest_request", "pins"] + priorities[mode])
+        if mode == "economy":
+            blocks = blocks[:2]
+        tasks = task_list(tx_steps)
+        if not tasks and latest_cp and latest_cp.get("conversation_id") == cid:
+            tasks = setting(self, "continuity.cp."+latest_cp["checkpoint_id"], {}).get("tasks", [])
+        if is_redirect:
+            tasks = ["[historical] "+x for x in tasks]
+            ns_list = ["[historical] "+str(x) for x in ns_list]
+        ns_list = tasks + [n for n in ns_list if n not in tasks]
         ordered_pins = prioritized_pins + normal_pins + superseded_pins
 
         # Flag historical checkpoint goal if newer user instruction differs/redirects
@@ -3731,6 +3762,8 @@ class ACPStore:
             "goal": goal_items,
             "next_steps": [{"id": f"ns{i+1}", "text": str(x).strip()} for i, x in enumerate(ns_list) if str(x).strip()],
             "pins": ordered_pins,
+            "mode": mode,
+            "order": {k: i for i, k in enumerate(order)},
             "decisions": decisions,
             "modified_files": [
                 {
@@ -3785,7 +3818,8 @@ class ACPStore:
                 "error": "未找到当前会话记录，无法生成压缩预览。",
             }
         cid = sess["conversation_id"]
-        packed = pack_memory(sections, max_chars=max_chars)
+        from core.continuity import checked_pack
+        packed = checked_pack(sections, max_chars)
         unfolded_status = "unknown"
         unfolded_tokens = 0
         token_scale = 1.0
@@ -3812,7 +3846,9 @@ class ACPStore:
             "omitted": packed["omitted"],
             "slot_budget": packed.get("slot_budget") or {},
             "conflicts": (sections.get("meta") or {}).get("conflicts") or [],
-            "latest_request_present": bool((sections.get("meta") or {}).get("latest_request_present")),
+            "latest_request_present": packed["audit"]["coverage"]["latest_request"] == [1, 1],
+            "audit": packed["audit"],
+            "mode": sections["mode"],
             "token_scale": token_scale,
             "token_calibration": token_calibration,
             "unfolded_status": unfolded_status,
@@ -3832,8 +3868,11 @@ class ACPStore:
         )
         if not has_content:
             return ""
-        packed = pack_memory(sections, max_chars=max_chars)
-        return packed["text"] if not packed["skipped"] else ""
+        from core.continuity import checked_pack
+        packed = checked_pack(sections, max_chars)
+        if not packed["audit"]["safe"]:
+            return "恢复包未通过完整性检查，请先核对用户原文及固定约束，暂停修改。" if max_chars >= 40 else ""
+        return packed["text"]
 
     def check_and_record_compaction_rehydration(
         self,

@@ -29,8 +29,9 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 if str(PLUGIN_ROOT) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT))
 
-from core.acp_store import ACPStore, default_data_dir, estimate_tokens, normalize_workspace_key  # noqa: E402
-from core.guard_engine import analyze_kv_cache_and_loops, is_safe_filterable_command  # noqa: E402
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from core.acp_store import ACPStore
 
 
 def _load_plugin_version() -> str:
@@ -113,6 +114,7 @@ def _scan_workspace_layout(ws_paths: list[str], cwd: str | None) -> str:
 
 
 def handle_session_start(store: ACPStore, payload: dict[str, Any]) -> dict[str, Any]:
+    from core.acp_store import normalize_workspace_key
     cid = payload.get("conversationId") or ""
     ws_paths = payload.get("workspacePaths") or []
     cwd = payload.get("cwd")
@@ -201,6 +203,12 @@ def handle_session_start(store: ACPStore, payload: dict[str, Any]) -> dict[str, 
         )
     recent_lessons = guard.list_auto_lessons(workspace_key=ws_key, limit=3) if settings.get("auto_lessons", True) else []
     if recent_lessons:
+        from core.continuity import setting
+        muted = setting(store, "continuity.muted."+ws_key, [])
+        recent_lessons = [l for l in recent_lessons if ws_key and l["workspace_key"] == ws_key
+                          and l["lesson_id"] not in muted and l["updated_at"][:10] >=
+                          time.strftime("%Y-%m-%d", time.gmtime(time.time()-180*86400))]
+    if recent_lessons:
         lsn_txt = "; ".join(f"{l['symptom'][:60]} -> {l['fix_hint'][:60]}" for l in recent_lessons)
         lines.append(f"Auto-Lessons (recent fixes): {lsn_txt}")
     lines.append("</acp-session>")
@@ -263,6 +271,7 @@ def _compute_adaptive_cli_max_bytes(store: ACPStore, cid: str, settings: dict[st
 
 
 def handle_pre_tool_use(store: ACPStore, payload: dict[str, Any]) -> dict[str, Any]:
+    from core.acp_store import normalize_workspace_key
     cid = payload.get("conversationId") or ""
     tc = payload.get("toolCall") or {}
     tname = str(tc.get("name") or "")
@@ -302,6 +311,7 @@ def handle_pre_tool_use(store: ACPStore, payload: dict[str, Any]) -> dict[str, A
         settings = guard.get_settings()
         cmd_line = str(targs.get("CommandLine") or "")
         is_daemon = bool(targs.get("IsDaemon", False))
+        from core.guard_engine import is_safe_filterable_command
         if settings.get("cli_noise_filter", True) and not is_daemon and is_safe_filterable_command(cmd_line):
             filter_script = PLUGIN_ROOT / "scripts" / "cli_filter.py"
             if filter_script.exists():
@@ -318,6 +328,7 @@ def handle_pre_tool_use(store: ACPStore, payload: dict[str, Any]) -> dict[str, A
 
 
 def handle_post_tool_use(store: ACPStore, payload: dict[str, Any]) -> dict[str, Any]:
+    from core.acp_store import normalize_workspace_key, estimate_tokens
     cid = payload.get("conversationId") or ""
     if not cid:
         return {}
@@ -421,6 +432,12 @@ def handle_post_tool_use(store: ACPStore, payload: dict[str, Any]) -> dict[str, 
         )
         if steps:
             approx = max(approx, estimate_tokens(json.dumps(steps[0], ensure_ascii=False)))
+    try:
+        from core.continuity import log_tool
+        log_tool(store, cid, tool_name, args_json, err_str, approx, test_status, mod_file)
+    except Exception as exc:
+        from core.error_journal import record_silent_error
+        record_silent_error("continuity.events", exc, data_dir=store.data_dir)
     if approx >= 180:
         store.record_tool_telemetry(
             conversation_id=cid,
@@ -433,6 +450,7 @@ def handle_post_tool_use(store: ACPStore, payload: dict[str, Any]) -> dict[str, 
 
 
 def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str, Any]:
+    from core.acp_store import normalize_workspace_key
     cid = payload.get("conversationId") or ""
     if not cid:
         return {}
@@ -563,7 +581,7 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
         and (raw_user_in == "/compact" or raw_user_in.startswith("/compact "))
     )
     if is_manual_compact:
-        guard.ctx_purge(scope="session", conversation_id=cid)
+        guard.ctx_purge(scope="transient", conversation_id=cid)
     status = store.get_status(conversation_id=cid, detail="compact")
     tel = status.get("telemetry", {})
     lsm = status.get("lsm_memory", {})
@@ -579,6 +597,15 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
 
     injected: list[dict[str, Any]] = []
 
+    try:
+        from core.continuity import hints
+        tips = hints(store, cid, normalize_workspace_key(ws_paths, cwd), raw_user_in if has_new_user_input else "")
+        if tips:
+            injected.append(_make_system_step("\n".join(tips)))
+    except Exception as exc:
+        from core.error_journal import record_silent_error
+        record_silent_error("continuity.hints", exc, data_dir=store.data_dir)
+
     # Bulletproof Post-Compaction Lossless LSM Memory & Pins Rehydration:
     # Triggers on `/compact`, ANY uncommitted `CHECKPOINT` in transcript.jsonl (survives API EOF retries
     # and works at <60K in 100K small-window mode!), or >=35% physical drop.
@@ -589,7 +616,7 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
         stats=stats,
     )
     if rehydration_xml:
-        guard.ctx_purge(scope="session", conversation_id=cid)
+        guard.ctx_purge(scope="transient", conversation_id=cid)
         injected.append(_make_system_step(rehydration_xml))
         if inv_num == 0 and settings.get("zero_prefix_alerts", True):
             st_after = store.get_status(conversation_id=cid, detail="compact")
@@ -1030,7 +1057,13 @@ def main() -> None:
             sys.stdout.buffer.flush()
             return
         out = process_hook(payload)
-    except Exception:
+    except Exception as exc:
+        try:
+            from core.error_journal import record_silent_error
+            from core.acp_store import default_data_dir
+            record_silent_error("hook.main", type(exc).__name__, data_dir=default_data_dir())
+        except Exception:
+            pass
         # Strict 0-byte stderr & Fail-Open invariant
         event = ""
         try:

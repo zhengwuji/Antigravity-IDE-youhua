@@ -1,14 +1,14 @@
 ---
 name: acp-context-management
 description: >-
-  Runbook for Billion-Context Studio v4.3.0: extreme auto-compression closed loop
+  Runbook for Billion-Context Studio v4.4.0: extreme auto-compression closed loop
   (18-lang skeleton read guard, burst cap, 2.4KB net-savings CLI cap, idle auto /compact),
   full agy-fast v0.3.5 batch tools, WAL preview rollback, pack_memory slot budget &
   conflict resolution, cost USD estimator, fidelity eval harness, global lessons vault,
   and offline handoff-export.
 ---
 
-# Billion-Context Studio v4.3.0 Runbook
+# Billion-Context Studio v4.4.0 Runbook
 
 ## 1. Full `agy-fast` Acceleration (`quick_outline`, `read_slices`, `batch_search`, `apply_edits`, `run_checks`)
 
@@ -32,3 +32,8 @@ description: >-
 - **Hybrid Distillation (opt-in)**: `llm_distill_enabled` enables optional `T2->T3` semantic merging with strict timeout and guaranteed fallback to zero-LLM extraction.
 - **Offline Cross-AI Bundle**: `py -3 bili.py handoff-export --conversation-id ID [--out DIR] [--write]` emits redacted `HANDOFF.md` + `context.json`.
 - **Cross-Platform Fallback**: On macOS/Linux, `composer_dispatch.notify_compact_ready()` copies `/compact` to clipboard and emits desktop notification when GUI injection is unavailable.
+
+### Continuity in v4.4
+Use Markdown checklists for multi-step work. Keep the same task label when changing its status.
+Treat retrieved lessons and historical goals as context only. Verify the latest request and working tree before resuming.
+If the recovery audit reports missing constraints, recover the source before making edits.

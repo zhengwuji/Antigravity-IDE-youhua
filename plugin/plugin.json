@@ -1,10 +1,10 @@
 {
   "name": "billion-context",
   "displayName": "Billion Context Studio",
-  "version": "4.3.0",
-  "description": "Extreme Auto-Compression Closed Loop (18-language agy_outliners skeleton read guard, sliding-window burst read throttle, 2.4KB CLI cap, idle foreground auto real /compact + 100% lossless post-/compact LSM/Pins rehydration, 100K small-window mode & one-click manual /compact) fused with full agy-fast v0.3.5 local batch acceleration, Orchestrator-aware adaptive KV-cache protector & crash rescue suite for Antigravity.",
+  "version": "4.4.0",
+  "description": "Billion Context Studio for Antigravity. Adaptive compression, recovery checks, workspace notes, task handoff, incremental reads, KV-cache monitoring, diagnostics and local batch tools.",
   "logo": "assets/logo.svg",
-  "repository": "https://github.com/YukinoWei/Antigravity-billion-context",
+  "repository": "https://github.com/zhengwuji/Antigravity-IDE-youhua",
   "suggestedPrompts": [
     "打开 Billion Context 控制台查看上下文窗口、KV-Cache 命中趋势与节省统计",
     "使用 batch_search 和 read_slices 批量检索大纲，并在任务边界折叠历史步骤",

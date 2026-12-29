@@ -4,7 +4,7 @@
 
 **面向 Google Antigravity 的全链路上下文工程、自适应缓存保活、高速本地批处理与崩溃抢救插件**
 
-![Version](https://img.shields.io/badge/version-v4.3.0-5e6ad2?style=flat-square)
+![Version](https://img.shields.io/badge/version-v4.4.0-5e6ad2?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.12%2B%20Stdlib-34c77b?style=flat-square)
 ![Dependencies](https://img.shields.io/badge/dependencies-zero-34c77b?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-56b6f6?style=flat-square)
@@ -20,7 +20,7 @@
 
 它直击长周期 AI 编程的 5 大痛点：
 
-| 常见痛点 | Billion Context Studio v4.3.0 解决方案 |
+| 常见痛点 | Billion Context Studio v4.4.0 解决方案 |
 | :--- | :--- |
 | 长对话越写越慢、上下文突然爆窗 | **极致自动压缩闭环（Auto + Manual）**：前端 18 语言骨架强控（`12KB` + 突发读流控 + `2.4KB` CLI 上限）+ 后台 `<20ms / 0 Token` 自动 `T1→T2→T3` LSM 折叠 + **空闲超阈值自动真 `/compact` 清窗** + 一键手动压缩自动生成续接点并发送 `/compact` |
 | 感觉和正常 `/compact` 没区别，压缩后丢架构与细节 | 抗 EOF 重试的 `CHECKPOINT` 精准检测 + 6,000 字符高保真 `<acp-memory-rehydration>` 自动无损回注（Pins + 真实决策 + 修改账本 + LSM 树 + FTS5 知识库）+ 随时 `decompress` 还原原文 |
@@ -29,6 +29,17 @@
 | 多文件重构、批量检索、大文件探索来回回合过多 | **100% 完整移植 `INK-Q/agy-fast v0.3.5`**：`quick_outline`（18+ 语言 + `skeleton`）、7 模 `batch_search`（含 `symbol`/`related`/`enclosing`/16 只读 git）、`read_slices`（`symbols` 符号体 + `lineRanges` + PageRank `repo_map`）、50 文件原子/`bestEffort` WAL `apply_edits`、12 路 `failFast` `run_checks` 与 `--cli` 模式 |
 
 ---
+
+## v4.4.0 任务与记忆
+
+在控制台顶部展开 **任务与记忆**。新版本不需要额外的模型密钥。已有显式设置优先于默认值。
+
+- **续接任务**　使用 `- [ ]`、`- [~]`、`- [x]` 标注待办、进行中和已完成。面板跟踪最近 16 项，同名任务按最新状态更新。点击“生成换会话包”，再在同一项目的新会话输入“继续上次任务”。最近一份本地交接包有效期为 24 小时，也可检查后手动复制。Git 对比仅检查已跟踪文件的状态，不比较文件内容。
+- **压缩检查**　检查最终文本中的最新指令和关键规则。预算不足会精简重试，仍不完整时阻止插件发送压缩指令。IDE 自身发起的压缩不受此限制。面板同时显示各类信息的完整保留数量。
+- **七种策略**　自动、编程、调试、研究、规划、省钱、保真按会话保存。自动模式依据最新指令选择优先顺序。当前压缩周期至少有 3 次正增长后，用最近最多 8 个轮次差值的正值中位数预测余量，触发阈值最多提前 10 个百分点。
+- **减少重复**　小文件的完整差异不超过 140 行、6000 字节且小于文件的 65% 时优先展示差异，重复请求可强制整读。重复命令、报错和交替操作仅提示。排行根据最近 200 次工具事件估算，重复参数可能包含合理重试，金额按配置费率估算。
+- **项目记忆**　笔记来自工作区 Pin，可单独停用。经验按工作区检索，180 天前的经验不自动推荐。可停用或恢复单条推荐。转向指令会标记旧目标，原文仍保留。
+- **维护**　面板可比较最近 50 个检查点，并检查数据库、近期异常和编辑后的测试记录。每日巡检清理 7 天前的读取与命令缓存，分批压缩超过 30 天的事件与检查点元数据。保留原始归档和用户文件。查看诊断时，旧版检查点缺失的字段显示为缺少快照。
 
 ## 核心特性
 
@@ -56,7 +67,7 @@
 ### 5. 全链路源头控膨护栏
 - **18+ 语言骨架 & 4 档读限额**：盲读超大文件首读返回 `agy_outliners` 18+ 语言签名骨架与行号区间（二连读自动放行）；支持 `>150k` 高水位读图非阻塞 UI 提醒，以及从「本轮膨胀 Top 5」一键加入固定骨架规则。
 - **命令语义级 CLI 降噪（`≤ 8.8 KB`）**：针对 `git diff / status`、`pytest / unittest / vitest / cargo / go test` 及常见 Linter 输出做结构化压缩，折叠刷屏日志、**0% 丢弃报错堆栈**，全量日志归档至本地 FTS5 知识库。
-- **会话级 SHA-256 去重与安全脱敏**：同会话重复命令输出自动压缩为 ~15 Token `§ref` 引用；支持未改文件重复读去重与可选 `diff_read` 增量差异守卫；拦截 `.env` / 私钥直读并对日志密钥自动脱敏。
+- **会话级 SHA-256 去重与安全脱敏**：同会话重复命令输出自动压缩为 ~15 Token `§ref` 引用；支持未改文件重复读去重与默认开启的 `diff_read` 增量差异守卫；拦截 `.env` / 私钥直读并对日志密钥自动脱敏。
 - **自动经验沉淀 & WAL 可视化回退**：命令“先报错 → 修复 → `exit 0`”自动提炼 1 行经验卡写入 FTS5；控制台内置「最近批量编辑 (WAL 一键回退)」。
 
 ### 6. Watchdog 看门狗、双客户端挂件与一键崩溃抢救

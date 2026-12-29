@@ -42,7 +42,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "read_preset": "extreme-12k",       # host-45k | fast-32k | balanced-16k | extreme-12k | strict-8k | off
     "cli_noise_filter": True,           # Trim noisy test/git/build/script outputs to <=2.4KB (extreme) / <=6KB & archive full log
     "dedup_reads": True,                # Warn/dedup repeated full or ranged reads of unchanged files
-    "diff_read": False,                 # Return unified diff vs saved snapshot when a read file changes (off by default)
+    "diff_read": True,                  # Small complete diffs only. Retry to force a full read.
     "protect_secrets": True,            # Block .env/private keys & redact API tokens
     "zero_prefix_alerts": True,         # Emit UI-only PreInvocation alerts (systemMessage="") to protect KV-cache
     "model_compress_nudge": True,       # Nudge model on RECOMMEND/URGENT unfolded ACP ranges
@@ -1168,6 +1168,10 @@ class GuardEngine:
         with self.store._connect() as conn:
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS continuity_state (
+                    key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS plugin_settings (
                     key TEXT PRIMARY KEY,
                     value_json TEXT NOT NULL,
@@ -1880,7 +1884,7 @@ class GuardEngine:
                     ),
                 }
             elif (
-                cfg.get("diff_read", False)
+                cfg.get("diff_read", True)
                 and not has_range
                 and size_b <= 131072
                 and (not _is_unchanged_row(prev))
@@ -1904,9 +1908,9 @@ class GuardEngine:
                                 n=2,
                             )
                         )
-                        if diff_lines:
-                            diff_body = "\n".join(diff_lines[:140])
-                            if len(diff_body.encode("utf-8")) < int(size_b * 0.65):
+                        if 0 < len(diff_lines) <= 140:
+                            diff_body = "\n".join(diff_lines)
+                            if len(diff_body.encode("utf-8")) < min(6001, int(size_b * 0.65)):
                                 # Update baseline & mark strike_count=1 so an immediate 2nd read passes full file
                                 conn.execute(
                                     """
@@ -2694,7 +2698,8 @@ class GuardEngine:
 
             # 2) Threshold-based silent pre-compact LSM & handoff checkpoint sealing (10-min anti-loop cooldown)
             # When mid-turn KV-cache collapse or error-retry storm strikes, shrink early (>=55%) to cut uncached re-bill loss!
-            eff_thresh_pct = float(thresh_pct)
+            from core.continuity import forecast
+            eff_thresh_pct = forecast(interactive_steps_map[cid], phys_tokens, eff_cap, thresh_pct)["threshold"]
             min_seal_tokens = 16000
             if cfg.get("collapse_auto_shrink", True):
                 try:
@@ -2783,6 +2788,8 @@ class GuardEngine:
                             cp_res = self.store.create_checkpoint(cid, reason="auto_compact_dispatch", write_artifact=True)
                             if isinstance(cp_res, dict):
                                 sealed_cp_id = str(cp_res.get("checkpoint_id") or cp_res.get("id") or "")
+                    if not self.store.preview_compact(cid).get("audit", {}).get("safe"):
+                        continue
                     if callable(dispatch_fn):
                         dres = dispatch_fn("/compact")
                     else:
@@ -3230,6 +3237,10 @@ class GuardEngine:
         cfg_budget = int(cfg.get("target_context_budget") or 0)
         eff_cap = min(phys_win, cfg_budget) if cfg_budget >= 32000 else phys_win
         occ_pct = (phys_tokens / max(1, eff_cap)) * 100.0
+        from core.continuity import forecast
+        session = self.store.resolve_session(conversation_id) or {}
+        steps = self.store.read_transcript_steps(session.get("transcript_path"), prefer_full=False)
+        thresh_pct = forecast(steps, phys_tokens, eff_cap, thresh_pct)["threshold"]
         eff_idle = min(cfg_idle_sec, 8) if occ_pct >= 88.0 else cfg_idle_sec
         if phys_tokens < 16000 or occ_pct < float(thresh_pct):
             return {"enabled": True, "threshold_pct": thresh_pct, "idle_sec": eff_idle, "occ_pct": round(occ_pct, 1), "remaining_sec": None, "state": "below_threshold"}
@@ -3312,6 +3323,12 @@ class GuardEngine:
                 "stalled": 0,
             }
         try:
+            try:
+                from core.continuity import optimize
+                optimize(self.store)
+            except Exception as exc:
+                from core.error_journal import record_silent_error
+                record_silent_error("continuity.optimize", exc, data_dir=self.store.data_dir)
             ka_res = self.tick_auto_keepalive()
             ac_res = self.tick_auto_compact()
             sessions = self.list_watchdog_sessions()
@@ -5108,6 +5125,10 @@ class GuardEngine:
                 conn.execute("DELETE FROM file_reads")
                 conn.execute("DELETE FROM file_snapshots")
                 conn.execute("DELETE FROM cli_dedup_cache")
+            elif scope == "transient" and conversation_id:
+                c1 = 0
+                for table in ("file_reads", "file_snapshots", "cli_dedup_cache"):
+                    c1 += conn.execute(f"DELETE FROM {table} WHERE conversation_id=?", (conversation_id,)).rowcount
             elif scope == "session" and conversation_id:
                 sids = [
                     r["source_id"]

@@ -2152,7 +2152,7 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         self.assertEqual(defaults["read_preset"], "extreme-12k")
         self.assertEqual(defaults["keepalive_mode"], "auto")
         self.assertEqual(defaults["target_context_budget"], 0)
-        self.assertFalse(defaults["diff_read"])
+        self.assertTrue(defaults["diff_read"])
 
         sr = guard.batch_search(
             queries=[

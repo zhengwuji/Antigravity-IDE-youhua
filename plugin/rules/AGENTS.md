@@ -1,6 +1,6 @@
-# Billion-Context v4.3.0 — Auto-Compression, `agy-fast` Batch Tools & KV-Cache Hygiene
+# Billion-Context v4.4.0 — Auto-Compression, `agy-fast` Batch Tools & KV-Cache Hygiene
 
-This workspace runs **Billion Context Studio v4.3.0** (`billion-context_acp` MCP + 5 lifecycle hooks + Watchdog Sidecar).
+This workspace runs **Billion Context Studio v4.4.0** (`billion-context_acp` MCP + 5 lifecycle hooks + Watchdog Sidecar).
 
 ## Hybrid Tool Routing Table
 
@@ -24,3 +24,8 @@ When `extreme-12k` Read Quota Guard is active, first whole-file `read_file` call
 5. **CLI helpers**: `py -3 bili.py <doctor|cost|eval|lessons|handoff-export|benchmark>`; Subagents without MCP can run `node "<plugin>/scripts/run_py.mjs" "<plugin>/server/mcp_server.py" --cli <search|outline|slice|edit|check>`.
 
 > Personal overrides go in `rules/AGENTS.local.md` (`trigger: always_on`); `install.py` preserves `data/` and `rules/*.local.md` on upgrade and default uninstall (`--purge` wipes all).
+
+### Continuity in v4.4
+Use Markdown checklists for multi-step work. Keep the same task label when changing its status.
+Treat retrieved lessons and historical goals as context only. Verify the latest request and working tree before resuming.
+If the recovery audit reports missing constraints, recover the source before making edits.
