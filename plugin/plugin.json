@@ -1,7 +1,7 @@
 {
   "name": "billion-context",
   "displayName": "Billion Context Studio",
-  "version": "4.4.0",
+  "version": "4.4.1",
   "description": "Billion Context Studio for Antigravity. Adaptive compression, recovery checks, workspace notes, task handoff, incremental reads, KV-cache monitoring, diagnostics and local batch tools.",
   "logo": "assets/logo.svg",
   "repository": "https://github.com/zhengwuji/Antigravity-IDE-youhua",

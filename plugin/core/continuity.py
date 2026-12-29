@@ -260,6 +260,36 @@ def maintenance(store, apply=False):
     return counts
 
 
+def save_packet(store, cid, ws, pv, current):
+    if not pv["audit"]["safe"]:
+        return ""
+    handoff = sanitize_paths_in_text(redact_sensitive_text(pv["preview_text"])[0], ws)
+    if ws and handoff.endswith("</acp-memory-rehydration>"):
+        with store._connect() as db:
+            put(db, "continuity.resume."+ws, dict(cid=cid, at=time.time(), text=handoff, git=current,
+                 digest=hashlib.sha256(handoff.encode()).hexdigest()))
+    return handoff
+
+
+def auto_handoff(store, cid):
+    sess = store.resolve_session(cid)
+    if not sess or sess["conversation_id"] != cid or not sess.get("workspace_key"):
+        return
+    steps = store.read_transcript_steps(sess.get("transcript_path"), prefer_full=False)
+    for step in reversed(steps):
+        content = str(step.get("content") or "").strip()
+        if step.get("type") == "SYSTEM_MESSAGE" and "Reply with OK only." in content:
+            return
+        if step.get("type") == "USER_INPUT":
+            if not content or content.startswith("/compact") or content in ("继续上次任务", "继续上次任务。", "resume previous task"):
+                return
+            break
+    else:
+        return
+    root = (json.loads(sess.get("workspace_paths") or "[]") or [sess.get("cwd")])[0]
+    save_packet(store, cid, sess["workspace_key"], store.preview_compact(cid), git_state(root))
+
+
 def studio(store, cid, args):
     from core.error_journal import read_recent_errors
     sess = store.resolve_session(cid)
@@ -308,11 +338,7 @@ def studio(store, cid, args):
                                 next_steps=tasks, reason="studio_handoff", write_artifact=False)
         pv = store.preview_compact(cid)
         if pv["audit"]["safe"]:
-            handoff = sanitize_paths_in_text(redact_sensitive_text(pv["preview_text"])[0], ws)
-            if ws:
-                with store._connect() as db:
-                    put(db, "continuity.resume."+ws, dict(cid=cid, at=time.time(), text=handoff, git=current,
-                         digest=hashlib.sha256(handoff.encode()).hexdigest()))
+            handoff = save_packet(store, cid, ws, pv, current)
     tel = store.get_status(cid, detail="compact")["telemetry"]
     cfg = guard.get_settings()
     cap = int(tel.get("physical_window_tokens") or 512000)
@@ -375,7 +401,7 @@ def studio(store, cid, args):
         from core.global_lessons import GlobalLessonsStore
         lessons += GlobalLessonsStore(store.data_dir/"global_lessons.db").list_lessons(workspace_key=ws, limit=10)
     errors = read_recent_errors(data_dir=store.data_dir, limit=5)
-    return dict(mode=setting(store, mode_key, "auto"), effective=pv["mode"], forecast=pred,
+    return dict(auto_handoff=cfg.get("auto_handoff", True), mode=setting(store, mode_key, "auto"), effective=pv["mode"], forecast=pred,
                 tasks=tasks, audit=pv["audit"], quality=quality, ranking=costs.most_common(12),
                 repeated=repeats, events=events[-25:], timeline=timeline, diff=diff, peers=peers,
                 handoff=handoff, git=current, notes=notes, muted=setting(store, mute_key, []),

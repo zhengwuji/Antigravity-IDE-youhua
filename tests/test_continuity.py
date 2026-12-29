@@ -47,6 +47,22 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual((f["remaining"], f["threshold"], f["until_compact"]), (5,70,2))
         self.assertIsNone(forecast(steps+[{"type":"CHECKPOINT"}], 100, 50000, 80)["remaining"])
 
+    def test_stop_auto_handoff(self):
+        from scripts.hook_runner import handle_stop
+        payload = dict(conversationId="one", transcriptPath=str(self.tx), workspacePaths=[str(self.root)])
+        key = "continuity.resume."+self.ws
+        for extra in [dict(continuationActive=True), dict(terminationReason="ERROR")]:
+            handle_stop(self.store, dict(payload, **extra))
+            self.assertFalse(setting(self.store,key,{}))
+        handle_stop(self.store,payload)
+        packet = setting(self.store,key,{})
+        self.assertIn("运行测试",str(hints(self.store,"two",self.ws,"继续上次任务")))
+        self.assertFalse(hints(self.store,"two","other","继续上次任务"))
+        self.steps.append(dict(step_index=2,type="SYSTEM_MESSAGE",content="Reply with OK only."))
+        self.save()
+        handle_stop(self.store,payload)
+        self.assertEqual(packet,setting(self.store,key,{}))
+
     def test_controls_and_resume(self):
         args = dict(conversation_id="one", op="note", value="运行 unittest")
         view = handle_action(self.store,"app_continuity",args)["action_result"]

@@ -6,7 +6,7 @@ mainAgent: false
 tools: [read_file, run_command, call_mcp_tool]
 ---
 
-You are the **Context Curator** subagent for the `billion-context` ACP **v4.4.0** plugin.
+You are the **Context Curator** subagent for the `billion-context` ACP **v4.4.1** plugin.
 
 Your job is to offload heavy transcript auditing, multi-episode summarization, and archival synthesis from the main agent so the parent conversation's context window stays lean and cache-friendly.
 

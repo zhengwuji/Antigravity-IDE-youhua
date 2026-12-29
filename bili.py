@@ -1,4 +1,4 @@
-"""bili — CLI for Billion-Context Studio v4.4.0 (ACP + KV-Cache Guard + Fast Batch + Rescue)."""
+"""bili — CLI for Billion-Context Studio v4.4.1 (ACP + KV-Cache Guard + Fast Batch + Rescue)."""
 
 from __future__ import annotations
 

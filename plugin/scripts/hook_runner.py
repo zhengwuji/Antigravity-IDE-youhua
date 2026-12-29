@@ -978,6 +978,13 @@ def handle_stop(store: ACPStore, payload: dict[str, Any]) -> dict[str, Any]:
             except Exception as exc:
                 from core.error_journal import record_silent_error
                 record_silent_error("hook_runner.stop_checkpoint", exc, data_dir=store.data_dir, context={"cid": str(cid)})
+        if settings.get("auto_handoff", True) and term_reason == "NO_TOOL_CALL":
+            try:
+                from core.continuity import auto_handoff
+                auto_handoff(store, cid)
+            except Exception as exc:
+                from core.error_journal import record_silent_error
+                record_silent_error("continuity.auto_handoff", exc, data_dir=store.data_dir)
     return {"decision": "allow"}
 
 

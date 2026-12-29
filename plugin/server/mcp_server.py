@@ -46,7 +46,7 @@ def _load_plugin_version() -> str:
             return v
     except Exception:
         pass
-    return "4.4.0"
+    return "4.4.1"
 
 
 PLUGIN_VERSION = _load_plugin_version()

@@ -1,6 +1,6 @@
-# Billion-Context v4.4.0 — Auto-Compression, `agy-fast` Batch Tools & KV-Cache Hygiene
+# Billion-Context v4.4.1 — Auto-Compression, `agy-fast` Batch Tools & KV-Cache Hygiene
 
-This workspace runs **Billion Context Studio v4.4.0** (`billion-context_acp` MCP + 5 lifecycle hooks + Watchdog Sidecar).
+This workspace runs **Billion Context Studio v4.4.1** (`billion-context_acp` MCP + 5 lifecycle hooks + Watchdog Sidecar).
 
 ## Hybrid Tool Routing Table
 

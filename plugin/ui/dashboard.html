@@ -1078,7 +1078,7 @@
           </svg>
         </div>
         <div style="min-width:0;">
-          <div class="brand-title">Billion Context <span class="brand-ver">v4.4.0</span></div>
+          <div class="brand-title">Billion Context <span class="brand-ver">v4.4.1</span></div>
           <div id="lblModelSub" class="brand-sub">采样模型加载中 · 动态窗口引擎</div>
         </div>
       </div>
@@ -1529,6 +1529,13 @@
             <span>命令先失败后修复通过时自动提炼 1 行经验卡入 FTS5</span>
           </div>
           <input id="swAutoLessons" class="switch" type="checkbox" checked />
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <strong>自动交接</strong>
+            <span>每轮正常结束后保存本地交接包，同项目 24 小时内可续接</span>
+          </div>
+          <input id="swAutoHandoff" class="switch" type="checkbox" checked />
         </div>
         <div class="setting-row">
           <div class="setting-info">
@@ -2313,6 +2320,7 @@
         document.getElementById("swZeroPrefix").checked = cfg.zero_prefix_alerts !== false;
         const swLs = document.getElementById("swAutoLessons");
         if (swLs) swLs.checked = cfg.auto_lessons !== false;
+        document.getElementById("swAutoHandoff").checked = cfg.auto_handoff !== false;
         const swImg = document.getElementById("swImageHighwaterWarn");
         if (swImg) swImg.checked = cfg.image_highwater_warn !== false;
 
@@ -2786,6 +2794,7 @@
           mode.onchange = () => loadStudio("mode",mode.value);
           button(box,"刷新",()=>loadStudio());
           button(box,"生成换会话包",()=>loadStudio("handoff"));
+          if (data.auto_handoff) add(box,"div","已开启自动交接 · 同项目新会话在 24 小时内输入「继续上次任务」");
           if (data.handoff) {
             add(box,"div","同项目新会话可在 24 小时内输入「继续上次任务」，也可复制下方内容。");
             const area = add(box,"textarea");
@@ -3092,6 +3101,7 @@
       document.getElementById("swSecrets").addEventListener("change", (e) => saveSettings({ protect_secrets: e.target.checked }));
       document.getElementById("swZeroPrefix").addEventListener("change", (e) => saveSettings({ zero_prefix_alerts: e.target.checked }));
       document.getElementById("swAutoLessons").addEventListener("change", (e) => saveSettings({ auto_lessons: e.target.checked }));
+      document.getElementById("swAutoHandoff").addEventListener("change", (e) => saveSettings({ auto_handoff: e.target.checked }));
       document.getElementById("swImageHighwaterWarn").addEventListener("change", (e) => saveSettings({ image_highwater_warn: e.target.checked }));
 
       document.getElementById("btnAuditPrefix").addEventListener("click", async () => {
@@ -3171,7 +3181,7 @@
         try {
           const res = await requestHost("ui/initialize", {
             protocolVersion: "2026-01-26",
-            appInfo: { name: "billion-context-studio", version: "4.4.0" },
+            appInfo: { name: "billion-context-studio", version: "4.4.1" },
             appCapabilities: { availableDisplayModes: ["inline"] }
           });
           if (res) {

@@ -55,6 +55,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "extreme_auto_compress": True,      # Extreme closed-loop mode: adaptive budget (or custom) + 18-lang skeleton guard (12KB + burst) + 2.4KB CLI cap + pre-compact seal + auto Pins
     "auto_compact_threshold_pct": 80,   # Trigger % for pre-compact seal & alert (75 | 80 | 82 | 88)
     "auto_compact_idle_sec": 10,        # Idle wait seconds before dispatching auto `/compact` (8..120; auto-tightens to 8s at >=88%)
+    "auto_handoff": True,
     "auto_extract_pins": True,          # Zero-LLM auto-extraction of explicit user constraints/invariants into persistent Pins
     "target_context_budget": 0,         # 0 = model physical window, or 100000 (100K small-window mode) / 200000 / 512000
     "collapse_auto_shrink": True,       # Auto-warn & early-seal LSM checkpoint when mid-turn KV collapse / error storm strikes
