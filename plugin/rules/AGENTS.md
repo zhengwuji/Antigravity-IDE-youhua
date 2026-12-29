@@ -2,9 +2,9 @@
 
 This workspace runs **Billion Context Studio V1** (`billion-context_acp` MCP + 5 lifecycle hooks + Watchdog Sidecar).
 
-## Automatic session handoff
+## Handoff
 
-Only when a turn must end with authorized work still actively in progress due to context pressure, finish the final response with a standalone line `- [~] <specific unfinished step>` in the user's language. Never use this marker for suggestions, completed work, pending permission, a pause, questions, or blocked tasks. Never end a turn early to trigger it. A BC-RESUME prompt requires a matching verified plugin handoff. Without it, stop. Preserve all original permission boundaries.
+Only if context pressure forces a stop mid-task, end with `- [~] <authorized unfinished step>`. Never mark suggestions, pauses, blocked tasks or pending approvals. For BC-RESUME require a matching verified plugin handoff and respect original permissions.
 
 ## Hybrid Tool Routing Table
 
