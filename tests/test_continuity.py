@@ -63,6 +63,64 @@ class ContinuityTests(unittest.TestCase):
         handle_stop(self.store,payload)
         self.assertEqual(packet,setting(self.store,key,{}))
 
+    def test_relay_hook(self):
+        from unittest.mock import patch
+        from scripts.hook_runner import handle_stop, handle_pre_invocation
+        from core.continuity import accept_relay
+        self.steps[1]["content"] = "- [~] 运行测试"
+        self.save()
+        args = dict(conversationId="one",transcriptPath=str(self.tx),workspacePaths=[str(self.root)])
+        status = self.store.get_status("one",detail="compact")
+        status["telemetry"].update(physical_prompt_tokens=85000, physical_window_tokens=100000)
+        with patch.dict("os.environ",ANTIGRAVITY_LS_ADDRESS="test"), \
+                patch.object(self.store,"get_status",return_value=status), \
+                patch.object(self.guard,"resolve_agentapi_executable",return_value=["agentapi"]), \
+                patch("core.continuity.git_state",return_value=[]), \
+                patch("core.continuity.subprocess.run") as run:
+            run.return_value.returncode = 0
+            handle_stop(self.store,args)
+            run.assert_called_once()
+            command = run.call_args.args[0]
+            self.assertEqual(command[1],"new-conversation")
+            prompt = command[-1]
+            self.assertNotIn("运行测试",prompt)
+            self.store.register_session("two",workspace_paths=[str(self.root)])
+            self.store.register_session("three",workspace_paths=[str(self.root)])
+            self.assertFalse(accept_relay(self.store,"two","other",prompt))
+            self.assertFalse(accept_relay(self.store,"two",self.ws,prompt+"x"))
+            self.assertFalse(accept_relay(self.store,"one",self.ws,prompt))
+            packet = setting(self.store,"continuity.resume."+self.ws,{})
+            from core.continuity import put
+            with self.store._connect() as db:
+                put(db,"continuity.resume."+self.ws,dict(packet,text="broken"))
+            self.assertFalse(accept_relay(self.store,"two",self.ws,prompt))
+            with self.store._connect() as db:
+                put(db,"continuity.resume."+self.ws,packet)
+            tx2 = self.root/"new.jsonl"
+            tx2.write_text(json.dumps(dict(type="USER_INPUT",step_index=0,content=prompt)),encoding="utf8")
+            res = handle_pre_invocation(self.store,dict(args,conversationId="two",lastUserInput=prompt,transcriptPath=str(tx2)))
+            self.assertIn("已验证同项目交接",str(res))
+            self.assertTrue(next(s["relayed"] for s in self.guard.list_watchdog_sessions() if s["conversation_id"]=="one"))
+            from core.continuity import auto_handoff
+            auto_handoff(self.store,"two")
+            self.assertEqual(packet,setting(self.store,"continuity.resume."+self.ws,{}))
+            self.assertIn("运行测试",str(res))
+            self.assertFalse(accept_relay(self.store,"three",self.ws,prompt))
+            handle_stop(self.store,args)
+            run.assert_called_once()
+
+    def test_relay_gates(self):
+        from core.continuity import start_relay
+        sess = self.store.resolve_session("one")
+        tel = dict(physical_prompt_tokens=85000, physical_window_tokens=100000)
+        for reply,used,on in [("- [ ] 建议",85000,True),("- [~] 测试",20000,True),
+                              ("请确认\n- [~] 测试",85000,True),("- [~] 测试",85000,False),
+                              ("已完成",85000,True)]:
+            self.steps[1]["content"] = reply
+            start_relay(self.store,sess,self.steps,dict(tel,physical_prompt_tokens=used),
+                        dict(auto_new_session=on),"[进行中] 测试")
+            self.assertFalse(setting(self.store,"continuity.relay."+self.ws,{}))
+
     def test_controls_and_resume(self):
         args = dict(conversation_id="one", op="note", value="运行 unittest")
         view = handle_action(self.store,"app_continuity",args)["action_result"]

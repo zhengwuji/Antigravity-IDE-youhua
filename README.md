@@ -4,7 +4,7 @@
 
 **面向 Google Antigravity 的全链路上下文工程、自适应缓存保活、高速本地批处理与崩溃抢救插件**
 
-![Version](https://img.shields.io/badge/version-v4.4.1-5e6ad2?style=flat-square)
+![Version](https://img.shields.io/badge/version-V1-5e6ad2?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.12%2B%20Stdlib-34c77b?style=flat-square)
 ![Dependencies](https://img.shields.io/badge/dependencies-zero-34c77b?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-56b6f6?style=flat-square)
@@ -20,7 +20,7 @@
 
 它直击长周期 AI 编程的 5 大痛点：
 
-| 常见痛点 | Billion Context Studio v4.4.1 解决方案 |
+| 常见痛点 | Billion Context Studio V1 解决方案 |
 | :--- | :--- |
 | 长对话越写越慢、上下文突然爆窗 | **极致自动压缩闭环（Auto + Manual）**：前端 18 语言骨架强控（`12KB` + 突发读流控 + `2.4KB` CLI 上限）+ 后台 `<20ms / 0 Token` 自动 `T1→T2→T3` LSM 折叠 + **空闲超阈值自动真 `/compact` 清窗** + 一键手动压缩自动生成续接点并发送 `/compact` |
 | 感觉和正常 `/compact` 没区别，压缩后丢架构与细节 | 抗 EOF 重试的 `CHECKPOINT` 精准检测 + 6,000 字符高保真 `<acp-memory-rehydration>` 自动无损回注（Pins + 真实决策 + 修改账本 + LSM 树 + FTS5 知识库）+ 随时 `decompress` 还原原文 |
@@ -30,7 +30,9 @@
 
 ---
 
-## v4.4.1 任务与记忆
+## V1 任务与记忆
+
+- **自动新建会话**　默认开启。正常结束一轮且达到动态压缩阈值时，若最新回复以独立的 `- [~] 任务` 行结束，插件通过宿主 agentapi 在当前项目请求新会话。只接力明确进行中的授权工作，待办建议、等待确认、报错或中止不触发。每次人工输入最多自动接力一次，同项目冷却 10 分钟。新会话须在 2 分钟内通过项目、来源和交接包校验。启动失败或宿主不支持时保留原会话和原有压缩机制。模型调用可能消耗额度。设置中可关闭“自动新建会话”。
 
 在控制台顶部展开 **任务与记忆**。新版本不需要额外的模型密钥。已有显式设置优先于默认值。
 

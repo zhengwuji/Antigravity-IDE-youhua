@@ -1,4 +1,4 @@
-"""Comprehensive isolated unit & integration tests for Billion Context Studio v4.4.1 (R1-R12)."""
+"""Comprehensive isolated unit & integration tests for Billion Context Studio V1 (R1-R12)."""
 
 from __future__ import annotations
 
@@ -64,11 +64,11 @@ class TestV43Suite(unittest.TestCase):
     def test_r2_version_and_docs_consistency(self) -> None:
         pj = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))
         pkg = json.loads((PLUGIN / "sidecars" / "watchdog" / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(pj["version"], "4.4.1")
-        self.assertEqual(pkg["version"], "4.4.1")
+        self.assertEqual(pj["version"], "1.0.0")
+        self.assertEqual(pkg["version"], "1.0.0")
         mcp_src = (PLUGIN / "server" / "mcp_server.py").read_text(encoding="utf-8")
         self.assertNotIn('"3.5.0"', mcp_src)
-        self.assertIn('"4.4.1"', mcp_src)
+        self.assertIn('"1.0.0"', mcp_src)
 
         from server import mcp_server  # noqa: E402
         public_tools = [t["name"] for t in mcp_server._RAW_TOOLS_SPEC if not t["name"].startswith("app_")]
@@ -133,7 +133,7 @@ class TestV43Suite(unittest.TestCase):
     def test_r5_infra_files_exist(self) -> None:
         pyp = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        self.assertIn('version = "4.4.1"', pyp)
+        self.assertIn('version = "1.0.0"', pyp)
         self.assertIn("unittest discover", ci)
         self.assertIn("bili.py eval", ci)
 
@@ -417,7 +417,7 @@ class TestV43Suite(unittest.TestCase):
             expected_cache_saved = round((500 * (1.25 - 0.3125)) / 1_000_000.0, 6)
             self.assertAlmostEqual(ce["actual_usd"], expected_usd, places=6)
             self.assertAlmostEqual(ce["cache_saved_usd"], expected_cache_saved, places=6)
-            md = format_benchmark_markdown(rep, "4.4.1")
+            md = format_benchmark_markdown(rep, "1.0.0")
             self.assertIn("1,000/500/200", md)
 
     def test_f4_token_calibration_wired_in_business_flow(self) -> None:
@@ -663,7 +663,7 @@ class TestV43Suite(unittest.TestCase):
             self.assertTrue(mig["ok"])
             self.assertTrue((old / "core" / "cost_model.py").exists())
             self.assertEqual((old / "user_notes.txt").read_text(encoding="utf-8"), "keep-me")
-            self.assertEqual(json.loads((old / "plugin.json").read_text(encoding="utf-8"))["version"], "4.4.1")
+            self.assertEqual(json.loads((old / "plugin.json").read_text(encoding="utf-8"))["version"], "1.0.0")
 
             # 3) Byte-identical pre-existing user README.md is NOT adopted and survives install+uninstall
             u = Path(td) / "identical_user"

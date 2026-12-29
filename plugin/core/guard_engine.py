@@ -56,6 +56,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_compact_threshold_pct": 80,   # Trigger % for pre-compact seal & alert (75 | 80 | 82 | 88)
     "auto_compact_idle_sec": 10,        # Idle wait seconds before dispatching auto `/compact` (8..120; auto-tightens to 8s at >=88%)
     "auto_handoff": True,
+    "auto_new_session": True,
     "auto_extract_pins": True,          # Zero-LLM auto-extraction of explicit user constraints/invariants into persistent Pins
     "target_context_budget": 0,         # 0 = model physical window, or 100000 (100K small-window mode) / 200000 / 512000
     "collapse_auto_shrink": True,       # Auto-warn & early-seal LSM checkpoint when mid-turn KV collapse / error storm strikes
@@ -2267,8 +2268,10 @@ class GuardEngine:
             rows = conn.execute(
                 """
                 SELECT w.*, s.model_name, s.last_input_tokens, s.last_cache_read_tokens,
-                       s.context_window, s.physical_window, s.parent_conversation_id
+                       s.context_window, s.physical_window, s.parent_conversation_id,
+                       relay.value_json AS relay_json
                 FROM watchdog_leases w
+                LEFT JOIN continuity_state relay ON relay.key = 'continuity.relay.' || w.workspace_key
                 LEFT JOIN sessions s ON w.conversation_id = s.conversation_id
                 ORDER BY w.updated_wall_ts DESC LIMIT 12
                 """
@@ -2277,6 +2280,13 @@ class GuardEngine:
         items: list[dict[str, Any]] = []
         for r in rows:
             age_s = max(0, int(now - float(r["updated_wall_ts"] or now)))
+            try:
+                relay = json.loads(r["relay_json"] or "{}")
+            except (TypeError, ValueError):
+                relay = {}
+            relayed = (relay.get("source") == r["conversation_id"]
+                       and relay.get("at", 0) >= float(r["updated_wall_ts"] or 0)
+                       and (bool(relay.get("target")) or ("status" not in relay and now-relay["at"] < 120)))
             phase = str(r["phase"] or "IDLE")
             # Stall detection: LLM_INFLIGHT > 180s or TOOL_RUNNING > 300s (and < 2h so laptop sleep isn't flagged)
             stalled = False
@@ -2297,6 +2307,7 @@ class GuardEngine:
                 {
                     "conversation_id": r["conversation_id"],
                     "workspace_key": r["workspace_key"],
+                    "relayed": relayed,
                     "phase": "STALLED" if stalled else phase,
                     "raw_phase": phase,
                     "stalled": stalled,
@@ -2339,7 +2350,7 @@ class GuardEngine:
             cid = ws_sess["conversation_id"]
             if conversation_id and cid != conversation_id:
                 continue
-            if ws_sess["raw_phase"] != "IDLE":
+            if ws_sess.get("relayed") or ws_sess["raw_phase"] != "IDLE":
                 continue
             eff_mode = ws_sess["keepalive_mode"] if ws_sess["keepalive_mode"] != "inherit" else global_mode
             if eff_mode == "off":
@@ -2667,7 +2678,7 @@ class GuardEngine:
             cid = ws_sess["conversation_id"]
             if cid not in interactive_cids:
                 continue
-            if ws_sess["phase"] != "IDLE" or ws_sess["age_sec"] < min(8, cfg_idle_sec):
+            if ws_sess.get("relayed") or ws_sess["phase"] != "IDLE" or ws_sess["age_sec"] < min(8, cfg_idle_sec):
                 continue
 
             status = self.store.get_status(cid, detail="compact")

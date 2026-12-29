@@ -1,14 +1,14 @@
 ---
 name: acp-context-management
 description: >-
-  Runbook for Billion-Context Studio v4.4.1: extreme auto-compression closed loop
+  Runbook for Billion-Context Studio V1: extreme auto-compression closed loop
   (18-lang skeleton read guard, burst cap, 2.4KB net-savings CLI cap, idle auto /compact),
   full agy-fast v0.3.5 batch tools, WAL preview rollback, pack_memory slot budget &
   conflict resolution, cost USD estimator, fidelity eval harness, global lessons vault,
   and offline handoff-export.
 ---
 
-# Billion-Context Studio v4.4.1 Runbook
+# Billion-Context Studio V1 Runbook
 
 ## 1. Full `agy-fast` Acceleration (`quick_outline`, `read_slices`, `batch_search`, `apply_edits`, `run_checks`)
 

@@ -130,6 +130,7 @@ def _write_manifest(dst_root: Path, managed_hashes: dict[Path, str | None]) -> N
         "schema": MANIFEST_SCHEMA,
         "name": "billion-context",
         "version": _read_source_version(),
+        "release_epoch": 1,
         "files": {
             p.as_posix(): ({"sha256": h} if h else {"sha256": None})
             for p, h in sorted(managed_hashes.items(), key=lambda kv: kv[0].as_posix())

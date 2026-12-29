@@ -162,7 +162,7 @@ def handle_session_start(store: ACPStore, payload: dict[str, Any]) -> dict[str, 
     settings = guard.get_settings()
     lines = [
         f"<acp-session conversation_id=\"{cid}\" parent=\"{sess.get('parent_conversation_id') or 'root'}\">",
-        f"Billion-Context v{PLUGIN_VERSION} active (Extreme Auto-Compression Closed Loop: 18-Lang Skeleton Read Guard + Burst Cap + Idle Foreground Auto-/compact + One-Click Manual Checkpoint & /compact + Full agy-fast v0.3.5 Acceleration + Zero-LLM LSM T1/T2/T3 + Orchestrator-Aware KV-Cache Guard + Atomic WAL apply_edits + Crash Rescue). "
+        f"Billion-Context V{PLUGIN_VERSION.split('.')[0]} active (Extreme Auto-Compression Closed Loop: 18-Lang Skeleton Read Guard + Burst Cap + Idle Foreground Auto-/compact + One-Click Manual Checkpoint & /compact + Full agy-fast v0.3.5 Acceleration + Zero-LLM LSM T1/T2/T3 + Orchestrator-Aware KV-Cache Guard + Atomic WAL apply_edits + Crash Rescue). "
         "Core tools: `acp_status`, `compress`, `decompress`, `search_context`, `batch_search`, `quick_outline`, `read_slices`, "
         "`apply_edits`, `run_checks`, `ctx_index`, `ctx_execute`, `ctx_rescue`, `context_estimator_ui`.",
     ]
@@ -599,7 +599,17 @@ def handle_pre_invocation(store: ACPStore, payload: dict[str, Any]) -> dict[str,
 
     try:
         from core.continuity import hints
-        tips = hints(store, cid, normalize_workspace_key(ws_paths, cwd), raw_user_in if has_new_user_input else "")
+        request = raw_user_in if has_new_user_input else ""
+        if inv_num == 0 and not raw_user_in and tx_path and prev_user_step is None:
+            # Some host builds expose the initial API prompt only in the transcript.
+            for step in store.read_transcript_steps(tx_path, prefer_full=False)[:8]:
+                content = str(step.get("content") or "").strip()
+                if step.get("type") in ("USER_INPUT", "SYSTEM_MESSAGE") and content.startswith("BC-RESUME-"):
+                    request = content
+                    break
+        tips = hints(store, cid, normalize_workspace_key(ws_paths, cwd), request)
+        if request.startswith("BC-RESUME-"):
+            return {"injectSteps": [_make_system_step(tips[0])]}
         if tips:
             injected.append(_make_system_step("\n".join(tips)))
     except Exception as exc:
@@ -932,7 +942,8 @@ def handle_stop(store: ACPStore, payload: dict[str, Any]) -> dict[str, Any]:
     if payload.get("continuationActive"):
         guard.update_lease(cid, phase="TOOL_RUNNING", detail=f"continuation_active:{term_reason}")
     else:
-        guard.update_lease(cid, phase="IDLE", detail=f"stopped:{term_reason}")
+        guard.update_lease(cid, phase="IDLE", detail=f"stopped:{term_reason}",
+                           workspace_key=(store.resolve_session(cid) or {}).get("workspace_key", ""))
 
     status = store.get_status(conversation_id=cid, detail="compact")
     tel = status.get("telemetry", {})
@@ -981,7 +992,7 @@ def handle_stop(store: ACPStore, payload: dict[str, Any]) -> dict[str, Any]:
         if settings.get("auto_handoff", True) and term_reason == "NO_TOOL_CALL":
             try:
                 from core.continuity import auto_handoff
-                auto_handoff(store, cid)
+                auto_handoff(store, cid, tel, settings)
             except Exception as exc:
                 from core.error_journal import record_silent_error
                 record_silent_error("continuity.auto_handoff", exc, data_dir=store.data_dir)

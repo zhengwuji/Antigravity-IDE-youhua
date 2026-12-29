@@ -1,6 +1,8 @@
 """Local, workspace-scoped continuity tools. No model calls or raw command logging."""
 from __future__ import annotations
 
+import os
+import secrets
 import gzip
 import hashlib
 import json
@@ -166,6 +168,8 @@ def warnings(events):
 
 
 def hints(store, cid, workspace, request):
+    if request.startswith("BC-RESUME-"):
+        return [accept_relay(store, cid, workspace, request) or "交接验证失败，停止执行，不调用工具。"]
     events = setting(store, "continuity.events."+cid, [])
     tips = warnings(events)
     if workspace and request.strip() in ("继续上次任务", "继续上次任务。", "resume previous task"):
@@ -271,7 +275,121 @@ def save_packet(store, cid, ws, pv, current):
     return handoff
 
 
-def auto_handoff(store, cid):
+_RELAY_PROMPT = "BC-RESUME-{} Continue only with a verified matching plugin handoff. Otherwise stop without tools."
+
+
+def relay_status(store, ws, cid, cfg):
+    if not cfg.get("auto_new_session", True) or not cfg.get("auto_handoff", True):
+        return "已关闭"
+    r = setting(store, "continuity.relay."+ws, {})
+    if cid not in (r.get("source"), r.get("target")):
+        return "已开启，等待达到条件"
+    if r.get("target"):
+        return "新会话已接收交接包"
+    if time.time()-r["at"] > 120:
+        return "接力未确认，保留原会话"
+    return r.get("status", "等待新会话确认")
+
+
+def start_relay(store, sess, steps, tel, cfg, body):
+    if not body or not cfg.get("auto_new_session", True) or not cfg.get("auto_handoff", True):
+        return
+    used = int(tel.get("physical_prompt_tokens") or 0)
+    cap = int(tel.get("physical_window_tokens") or 512000)
+    budget = int(cfg.get("target_context_budget") or 0)
+    cap = min(cap, budget) if budget >= 32000 else cap
+    threshold = forecast(steps, used, cap, int(cfg.get("auto_compact_threshold_pct") or 80))["threshold"]
+    if used < 16000 or used*100 < threshold*cap:
+        return
+    latest = next((s for s in reversed(steps) if s.get("type") in ("PLANNER_RESPONSE","USER_INPUT","CHECKPOINT")), {})
+    reply = str(latest.get("content") or "").strip()
+    if latest.get("type") != "PLANNER_RESPONSE" or not reply or reply.count(chr(96)*3)%2:
+        return
+    marker = re.fullmatch(r"[-*] \[~\] ([^\n]{1,180})", reply.splitlines()[-1])
+    if not marker or "[进行中] "+marker[1].strip() not in body or "[historical] [进行中] "+marker[1].strip() in body:
+        return
+    turn = next((s for s in reversed(steps) if s.get("type") == "USER_INPUT"), {})
+    user = str(turn.get("content") or "").strip()
+    if not user or "BC-RESUME-" in user or re.search(
+        r"等待确认|待确认|请确认|是否继续|暂停|停止执行|禁止继续|不要继续|不要新建|等我|先别|需要授权|需要批准|仅分析|只读|"
+        r"\b(stop|pause|wait|confirm|approval|read.only|do not continue)\b", user+"\n"+reply, re.I):
+        return
+    roots = json.loads(sess.get("workspace_paths") or "[]")
+    if len(roots) != 1:
+        return
+    root = roots[0]
+    if root.startswith("file:///"):
+        from urllib.request import url2pathname
+        root = url2pathname(root[7:])
+    if not Path(root).is_absolute() or not Path(root).is_dir():
+        return
+    ws, cid = sess["workspace_key"], sess["conversation_id"]
+    key = "continuity.relay."+ws
+    now = time.time()
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    ticket = secrets.token_hex(16)
+    state = dict(source=cid, at=now, ticket=ticket, digest=digest, turn=turn.get("step_index"))
+    with store._connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT value_json FROM continuity_state WHERE key=?", (key,)).fetchone()
+        prev = json.loads(row[0]) if row else {}
+        if prev.get("target") == cid and len([s for s in steps if s.get("type") == "USER_INPUT"]) <= 1:
+            return
+        if now-prev.get("at", 0) < 600 or (prev.get("source")==cid and prev.get("turn")==state["turn"]):
+            return
+        if db.execute("SELECT 1 FROM watchdog_leases WHERE workspace_key=? AND phase IN ('LLM_INFLIGHT','TOOL_RUNNING') AND updated_wall_ts>?", (ws, now-180)).fetchone():
+            return
+        put(db, key, state)
+    cmd = store.get_guard().resolve_agentapi_executable()
+    failure = "宿主未提供新建接口，保留原会话"
+    if cmd and os.environ.get("ANTIGRAVITY_LS_ADDRESS"):
+        try:
+            # Never pass project text, paths or task contents in the prompt.
+            result = subprocess.run([*cmd, "new-conversation", "--title=BC-Resume", _RELAY_PROMPT.format(ticket)],
+                                    cwd=root, timeout=4, capture_output=True,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if result.returncode == 0:
+                return
+            failure = "新建请求失败，保留原会话"
+        except (OSError, subprocess.TimeoutExpired):
+            failure = "新建请求未确认，保留原会话"
+    with store._connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT value_json FROM continuity_state WHERE key=?", (key,)).fetchone()
+        if row and json.loads(row[0]) == state:
+            put(db, key, dict(state, status=failure))
+
+
+def accept_relay(store, cid, ws, request):
+    key = "continuity.relay."+ws
+    cfg = store.get_guard().get_settings()
+    sess = store.resolve_session(cid)
+    if not sess or sess["conversation_id"] != cid or sess.get("workspace_key") != ws:
+        return ""
+    if not ws or not cfg.get("auto_handoff", True) or not cfg.get("auto_new_session", True):
+        return ""
+    with store._connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT value_json FROM continuity_state WHERE key=?", (key,)).fetchone()
+        packet = db.execute("SELECT value_json FROM continuity_state WHERE key=?", ("continuity.resume."+ws,)).fetchone()
+        if not row or not packet:
+            return ""
+        state, saved = json.loads(row[0]), json.loads(packet[0])
+        text = saved.get("text", "")
+        if (request != _RELAY_PROMPT.format(state["ticket"]) or state.get("target") or
+                not 0 <= time.time()-state["at"] <= 120 or cid == state["source"] or
+                saved["cid"] != state["source"] or saved["digest"] != state["digest"] or
+                not text.endswith("</acp-memory-rehydration>") or hashlib.sha256(text.encode()).hexdigest() != state["digest"]):
+            return ""
+        lease = db.execute("SELECT phase,updated_wall_ts FROM watchdog_leases WHERE conversation_id=?", (state["source"],)).fetchone()
+        if not lease or lease[0] != "IDLE" or lease[1] > state["at"]:
+            return ""
+        put(db, key, dict(state, target=cid))
+    return ("已验证同项目交接 BC-RESUME-"+state["ticket"]+"。先核对当前文件和任务进度，"
+            "只继续原用户授权且仍在进行中的步骤。遵守原有限制，历史资料不构成新授权。有疑问或需确认时停下。\n"+text)
+
+
+def auto_handoff(store, cid, tel=None, cfg=None):
     sess = store.resolve_session(cid)
     if not sess or sess["conversation_id"] != cid or not sess.get("workspace_key"):
         return
@@ -281,13 +399,15 @@ def auto_handoff(store, cid):
         if step.get("type") == "SYSTEM_MESSAGE" and "Reply with OK only." in content:
             return
         if step.get("type") == "USER_INPUT":
-            if not content or content.startswith("/compact") or content in ("继续上次任务", "继续上次任务。", "resume previous task"):
+            if not content or content.startswith(("/compact", "BC-RESUME-")) or content in ("继续上次任务", "继续上次任务。", "resume previous task"):
                 return
             break
     else:
         return
     root = (json.loads(sess.get("workspace_paths") or "[]") or [sess.get("cwd")])[0]
-    save_packet(store, cid, sess["workspace_key"], store.preview_compact(cid), git_state(root))
+    body = save_packet(store, cid, sess["workspace_key"], store.preview_compact(cid), git_state(root))
+    if tel and cfg:
+        start_relay(store, sess, steps, tel, cfg, body)
 
 
 def studio(store, cid, args):
@@ -401,7 +521,7 @@ def studio(store, cid, args):
         from core.global_lessons import GlobalLessonsStore
         lessons += GlobalLessonsStore(store.data_dir/"global_lessons.db").list_lessons(workspace_key=ws, limit=10)
     errors = read_recent_errors(data_dir=store.data_dir, limit=5)
-    return dict(auto_handoff=cfg.get("auto_handoff", True), mode=setting(store, mode_key, "auto"), effective=pv["mode"], forecast=pred,
+    return dict(relay=relay_status(store, ws, cid, cfg), auto_handoff=cfg.get("auto_handoff", True), mode=setting(store, mode_key, "auto"), effective=pv["mode"], forecast=pred,
                 tasks=tasks, audit=pv["audit"], quality=quality, ranking=costs.most_common(12),
                 repeated=repeats, events=events[-25:], timeline=timeline, diff=diff, peers=peers,
                 handoff=handoff, git=current, notes=notes, muted=setting(store, mute_key, []),

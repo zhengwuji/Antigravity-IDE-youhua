@@ -46,7 +46,7 @@ def _load_plugin_version() -> str:
             return v
     except Exception:
         pass
-    return "4.4.1"
+    return "1.0.0"
 
 
 PLUGIN_VERSION = _load_plugin_version()
@@ -1380,7 +1380,7 @@ def dispatch_request(store: ACPStore, msg: dict[str, Any]) -> dict[str, Any] | N
                     {
                         "uri": APP_URI,
                         "name": "Billion Context Studio",
-                        "description": f"Billion Context Studio v{PLUGIN_VERSION} Plugin Dashboard (上下文窗口 · 缓存续温 · 崩溃抢救 · 记忆树 · 护栏配置).",
+                        "description": f"Billion Context Studio V{PLUGIN_VERSION.split('.')[0]} Plugin Dashboard (上下文窗口 · 缓存续温 · 崩溃抢救 · 记忆树 · 护栏配置).",
                         "mimeType": UI_MIME_TYPE,
                         "_meta": {"ui": {"prefersBorder": False}},
                     }
@@ -1553,7 +1553,7 @@ def main(argv: list[str] | None = None) -> None:
         rc = run_agy_fast_cli(raw_argv[idx + 1 :])
         raise SystemExit(rc)
 
-    parser = argparse.ArgumentParser(description=f"Billion-Context v{PLUGIN_VERSION} MCP Stdio Server")
+    parser = argparse.ArgumentParser(description=f"Billion-Context V{PLUGIN_VERSION.split('.')[0]} MCP Stdio Server")
     parser.add_argument("--data-dir", default=None, help="Persistent ACP data directory")
     parser.add_argument("--tools", default=None, help="Comma-separated subset of MCP tools to expose")
     parser.add_argument("--schema-compat", choices=["standard", "minimal"], default=None, help="JSON Schema compatibility profile")

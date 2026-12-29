@@ -357,7 +357,7 @@ def calibrate_token_ratio(
     }
 
 
-def format_cost_report_markdown(report: dict[str, Any], version: str = "4.4.1") -> str:
+def format_cost_report_markdown(report: dict[str, Any], version: str = "1.0.0") -> str:
     """Format a compact CLI/Markdown cost & savings report."""
     tok = report.get("tokens") or {}
     inp = int(tok.get("input") or 0)

@@ -1,10 +1,10 @@
-# Billion Context Studio (v4.4.1) for Google Antigravity
+# Billion Context Studio (V1) for Google Antigravity
 
 Native **Extreme Auto-Compression Closed Loop + Full `agy-fast v0.3.5` Local Batch Acceleration + Orchestrator-Aware Adaptive KV-Cache Protector + Watchdog Sidecar** plugin for Google Antigravity, fusing [`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context), [`INK-Q/agy-fast`](https://github.com/INK-Q/agy-fast), and [`zou172866/Antigravity-agy-dart`](https://github.com/zou172866/Antigravity-agy-dart) in pure Python 3.12 stdlib (zero external dependencies).
 
 ## Included Customizations
 
-- **Extreme Auto-Compression Closed Loop (`v4.4.1`)**:
+- **Extreme Auto-Compression Closed Loop (`V1`)**:
   - **Source-Side 18-Language Skeleton Read Guard (`extreme-12k`)**: Oversized unranged reads, oversized ranged slices, and sliding-window burst reads (`>=3` medium files / `>=32KB` in 120s) return signatures-only 18-language `agy_outliners` skeletons on 1st strike (cutting intake by 75–90%; 2nd strike passes through cleanly).
   - **2.4KB Adaptive CLI Cap**: Automatically tightens `cli_filter.py` inline output ceiling to `2.4 KB` in Extreme mode (`3.6 KB` under 100K/high-pressure, `6 KB` normal) while archiving full logs to FTS5 Vault.
   - **Idle Over-Threshold Auto Real `/compact`**: Watchdog Sidecar monitors interactive non-subagent tabs; when idle (`20s..900s`), zero active LLM/tool turns exist, occupancy breaches threshold (default `80%` of adaptive model window, or optional `100K/200K/512K`), and Antigravity is foreground, it seals LSM + `acp_handoff.md` and auto-dispatches real `/compact` (10-min anti-loop cooldown) followed by 100% lossless post-`/compact` rehydration.
@@ -16,7 +16,9 @@ Native **Extreme Auto-Compression Closed Loop + Full `agy-fast v0.3.5` Local Bat
 - **Lifecycle Hooks (`hooks.json`)**: `SessionStart` (fast `<50ms` `<=1.5KB` workspace snapshot + 24KB rule-cap check + host compat + continuity ledger), `PreToolUse` (18-language skeleton read quota & burst guard, diff-read guard, universal Base64 CLI filter, secret guard), `PostToolUse`, `PreInvocation` (zero-prefix-pollution UI alerts + bulletproof post-`/compact` lossless rehydration), and `Stop`.
 - **Always-On Rule, Skill & Subagent**: `rules/AGENTS.md` (with `rules/AGENTS.local.md` preservation), `skills/acp-context-management/SKILL.md`, and `agents/context-curator.md`.
 
-## v4.4.1 任务与记忆
+## V1 任务与记忆
+
+- **自动新建会话**　默认开启。正常结束一轮且达到动态压缩阈值时，若最新回复以独立的 `- [~] 任务` 行结束，插件通过宿主 agentapi 在当前项目请求新会话。只接力明确进行中的授权工作，待办建议、等待确认、报错或中止不触发。每次人工输入最多自动接力一次，同项目冷却 10 分钟。新会话须在 2 分钟内通过项目、来源和交接包校验。启动失败或宿主不支持时保留原会话和原有压缩机制。模型调用可能消耗额度。设置中可关闭“自动新建会话”。
 
 在控制台顶部展开 **任务与记忆**。新版本不需要额外的模型密钥。已有显式设置优先于默认值。
 

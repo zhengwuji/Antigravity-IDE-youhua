@@ -322,7 +322,7 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         }
         res_start = process_hook({**common, "hookEventName": "SessionStart"}, data_dir=self.data_dir)
         cur_ver = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))["version"]
-        self.assertIn(f"v{cur_ver} active", res_start["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertIn(f"V{cur_ver.split('.')[0]} active", res_start["injectSteps"][0]["systemMessage"]["systemMessage"])
 
         # 280000 + 9*3000 = 307000 / 512000 = 60.0% -> SOFT -> UI-only zero-prefix alert (systemMessage == "")!
         res_pre = process_hook({**common, "hookEventName": "PreInvocation", "invocationNum": 1}, data_dir=self.data_dir)
@@ -1429,7 +1429,7 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         # 4) Dashboard UI contract: uses backend `dispatch_compact: true`, never broken `sendMessage("/compact")`
         html_ui = (PLUGIN_DIR / "ui" / "dashboard.html").read_text(encoding="utf-8")
         cur_ver = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))["version"]
-        self.assertIn(f"v{cur_ver}", html_ui)
+        self.assertIn(f"V{cur_ver.split('.')[0]}", html_ui)
         self.assertIn("dispatch_compact: true", html_ui)
         self.assertNotIn("window.sidecar.agent.sendMessage", html_ui)
         self.assertIn("manualCompressInFlight", html_ui)
@@ -1887,7 +1887,7 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         )
         start_msg = start_v40["injectSteps"][0]["systemMessage"]["systemMessage"]
         cur_ver = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))["version"]
-        self.assertIn(f"v{cur_ver} active", start_msg)
+        self.assertIn(f"V{cur_ver.split('.')[0]} active", start_msg)
         self.assertIn("Extreme Auto-Compress Active", start_msg)
 
         # 5) Idle Over-Threshold Auto Real `/compact` Closed Loop + Safety Gates
@@ -2031,7 +2031,7 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
 
         ui_html = (PLUGIN_DIR / "ui" / "dashboard.html").read_text(encoding="utf-8")
         cur_ver = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))["version"]
-        for token in (f"v{cur_ver}", "swExtremeAuto", "swAutoCompactDispatch", "extreme-12k", 'data-thresh="80"', "极致闭环"):
+        for token in (f"V{cur_ver.split('.')[0]}", "swExtremeAuto", "swAutoCompactDispatch", "extreme-12k", 'data-thresh="80"', "极致闭环"):
             self.assertIn(token, ui_html)
         self.assertNotIn("上下文水位", ui_html)
         self.assertNotIn("物理:", ui_html)
@@ -3501,12 +3501,12 @@ class TestHooksMCPCLIAndHUD(unittest.TestCase):
         src_ver = json.loads((PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))["version"]
         sc_ver = json.loads((PLUGIN_DIR / "sidecars" / "watchdog" / "package.json").read_text(encoding="utf-8"))["version"]
         self.assertEqual(src_ver, sc_ver)
-        self.assertIn(f"v{src_ver}", ui_html)
+        self.assertIn(f"V{src_ver.split('.')[0]}", ui_html)
         self.assertIn(f'version: "{src_ver}"', ui_html)
-        self.assertIn(f"v{src_ver}", (PLUGIN_DIR / "rules" / "AGENTS.md").read_text(encoding="utf-8"))
-        self.assertIn(f"v{src_ver}", (ROOT_DIR / "README.md").read_text(encoding="utf-8"))
-        self.assertIn(f"v{src_ver}", (PLUGIN_DIR / "README.md").read_text(encoding="utf-8"))
-        self.assertIn(f"## v{src_ver}", (ROOT_DIR / "CHANGELOG.md").read_text(encoding="utf-8"))
+        self.assertIn(f"V{src_ver.split('.')[0]}", (PLUGIN_DIR / "rules" / "AGENTS.md").read_text(encoding="utf-8"))
+        self.assertIn(f"V{src_ver.split('.')[0]}", (ROOT_DIR / "README.md").read_text(encoding="utf-8"))
+        self.assertIn(f"V{src_ver.split('.')[0]}", (PLUGIN_DIR / "README.md").read_text(encoding="utf-8"))
+        self.assertIn(f"## V{src_ver.split('.')[0]}", (ROOT_DIR / "CHANGELOG.md").read_text(encoding="utf-8"))
 
         fake_installed = self.tmp_path / "old_installed"
         fake_installed.mkdir()

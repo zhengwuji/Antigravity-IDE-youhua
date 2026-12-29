@@ -1,4 +1,4 @@
-"""bili — CLI for Billion-Context Studio v4.4.1 (ACP + KV-Cache Guard + Fast Batch + Rescue)."""
+"""bili — CLI for Billion-Context Studio V1 (ACP + KV-Cache Guard + Fast Batch + Rescue)."""
 
 from __future__ import annotations
 
@@ -98,7 +98,7 @@ def cmd_status(store: ACPStore, args: argparse.Namespace) -> int:
     guard = snap["guard"]
     cfg = snap["settings"]
     win_lbl = tel.get("window_label", "512K")
-    print(f"=== Billion-Context Studio v{PLUGIN_VERSION} ({st['conversation_id']}) ===")
+    print(f"=== Billion-Context Studio V{PLUGIN_VERSION.split('.')[0]} ({st['conversation_id']}) ===")
     print(f"  Model             : {snap['estimator']['sample_model_display']} ({st.get('model_name')})")
     print(
         f"  Context ({win_lbl:<4})    : {tel['logical_working_tokens']:,} / {tel['effective_budget_tokens']:,} "
@@ -348,7 +348,7 @@ def cmd_pack() -> int:
             if p.is_file() and not any(part in skip for part in p.parts) and not p.name.endswith(".pyc"):
                 zf.write(p, Path("billion-context") / p.relative_to(PLUGIN_DIR))
 
-    source_roots = ("plugin", "tests", "bili.py", "bili.cmd", "install.py", "README.md", "CHANGELOG.md", "DESIGN.md", "LICENSE")
+    source_roots = ("plugin", "tests", "bili.py", "bili.cmd", "install.py", "bump_version.py", "AGENTS.md", "README.md", "CHANGELOG.md", "DESIGN.md", "LICENSE")
     with zipfile.ZipFile(src_zip, "w", zipfile.ZIP_DEFLATED) as zf:
         for name in source_roots:
             entry = ROOT_DIR / name
@@ -414,7 +414,7 @@ def cmd_benchmark(store: ACPStore, args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="bili", description=f"Billion-Context Studio v{PLUGIN_VERSION} CLI")
+    p = argparse.ArgumentParser(prog="bili", description=f"Billion-Context Studio V{PLUGIN_VERSION.split('.')[0]} CLI")
     p.add_argument("--data-dir", default=None, help="Override ACP SQLite data directory")
     sub = p.add_subparsers(dest="cmd", required=True)
 
