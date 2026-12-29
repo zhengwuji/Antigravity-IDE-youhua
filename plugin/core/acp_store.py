@@ -3781,7 +3781,7 @@ class ACPStore:
                     "id": str(b.get("block_id") or ""),
                     "text": (
                         f"[{b['block_id']}|T{b['tier']}|{b.get('range_ref') or (format_step_ref(b['start_step']) + '..' + format_step_ref(b['end_step']))}] "
-                        f"{b['title']}: {re.sub(r'\\s+', ' ', str(b.get('summary') or '')).strip()}"
+                        f"{b['title']}: {' '.join(str(b.get('summary') or '').split())}"
                         + (f" | Files: {', '.join(str(e) for e in (b.get('entities') or [])[:8])}" if b.get("entities") else "")
                     ),
                 }

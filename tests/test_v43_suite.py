@@ -38,7 +38,8 @@ class TestV43Suite(unittest.TestCase):
     def test_r1_cli_filter_min_net_savings(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             # 2401B vs max 2400B -> saved=1B < min_saved=256B -> verbatim passthrough, no footer
-            cmd_small = f'& "{sys.executable}" -c "import sys; sys.stdout.write(\'X\'*2401)"'
+            prefix = '& ' if os.name == 'nt' else ''
+            cmd_small = f'{prefix}"{sys.executable}" -c "import sys; sys.stdout.write(\'X\'*2401)"'
             b64_small = base64.b64encode(cmd_small.encode("utf-8")).decode("ascii")
             res_small = subprocess.run(
                 [sys.executable, str(PLUGIN / "scripts" / "cli_filter.py"), "--data-dir", td, "--cid", "r1_small", "--max-bytes", "2400", "--cmd-b64", b64_small],
@@ -50,7 +51,7 @@ class TestV43Suite(unittest.TestCase):
             self.assertLessEqual(len(res_small.stdout.encode("utf-8")), 2405)
 
             # Large noisy output (12000B) -> net saving far exceeds 256B -> compressed with footer
-            cmd_big = f'& "{sys.executable}" -c "import sys; print(\'\\n\'.join(f\'line-{{i:04d}}-payload-data\' for i in range(600)))"'
+            cmd_big = f'{prefix}"{sys.executable}" -c "import sys; print(\'\\n\'.join(f\'line-{{i:04d}}-payload-data\' for i in range(600)))"'
             b64_big = base64.b64encode(cmd_big.encode("utf-8")).decode("ascii")
             res_big = subprocess.run(
                 [sys.executable, str(PLUGIN / "scripts" / "cli_filter.py"), "--data-dir", td, "--cid", "r1_big", "--max-bytes", "2400", "--cmd-b64", b64_big],
